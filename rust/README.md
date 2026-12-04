@@ -1,0 +1,73 @@
+# TrayChrome Rust 重构版
+
+Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和全局快捷键使用 Win32，网页使用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。当前 MSVC 构建依赖 Visual C++ x64 运行库（VCRUNTIME140.dll 和 VCRUNTIME140_1.dll）。
+
+## 启动和操作
+
+运行 target\release\traychrome-rust.exe 即可打开窗口。地址栏输入网址或搜索词，按 Enter。可以用 + 添加标签，用 Close、中键点击标签或 Ctrl+W 关闭当前或指定标签。Ctrl+L 选中地址，Ctrl+T 新建标签，Ctrl+Shift+T 重新打开最近关闭的网页标签，Ctrl+Tab / Ctrl+Shift+Tab 切换标签，Alt+← / Alt+→ 浏览前进后退，Ctrl+R / F5 刷新。
+
+- 点击百分比按钮，依次切换 100%、75%、50% 和 25% 的整窗不透明度。
+- 点击 Pass input，窗口置顶并让网页和工具栏区域的鼠标输入穿透。按 Ctrl+Alt+Shift+L 全局切换，也可从托盘右键菜单解除。
+- Ctrl+Alt+Shift+B 是老板键，隐藏或唤回窗口，恢复原来的不透明度和键盘焦点。隐藏时静音每个 WebView 标签，并暂停顶层页面和同源 iframe 中的 HTML 音视频。跨域 iframe 由标签级静音覆盖。唤回时恢复原静音状态，暂停的媒体由用户重新播放。
+- 点窗口的 × 隐藏到托盘。点击托盘图标显示或隐藏，从托盘右键菜单选 Exit 退出。
+
+网页数据保存在 %LOCALAPPDATA%\TrayChromeRustPrototype\WebView2。通过托盘菜单选择 Exit 时，浏览器将窗口位置、尺寸、不透明度、HTTP(S) 标签顺序和选中项存到同级 session.json，下次启动时恢复。关闭窗口的 × 会收起到托盘。通过 --url 或 --tab 启动临时会话时，临时实例只读取设置，退出时保留普通会话的文件。并行运行的普通实例中，只有最先打开会话文件锁的实例可以保存。最近关闭列表保留本次运行内最多 20 个网页标签。
+
+目前 C# 版的书签、历史、脚本和 App 组尚待移植。
+
+命令行支持 --url、可重复的 --tab、--hidden、--size WIDTHxHEIGHT 和 --position X,Y。尺寸和位置以物理像素计。
+
+## 构建
+
+在安装了 Visual Studio C++ 工具和 Windows SDK 的环境中运行。
+
+~~~powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc
+cargo +stable-x86_64-pc-windows-msvc build --release --locked
+~~~
+
+## 复测
+
+桌面验收和性能脚本使用 Python 3.11+ 标准库。脚本会打开真实窗口并发送快捷键，验收脚本还会点击屏幕上的测试窗口。
+
+~~~powershell
+$rust = '.\target\release\traychrome-rust.exe'
+python .\scripts\desktop_check.py $rust --output .\target\session-smoke
+~~~
+
+C# 对照用执行任务时的 TrayChrome 工作区源码快照，包含当时尚未提交的 WinForms 窗口宿主和标准 WebView2 控件，使用原仓库 pack.ps1 重新发布两种 Windows x64 版本。为避免测到用户的登录、插件或配置，使用独立发布目录和新的 WebView2 配置目录。
+
+把下面两个变量设为 C# 发行版可执行文件的完整路径，即可复测。
+
+~~~powershell
+python .\scripts\benchmark.py --rust $rust --cs-framework $csFramework --cs-self-contained $csSelfContained --output .\results\single-tab --tabs 1 --rounds 5
+python .\scripts\benchmark.py --rust $rust --cs-framework $csFramework --cs-self-contained $csSelfContained --output .\results\three-tabs --tabs 3 --rounds 3
+~~~
+
+每轮交替运行各发行版。窗口外部尺寸约为 900×650 物理像素，网页来自本机 HTTP 服务。首屏时间从启动进程算到页面加载并执行两次动画帧回调。三标签另外等待两个后台页面报告加载完成。显示和老板键隐藏后的内存各取三次采样的中位数。主进程和其 WebView2 子进程的私有内存分别记录，进程树数据为两者之和。脚本也记录工作集，工作集合计可能重复计入共享页。
+
+这是新进程与新网页配置的启动测试。操作系统缓存和 C# 独立版的解包缓存沿用正常机器状态。网页为轻量本地测试页，结果适用于本次机器、版本和测试负载。
+
+### 原型实测结果
+
+下表记录移植会话功能前的原型二进制。
+
+Windows 10 22H2，Intel Core i7-12700H。单标签各跑五轮，三标签各跑三轮。C# 基线为 08be705 加当时工作区内的窗口宿主变更。
+
+| 指标（中位数） | Rust | C# 框架依赖版 | C# 独立版 |
+|---|---:|---:|---:|
+| EXE | 230 KiB | 26.01 MiB | 77.76 MiB |
+| 单标签窗口可见 | 53 ms | 748 ms | 1,050 ms |
+| 单标签首屏就绪 | 0.67 s | 1.55 s | 1.86 s |
+| 单标签显示，主进程私有内存 | 3.4 MiB | 92.8 MiB | 187.0 MiB |
+| 单标签显示，含 WebView2 的私有内存 | 238 MiB | 332 MiB | 428 MiB |
+| 单标签隐藏，含 WebView2 的私有内存 | 224 MiB | 332 MiB | 428 MiB |
+| 三标签全部就绪 | 0.67 s | 1.55 s | 1.91 s |
+| 三标签显示，含 WebView2 的私有内存 | 293 MiB | 390 MiB | 478 MiB |
+| 三标签隐藏，含 WebView2 的私有内存 | 276 MiB | 389 MiB | 478 MiB |
+
+EXE 大小不含机器上已安装的 WebView2 Runtime 和 Visual C++ 运行库。框架依赖版也不包含单独安装的 .NET Desktop Runtime。
+
+- [原型桌面验收](results/desktop-check.json)
+- [单标签逐次数据](results/single-tab/runs.csv) · [中位数](results/single-tab/summary.json)
+- [三标签逐次数据](results/three-tabs/runs.csv) · [中位数](results/three-tabs/summary.json)

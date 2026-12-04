@@ -1,0 +1,637 @@
+#![windows_subsystem = "windows"]
+
+mod browser;
+mod state;
+
+use browser::{Tab, Toolbar};
+use state::{State, Store};
+use std::{cell::RefCell, os::windows::ffi::OsStrExt};
+use std::{fs::File, path::PathBuf};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use windows::{
+    core::{w, Error, Result, HSTRING, PCWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+const CLASS: PCWSTR = w!("TrayChromeRustPrototype");
+const TITLE: PCWSTR = w!("TrayChrome Native Prototype");
+const TRAY: u32 = WM_APP + 1;
+const ACTION: u32 = WM_APP + 2;
+const TAB_DETAILS: u32 = WM_APP + 3;
+const TAB_POPUP: u32 = WM_APP + 4;
+const LOCK: usize = 1;
+const BOSS: usize = 2;
+const EXIT: usize = 3;
+const OPACITY: usize = 4;
+const NEW: usize = 5;
+const CLOSE: usize = 6;
+const ADDRESS: usize = 7;
+const GO: usize = 8;
+const BACK: usize = 9;
+const FORWARD: usize = 10;
+const RELOAD: usize = 11;
+const NEXT: usize = 12;
+const PREVIOUS: usize = 13;
+const TRAY_SHOW: usize = 14;
+const REOPEN: usize = 15;
+const TAB_BUTTON: usize = 100;
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static POPUPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct App {
+    hwnd: HWND,
+    instance: HINSTANCE,
+    toolbar: Toolbar,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab: usize,
+    environment: Option<ICoreWebView2Environment>,
+    visible: bool,
+    locked: bool,
+    opacity: u8,
+    boss_hidden: bool,
+    address_focus: bool,
+    tray: NOTIFYICONDATAW,
+    store: Store,
+    saved: State,
+    session_lock: Option<File>,
+    normal_bounds: Option<[i32; 4]>,
+    closed_tabs: Vec<String>,
+}
+
+struct Launch {
+    targets: Vec<String>,
+    active: usize,
+    visible: bool,
+    position: (i32, i32),
+    size: (i32, i32),
+    profile: PathBuf,
+    store: Store,
+    saved: State,
+    session_lock: Option<File>,
+}
+
+fn main() {
+    if let Err(error) = unsafe { run() } {
+        unsafe { show_error(HWND::default(), &error) };
+    }
+}
+
+unsafe fn run() -> Result<()> {
+    let mut url = None;
+    let mut extra_tabs = Vec::new();
+    let mut visible = true;
+    let mut position = None;
+    let mut size = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--url" => url = args.next(),
+            "--tab" => {
+                if let Some(target) = args.next() {
+                    extra_tabs.push(target);
+                }
+            }
+            "--size" => {
+                if let Some(pair) = args.next().and_then(|value| parse_pair(&value, 'x')) {
+                    size = Some((pair.0.clamp(420, 16384), pair.1.clamp(260, 16384)));
+                }
+            }
+            "--position" => {
+                if let Some(pair) = args.next().and_then(|value| parse_pair(&value, ',')) {
+                    position = Some(pair);
+                }
+            }
+            "--hidden" => visible = false,
+            "--open" => visible = true,
+            _ => {}
+        }
+    }
+
+    let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let local = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("TEMP"))
+        .ok_or_else(|| Error::new(E_FAIL, "No local directory for TrayChrome"))?;
+    let directory = PathBuf::from(local).join("TrayChromeRustPrototype");
+    let store = Store::new(
+        std::env::var_os("TRAYCHROME_STATE_DIR").map_or_else(|| directory.clone(), PathBuf::from),
+    );
+    let restore = url.is_none() && extra_tabs.is_empty();
+    let session_lock = if restore {
+        match store.lock() {
+            Ok(file) => Some(file),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => None,
+            Err(error) => {
+                return Err(Error::new(
+                    E_FAIL,
+                    format!("Unable to open session storage: {error}"),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let saved = store.load();
+    let (targets, active) = if restore && !saved.tabs.is_empty() {
+        (saved.tabs.clone(), saved.active)
+    } else {
+        let mut targets = vec![url.unwrap_or_else(|| "about:blank".into())];
+        targets.extend(extra_tabs);
+        (targets, 0)
+    };
+    let saved_rect = saved.bounds.and_then(on_screen_bounds);
+    let position = position
+        .or_else(|| saved_rect.map(|rect| (rect.left, rect.top)))
+        .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
+    let size = size
+        .or_else(|| saved_rect.map(|rect| (rect.right - rect.left, rect.bottom - rect.top)))
+        .unwrap_or((900, 650));
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    let outcome = run_window(
+        instance,
+        Launch {
+            targets,
+            active,
+            visible,
+            position,
+            size,
+            profile: directory.join("WebView2"),
+            store,
+            saved,
+            session_lock,
+        },
+    );
+    APP.with(|state| state.borrow_mut().take());
+    CoUninitialize();
+    outcome
+}
+
+unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
+    let Launch {
+        targets,
+        active,
+        visible,
+        position,
+        size,
+        profile,
+        store,
+        saved,
+        session_lock,
+    } = launch;
+    let opacity = saved.opacity;
+    let icon = LoadIconW(None, IDI_APPLICATION)?;
+    let background = HBRUSH((COLOR_BTNFACE.0 as usize + 1) as *mut _);
+    if RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance,
+        hIcon: icon,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        hbrBackground: background,
+        lpszClassName: CLASS,
+        ..Default::default()
+    }) == 0
+    {
+        return Err(Error::from_thread());
+    }
+    let hwnd = CreateWindowExW(
+        WS_EX_LAYERED,
+        CLASS,
+        TITLE,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        position.0,
+        position.1,
+        size.0,
+        size.1,
+        None,
+        None,
+        Some(instance),
+        None,
+    )?;
+    SetLayeredWindowAttributes(hwnd, COLORREF(0), window_alpha(opacity), LWA_ALPHA)?;
+    let mut tray = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+        uCallbackMessage: TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let title: Vec<_> = "TrayChrome Native Prototype".encode_utf16().collect();
+    tray.szTip[..title.len()].copy_from_slice(&title);
+    let toolbar = Toolbar::create(hwnd, instance)?;
+    SetWindowTextW(toolbar.opacity, &HSTRING::from(format!("{opacity}%")))?;
+    let mods = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+    if RegisterHotKey(Some(hwnd), BOSS as i32, mods, u32::from(b'B')).is_err() {
+        MessageBoxW(
+            Some(hwnd),
+            w!("Ctrl+Alt+Shift+B is already in use. Use the tray icon to show or hide."),
+            TITLE,
+            MB_ICONWARNING,
+        );
+    }
+    if RegisterHotKey(Some(hwnd), LOCK as i32, mods, u32::from(b'L')).is_err() {
+        MessageBoxW(
+            Some(hwnd),
+            w!("Ctrl+Alt+Shift+L is already in use. Use the tray menu to unlock."),
+            TITLE,
+            MB_ICONWARNING,
+        );
+    }
+    let _ = Shell_NotifyIconW(NIM_ADD, &tray);
+    APP.with(|state| {
+        *state.borrow_mut() = Some(App {
+            hwnd,
+            instance,
+            toolbar,
+            tabs: Vec::new(),
+            active: 0,
+            next_tab: TAB_BUTTON,
+            environment: None,
+            visible,
+            locked: false,
+            opacity,
+            boss_hidden: false,
+            address_focus: targets[active] == "about:blank",
+            tray,
+            store,
+            saved,
+            session_lock,
+            normal_bounds: None,
+            closed_tabs: Vec::new(),
+        });
+    });
+    if visible {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    mutate(|app| {
+        app.layout();
+        app.remember_bounds();
+    });
+    let profile: Vec<u16> = profile.as_os_str().encode_wide().chain(Some(0)).collect();
+    browser::begin(hwnd, PCWSTR(profile.as_ptr()), targets, active)?;
+
+    let mut message = MSG::default();
+    loop {
+        let status = GetMessageW(&mut message, None, 0, 0).0;
+        if status == -1 {
+            return Err(Error::from_thread());
+        }
+        if status == 0 {
+            break;
+        }
+        if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd).as_bool())
+        {
+            let action = shortcut(message.wParam.0 as u32);
+            if let Some(action) = action {
+                if message.lParam.0 & (1 << 30) == 0 {
+                    mutate(|app| app.action(action));
+                }
+                continue;
+            }
+            let enter_address = APP.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|app| app.toolbar.address == message.hwnd)
+            });
+            if enter_address && message.wParam.0 as u16 == VK_RETURN.0 {
+                mutate(|app| app.action(GO));
+                continue;
+            }
+            if message.wParam.0 as u16 == VK_TAB.0 && IsDialogMessageW(hwnd, &message).as_bool() {
+                continue;
+            }
+        }
+        let _ = TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    Ok(())
+}
+
+fn mutate(action: impl FnOnce(&mut App)) {
+    APP.with(|cell| {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            if let Some(app) = state.as_mut() {
+                action(app);
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            if wparam.0 >> 16 == 0 {
+                mutate(|app| app.action(wparam.0 & 0xffff));
+            }
+        }
+        ACTION | WM_HOTKEY => mutate(|app| app.action(wparam.0)),
+        TAB_DETAILS => mutate(|app| app.refresh_tab(wparam.0, false)),
+        TAB_POPUP => {
+            let urls = POPUPS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+            mutate(|app| {
+                for url in urls {
+                    app.new_tab(url, false);
+                }
+            });
+        }
+        WM_SIZE => mutate(|app| {
+            app.layout();
+            app.remember_bounds();
+        }),
+        WM_MOVE => mutate(|app| {
+            app.on_move();
+            app.remember_bounds();
+        }),
+        WM_DPICHANGED => {
+            let area = &*(lparam.0 as *const RECT);
+            let _ = MoveWindow(
+                hwnd,
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+                true,
+            );
+            mutate(|app| app.layout());
+        }
+        WM_GETMINMAXINFO => {
+            let minmax = &mut *(lparam.0 as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            minmax.ptMinTrackSize = POINT {
+                x: 420 * dpi / 96,
+                y: 260 * dpi / 96,
+            };
+        }
+        WM_CLOSE => mutate(|app| app.hide(false)),
+        TRAY if lparam.0 as u32 == WM_LBUTTONUP => mutate(|app| app.action(TRAY_SHOW)),
+        TRAY if lparam.0 as u32 == WM_RBUTTONUP => tray_menu(hwnd),
+        WM_DESTROY => {
+            mutate(|app| app.shutdown());
+            PostQuitMessage(0);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+    LRESULT(0)
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOW, w!("Show / hide browser"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        LOCK,
+        w!("Toggle click-through  Ctrl+Alt+Shift+L"),
+    );
+    let _ = AppendMenuW(menu, MF_STRING, OPACITY, w!("Change opacity"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("Exit"));
+    let mut point = POINT::default();
+    let _ = GetCursorPos(&mut point);
+    let _ = SetForegroundWindow(hwnd);
+    let picked = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        point.x,
+        point.y,
+        Some(0),
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    if picked.0 > 0 {
+        mutate(|app| app.action(picked.0 as usize));
+    }
+}
+
+impl App {
+    unsafe fn action(&mut self, action: usize) {
+        match action {
+            EXIT => {
+                if let Err(error) = self.save_session() {
+                    show_error(
+                        self.hwnd,
+                        &Error::new(E_FAIL, format!("Unable to save session: {error}")),
+                    );
+                }
+                self.shutdown();
+                let _ = DestroyWindow(self.hwnd);
+            }
+            LOCK => self.toggle_lock(),
+            BOSS | TRAY_SHOW => {
+                if self.visible && !IsIconic(self.hwnd).as_bool() {
+                    self.hide(action == BOSS);
+                } else {
+                    self.show();
+                }
+            }
+            OPACITY => {
+                self.opacity = if self.opacity == 25 {
+                    100
+                } else {
+                    self.opacity - 25
+                };
+                self.apply_opacity();
+                let _ = SetWindowTextW(
+                    self.toolbar.opacity,
+                    &HSTRING::from(format!("{}%", self.opacity)),
+                );
+            }
+            _ => self.browser_action(action),
+        }
+    }
+
+    unsafe fn hide(&mut self, boss: bool) {
+        if self.visible {
+            self.address_focus = GetFocus() == self.toolbar.address;
+        }
+        self.visible = false;
+        self.boss_hidden = boss;
+        if boss {
+            self.mute_tabs(true);
+        }
+        self.layout();
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
+    }
+
+    unsafe fn show(&mut self) {
+        self.visible = true;
+        self.boss_hidden = false;
+        let _ = ShowWindow(
+            self.hwnd,
+            if self.locked {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_RESTORE
+            },
+        );
+        self.layout();
+        self.mute_tabs(false);
+        if !self.locked {
+            let _ = SetForegroundWindow(self.hwnd);
+            self.restore_focus();
+        }
+    }
+
+    unsafe fn toggle_lock(&mut self) {
+        self.locked = !self.locked;
+        let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        let mask = WS_EX_TRANSPARENT.0 as isize;
+        let next = if self.locked {
+            style | mask
+        } else {
+            style & !mask
+        };
+        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+        self.apply_opacity();
+        let order = if self.locked {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            self.hwnd,
+            Some(order),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let (button, title) = if self.locked {
+            (
+                w!("Locked"),
+                w!("TrayChrome Native Prototype  |  Click-through on"),
+            )
+        } else {
+            (w!("Pass input"), TITLE)
+        };
+        let _ = SetWindowTextW(self.toolbar.lock, button);
+        let _ = SetWindowTextW(self.hwnd, title);
+    }
+
+    unsafe fn apply_opacity(&self) {
+        let alpha = (u16::from(self.opacity) * 255 + 50) / 100;
+        if let Err(error) =
+            SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha as u8, LWA_ALPHA)
+        {
+            show_error(self.hwnd, &error);
+        }
+    }
+
+    unsafe fn remember_bounds(&mut self) {
+        let mut rect = RECT::default();
+        if !IsZoomed(self.hwnd).as_bool()
+            && !IsIconic(self.hwnd).as_bool()
+            && GetWindowRect(self.hwnd, &mut rect).is_ok()
+        {
+            self.normal_bounds = Some([rect.left, rect.top, rect.right, rect.bottom]);
+        }
+    }
+
+    fn save_session(&mut self) -> std::io::Result<()> {
+        if self.session_lock.is_none() {
+            return Ok(());
+        }
+        if !self.tabs.is_empty() {
+            self.saved.tabs = self.tabs.iter().map(Tab::session_url).collect();
+            self.saved.active = self.active;
+        }
+        self.saved.opacity = self.opacity;
+        self.saved.bounds = self.normal_bounds.or(self.saved.bounds);
+        self.store.save(&self.saved)
+    }
+
+    unsafe fn shutdown(&mut self) {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
+        let _ = UnregisterHotKey(Some(self.hwnd), BOSS as i32);
+        let _ = UnregisterHotKey(Some(self.hwnd), LOCK as i32);
+        for tab in self.tabs.drain(..) {
+            if let Some(controller) = tab.controller {
+                let _ = controller.Close();
+            }
+        }
+    }
+}
+
+fn window_alpha(opacity: u8) -> u8 {
+    ((u16::from(opacity) * 255 + 50) / 100) as u8
+}
+
+fn on_screen_bounds([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
+    let rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let work = info.rcWork;
+        let left = left.clamp(work.left, (work.right - 100).max(work.left));
+        let top = top.clamp(work.top, (work.bottom - 60).max(work.top));
+        Some(RECT {
+            left,
+            top,
+            right: left + (right - rect.left),
+            bottom: top + (bottom - rect.top),
+        })
+    }
+}
+
+unsafe fn show_error(hwnd: HWND, error: &Error) {
+    let _ = MessageBoxW(
+        Some(hwnd),
+        &HSTRING::from(error.to_string()),
+        TITLE,
+        MB_ICONERROR,
+    );
+}
+
+fn parse_pair(value: &str, separator: char) -> Option<(i32, i32)> {
+    let (first, second) = value.split_once(separator)?;
+    Some((first.parse().ok()?, second.parse().ok()?))
+}
+
+unsafe fn shortcut(key: u32) -> Option<usize> {
+    let ctrl = GetKeyState(VK_CONTROL.0.into()) < 0;
+    let alt = GetKeyState(VK_MENU.0.into()) < 0;
+    let shift = GetKeyState(VK_SHIFT.0.into()) < 0;
+    match (ctrl, alt, shift, key as u16) {
+        (true, false, false, 0x4c) => Some(ADDRESS),
+        (true, false, false, 0x54) => Some(NEW),
+        (true, false, true, 0x54) => Some(REOPEN),
+        (true, false, false, 0x57) => Some(CLOSE),
+        (true, false, false, 0x09) => Some(NEXT),
+        (true, false, true, 0x09) => Some(PREVIOUS),
+        (true, false, false, 0x52) | (false, false, false, 0x74) => Some(RELOAD),
+        (false, true, false, 0x25) => Some(BACK),
+        (false, true, false, 0x27) => Some(FORWARD),
+        _ => None,
+    }
+}

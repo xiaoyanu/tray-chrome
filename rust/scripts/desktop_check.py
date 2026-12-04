@@ -1,0 +1,410 @@
+import argparse
+import ctypes as C
+from ctypes import wintypes as W
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import tkinter as tk
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+USER = C.WinDLL("user32", use_last_error=True)
+GDI = C.WinDLL("gdi32", use_last_error=True)
+KERNEL = C.WinDLL("kernel32", use_last_error=True)
+PSAPI = C.WinDLL("psapi", use_last_error=True)
+USER.SetProcessDPIAware()
+ENUM_PROC = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+
+
+def signature(dll, name, restype, *args):
+    call = getattr(dll, name)
+    call.restype, call.argtypes = restype, args
+    return call
+
+
+enum_windows = signature(USER, "EnumWindows", W.BOOL, ENUM_PROC, W.LPARAM)
+enum_children = signature(USER, "EnumChildWindows", W.BOOL, W.HWND, ENUM_PROC, W.LPARAM)
+window_pid = signature(USER, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
+window_rect = signature(USER, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+window_text = signature(USER, "GetWindowTextW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
+class_name = signature(USER, "GetClassNameW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
+visible = signature(USER, "IsWindowVisible", W.BOOL, W.HWND)
+foreground = signature(USER, "SetForegroundWindow", W.BOOL, W.HWND)
+get_cursor = signature(USER, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
+set_cursor = signature(USER, "SetCursorPos", W.BOOL, C.c_int, C.c_int)
+get_dc = signature(USER, "GetDC", W.HDC, W.HWND)
+release_dc = signature(USER, "ReleaseDC", C.c_int, W.HWND, W.HDC)
+get_pixel = signature(GDI, "GetPixel", W.DWORD, W.HDC, C.c_int, C.c_int)
+get_style = signature(USER, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
+layer = signature(USER, "GetLayeredWindowAttributes", W.BOOL, W.HWND, C.POINTER(W.DWORD), C.POINTER(W.BYTE), C.POINTER(W.DWORD))
+send_message = signature(USER, "SendMessageW", W.LPARAM, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+ancestor = signature(USER, "GetAncestor", W.HWND, W.HWND, W.UINT)
+window_order = signature(USER, "SetWindowPos", W.BOOL, W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT)
+double_click_ms = signature(USER, "GetDoubleClickTime", W.UINT)
+mouse_event = signature(USER, "mouse_event", None, W.DWORD, W.DWORD, W.DWORD, W.DWORD, W.WPARAM)
+key_event = signature(USER, "keybd_event", None, W.BYTE, W.BYTE, W.DWORD, W.WPARAM)
+scan_code = signature(USER, "MapVirtualKeyW", W.UINT, W.UINT, W.UINT)
+
+
+def collect_windows(parent=None):
+    windows = []
+    @ENUM_PROC
+    def visit(hwnd, _):
+        windows.append(hwnd)
+        return True
+    if parent:
+        enum_children(parent, visit, 0)
+    else:
+        enum_windows(visit, 0)
+    return windows
+
+
+def text(hwnd, getter=window_text):
+    buffer = C.create_unicode_buffer(512)
+    getter(hwnd, buffer, len(buffer))
+    return buffer.value
+
+
+def bounds(hwnd):
+    result = W.RECT()
+    assert window_rect(hwnd, C.byref(result))
+    return result.left, result.top, result.right, result.bottom
+
+
+def rgb(point):
+    dc = get_dc(None)
+    try:
+        packed = get_pixel(dc, *point)
+        return tuple((packed >> shift) & 255 for shift in (0, 8, 16))
+    finally:
+        release_dc(None, dc)
+
+
+def press(*keys):
+    for key in keys:
+        key_event(key, scan_code(key, 0), int(key in (0x25, 0x27)), 0)
+    time.sleep(0.04)
+    for key in reversed(keys):
+        key_event(key, scan_code(key, 0), 2 | int(key in (0x25, 0x27)), 0)
+
+
+def click(point, middle=False):
+    set_cursor(*point)
+    down, up = (0x20, 0x40) if middle else (2, 4)
+    mouse_event(down, 0, 0, 0, 0)
+    time.sleep(0.04)
+    mouse_event(up, 0, 0, 0, 0)
+
+
+def wait_for(predicate, label, timeout=12, pump=lambda: None):
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        pump()
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.015)
+    raise AssertionError(f"Timed out: {label}")
+
+
+PAGE = """<!doctype html><meta charset="utf-8"><title>Browser fixture</title>
+<style>html{background:rgb(204,48,60);color:white;font:18px sans-serif}
+body{margin:16px}a{color:white} audio{display:none}</style>
+<a href="{base}/second">Page two</a> <a href="{base}/popup" target="_blank">Open tab</a>
+<input aria-label="Test input"><audio loop src="/tone.wav"></audio>
+<script>
+const page = location.pathname.slice(1) || "home";
+const signal = kind => fetch("/signal/" + kind + "/" + page, {{cache:"no-store"}});
+const audio = document.querySelector("audio");
+addEventListener("load", () => {{
+  signal("loaded");
+  requestAnimationFrame(() => requestAnimationFrame(() => signal("ready")));
+}});
+addEventListener("click", () => {{ signal("click"); if (audio.paused) audio.play().catch(() => {{}}); }});
+addEventListener("keydown", e => {{ if(e.key.toLowerCase() === "k") signal("key"); }});
+audio.addEventListener("playing", () => signal("playing"));
+audio.addEventListener("pause", () => signal("pause"));
+</script>""".replace("{background:", "{{background:").replace("sans-serif}", "sans-serif}}").replace("body{margin:16px}", "body{{margin:16px}}").replace("a{color:white}", "a{{color:white}}").replace("audio{display:none}", "audio{{display:none}}")
+
+
+class Fixture:
+    def __init__(self):
+        self.events = {}
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as track:
+            track.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            track.writeframes((struct.pack("<16h", *([120] * 8 + [-120] * 8))) * 500)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = urlparse(self.path).path
+                if path.startswith("/signal/"):
+                    self.server.fixture.events.setdefault(path, []).append(time.perf_counter())
+                    body, content = b"OK", "text/plain"
+                elif path == "/tone.wav":
+                    body, content = audio.getvalue(), "audio/wav"
+                else:
+                    body = PAGE.format(base=self.server.fixture.url).encode()
+                    content = "text/html; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", content)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.fixture = self
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+    def seen(self, kind, page, count=1):
+        values = self.events.get(f"/signal/{kind}/{page}", [])
+        return values[count - 1] if len(values) >= count else None
+
+
+def launch(exe, profile, url, *, size="900x650", origin=None, tabs=()):
+    env = os.environ.copy()
+    env["WEBVIEW2_USER_DATA_FOLDER"] = str(profile)
+    env["TRAYCHROME_STATE_DIR"] = str(profile.parent / f"{profile.name}-state")
+    args = [str(exe), "--open", "--size", size]
+    if url:
+        args.extend(["--url", url])
+    for target in tabs:
+        args.extend(["--tab", target])
+    if origin is not None:
+        args.extend(["--position", f"{origin[0]},{origin[1]}"])
+    return subprocess.Popen(args, cwd=exe.parent, env=env)
+
+
+def find_main(pid, class_filter=None, shown=True):
+    for hwnd in collect_windows():
+        owner = W.DWORD()
+        window_pid(hwnd, C.byref(owner))
+        if owner.value == pid and (not shown or visible(hwnd)):
+            if get_style(hwnd, -20) & 0x08000000:  # Exclude the C# shadow window (WS_EX_NOACTIVATE).
+                continue
+            if class_filter and text(hwnd, class_name) != class_filter:
+                continue
+            left, top, right, bottom = bounds(hwnd)
+            if right - left >= 200 and bottom - top >= 150:
+                return hwnd
+    return None
+
+
+def native_text(hwnd):
+    buffer = C.create_unicode_buffer(2048)
+    send_message(hwnd, 0xD, len(buffer), C.addressof(buffer))
+    return buffer.value
+
+
+def set_text(hwnd, value):
+    buffer = C.create_unicode_buffer(value)
+    send_message(hwnd, 0xC, 0, C.addressof(buffer))
+
+
+def element(parent, caption):
+    for child in collect_windows(parent):
+        if text(child) == caption:
+            return child
+    return None
+
+
+def center(hwnd):
+    left, top, right, bottom = bounds(hwnd)
+    return (left + right) // 2, (top + bottom) // 2
+
+
+def lift(hwnd, after=None):
+    if not window_order(hwnd, after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010):
+        raise C.WinError(C.get_last_error())
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+    proc.wait(timeout=10)
+
+
+def smoke(exe, root):
+    cursor = W.POINT()
+    get_cursor(C.byref(cursor))
+    fixture = Fixture()
+    backdrop = tk.Tk()
+    backdrop.title("Independent test backdrop")
+    backdrop.geometry("900x640+100+100")
+    canvas = tk.Canvas(backdrop, background="#1c64b9", highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+    received = []
+    canvas.bind("<Button-1>", lambda event: received.append((event.x_root, event.y_root)))
+    try:
+        backdrop.update()
+        backdrop_hwnd = ancestor(backdrop.winfo_id(), 2)
+        blue = (28, 100, 185)
+        # Keep the two test windows above unrelated desktop windows during pixel checks.
+        lift(backdrop_hwnd, -1)
+        wait_for(lambda: rgb((510, 530)) == blue, "desktop test color visible", pump=backdrop.update)
+        profile = Path(tempfile.mkdtemp(prefix="traychrome-smoke-profile-")) / "webview"
+        state_dir = profile.parent / f"{profile.name}-state"
+        state_dir.mkdir()
+        (state_dir / "session.json").write_text(json.dumps({"tabs": [fixture.url]}), encoding="utf-8")
+        proc = launch(exe, profile, None, size="700x480", origin=(160, 150))
+        try:
+            hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype"), "prototype window", pump=backdrop.update)
+            lift(hwnd, -1)
+            foreground(hwnd)
+            wait_for(lambda: fixture.seen("ready", "home"), "fixture loaded", pump=backdrop.update)
+            left, top, right, bottom = bounds(hwnd)
+            point = ((left + right) // 2, bottom - 100)
+            full = wait_for(lambda: rgb(point) == (204, 48, 60) and rgb(point), "opaque webpage pixels", pump=backdrop.update)
+            opacity = wait_for(lambda: element(hwnd, "100%"), "opacity control")
+            click(center(opacity))
+            wait_for(lambda: text(opacity) == "75%", "single click switches to 75%", pump=backdrop.update)
+            time.sleep(double_click_ms() / 1000 + 0.05)
+            click(center(opacity))
+            def half_ready():
+                alpha, flags = W.BYTE(), W.DWORD()
+                return layer(hwnd, None, C.byref(alpha), C.byref(flags)) and abs(alpha.value - 128) <= 1
+            wait_for(half_ready, "50% window alpha", pump=backdrop.update)
+            half = wait_for(lambda: (p := rgb(point)) and all(abs(value - (front+back)/2) <= 8 for value, front, back in zip(p, full, blue)) and p, "webpage pixels blend with desktop", pump=backdrop.update)
+
+            click(point)
+            wait_for(lambda: fixture.seen("click", "home"), "page receives click while unlocked", pump=backdrop.update)
+            wait_for(lambda: fixture.seen("playing", "home"), "web audio playing", pump=backdrop.update)
+            press(0x11, 0x12, 0x10, ord("L"))
+            wait_for(lambda: get_style(hwnd, -20) & 0x20, "global click-through shortcut", pump=backdrop.update)
+            desktop_before_lock_click = len(received)
+            click(point)
+            wait_for(lambda: received[desktop_before_lock_click:] == [point],
+                     "click crosses webpage to another process", pump=backdrop.update)
+            assert not fixture.seen("click", "home", 2)
+            press(0x11, 0x12, 0x10, ord("L"))
+            wait_for(lambda: not get_style(hwnd, -20) & 0x20, "unlock globally", pump=backdrop.update)
+            lift(hwnd, -1)
+            click(point)
+            wait_for(lambda: fixture.seen("click", "home", 2), "web input restored", pump=backdrop.update)
+            assert received[desktop_before_lock_click:] == [point], "unlocked click leaked to desktop"
+
+            press(0x11, 0x12, 0x10, ord("B"))
+            wait_for(lambda: not visible(hwnd), "boss key hides browser", pump=backdrop.update)
+            wait_for(lambda: fixture.seen("pause", "home"), "boss key pauses web audio", pump=backdrop.update)
+            wait_for(lambda: rgb(point) == blue, "hidden window leaves desktop visible", pump=backdrop.update)
+            press(0x11, 0x12, 0x10, ord("B"))
+            wait_for(lambda: visible(hwnd) and half_ready(), "boss key restores previous opacity", pump=backdrop.update)
+            press(ord("K"))
+            wait_for(lambda: fixture.seen("key", "home"), "boss key restores webpage keyboard focus", pump=backdrop.update)
+            click(point)
+            wait_for(lambda: fixture.seen("playing", "home", 2), "web audio can play again", pump=backdrop.update)
+
+            press(0x11, ord("L"))
+            address = next(child for child in collect_windows(hwnd) if text(child, class_name) == "Edit")
+            set_text(address, fixture.url + "/second")
+            press(0x0D)
+            wait_for(lambda: fixture.seen("ready", "second"), "Ctrl+L and Enter navigate", pump=backdrop.update)
+            press(0x11, ord("T"))
+            wait_for(lambda: native_text(address) in ("", "about:blank"), "Ctrl+T opens a new tab", pump=backdrop.update)
+            set_text(address, fixture.url + "/third")
+            press(0x0D)
+            wait_for(lambda: fixture.seen("ready", "third"), "new tab opens its own page", pump=backdrop.update)
+            press(0x11, 0x09)
+            wait_for(lambda: native_text(address).endswith("/second"), "Ctrl+Tab switches back", pump=backdrop.update)
+            press(0x11, 0x10, 0x09)
+            wait_for(lambda: native_text(address).endswith("/third"), "Ctrl+Shift+Tab switches forward", pump=backdrop.update)
+            press(0x11, ord("W"))
+            wait_for(lambda: native_text(address).endswith("/second"), "Ctrl+W closes current tab", pump=backdrop.update)
+            assert not fixture.seen("ready", "second", 2), "tab switch must keep the original document"
+            press(0x11, 0x10, ord("T"))
+            wait_for(lambda: fixture.seen("ready", "third", 2), "Ctrl+Shift+T reopens the last closed tab", pump=backdrop.update)
+            press(0x11, ord("W"))
+            wait_for(lambda: native_text(address).endswith("/second"), "return to original tab", pump=backdrop.update)
+            press(0x12, 0x25)
+            wait_for(lambda: native_text(address).rstrip("/") == fixture.url, "Alt+Left navigates back", pump=backdrop.update)
+            press(0x12, 0x27)
+            wait_for(lambda: native_text(address).endswith("/second"), "Alt+Right navigates forward", pump=backdrop.update)
+            previous_reads = len(fixture.events.get("/signal/ready/second", []))
+            press(0x11, ord("R"))
+            wait_for(lambda: fixture.seen("ready", "second", previous_reads + 1), "Ctrl+R reloads", pump=backdrop.update)
+            press(0x11, ord("T"))
+            def laid_out_new_tab():
+                button = element(hwnd, "New tab")
+                if button:
+                    left, _, right, _ = bounds(button)
+                    if right - left > 20:
+                        return button
+            new_button = wait_for(laid_out_new_tab, "new tab button is laid out", pump=backdrop.update)
+            click(center(new_button), middle=True)
+            wait_for(lambda: native_text(address).endswith("/second"), "middle-click closes a tab", pump=backdrop.update)
+            press(0x11, 0x10, ord("T"))
+            wait_for(lambda: fixture.seen("ready", "third", 3), "second tab is active before exit", pump=backdrop.update)
+            saved_bounds = bounds(hwnd)
+            # Route the exact command selected by Exit in the native tray menu.
+            send_message(hwnd, 0x8002, 3, 0)
+            assert proc.wait(timeout=10) == 0
+            env = os.environ.copy()
+            env["WEBVIEW2_USER_DATA_FOLDER"] = str(profile)
+            env["TRAYCHROME_STATE_DIR"] = str(profile.parent / f"{profile.name}-state")
+            proc = subprocess.Popen([str(exe)], cwd=exe.parent, env=env)
+            hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype"), "restarted browser", pump=backdrop.update)
+            lift(hwnd, -1)
+            foreground(hwnd)
+            wait_for(lambda: fixture.seen("ready", "third", 4), "active tab restored on restart", pump=backdrop.update)
+            assert bounds(hwnd) == saved_bounds, (bounds(hwnd), saved_bounds)
+            assert half_ready(), "saved 50% transparency did not restore"
+            address = next(child for child in collect_windows(hwnd) if text(child, class_name) == "Edit")
+            wait_for(lambda: native_text(address).endswith("/third"), "saved active tab is selected", pump=backdrop.update)
+            press(0x11, 0x09)
+            wait_for(lambda: native_text(address).endswith("/second"), "background tab restored in order", pump=backdrop.update)
+            send_message(hwnd, 0x8002, 3, 0)
+            assert proc.wait(timeout=10) == 0
+            before = (state_dir / "session.json").read_bytes()
+            proc = launch(exe, profile, fixture.url + "/temporary", size="720x510", origin=(220, 150))
+            hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype"), "temporary browser", pump=backdrop.update)
+            wait_for(lambda: fixture.seen("ready", "temporary"), "explicit URL overrides regular restore", pump=backdrop.update)
+            send_message(hwnd, 0x8002, 3, 0)
+            assert proc.wait(timeout=10) == 0
+            assert (state_dir / "session.json").read_bytes() == before, "temporary launch changed saved session"
+            result = {"opaque_rgb": full, "at_50_percent_rgb": half, "backdrop_rgb": blue, "locked_clicks_received_by_desktop": 1, "checks": [
+                "WebView2 rendered and pixel alpha blended", "click reached another process through the webpage area",
+                "global unlock restored webpage input", "boss key hid/restored prior opacity and focus",
+                "HTML audio paused and could be played again", "Ctrl+L/T/Tab/Shift+Tab/W operated without reloading inactive tab",
+                "Alt+Left/Right, Ctrl+R, and middle-click tab close worked",
+                "Ctrl+Shift+T reopened a closed tab",
+                "Graceful restart restored opacity, bounds, ordered tabs and active selection",
+                "An explicit URL launch left the saved session intact"
+            ]}
+            (root / "desktop-check.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            print(json.dumps(result, indent=2))
+        finally:
+            stop(proc)
+    finally:
+        set_cursor(cursor.x, cursor.y)
+        backdrop.destroy()
+        fixture.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if not args.exe.is_file():
+        parser.error(f"missing executable: {args.exe}")
+    output = args.output or Path(tempfile.mkdtemp(prefix="traychrome-rust-smoke-"))
+    output.mkdir(parents=True, exist_ok=True)
+    smoke(args.exe.resolve(), output.resolve())

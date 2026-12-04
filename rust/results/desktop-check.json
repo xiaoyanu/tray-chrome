@@ -1,0 +1,27 @@
+{
+  "opaque_rgb": [
+    204,
+    48,
+    60
+  ],
+  "at_50_percent_rgb": [
+    116,
+    74,
+    122
+  ],
+  "backdrop_rgb": [
+    28,
+    100,
+    185
+  ],
+  "locked_clicks_received_by_desktop": 1,
+  "checks": [
+    "WebView2 rendered and pixel alpha blended",
+    "click reached another process through the webpage area",
+    "global unlock restored webpage input",
+    "boss key hid/restored prior opacity and focus",
+    "HTML audio paused and could be played again",
+    "Ctrl+L/T/Tab/Shift+Tab/W operated without reloading inactive tab",
+    "Alt+Left/Right, Ctrl+R, and middle-click tab close worked"
+  ]
+}

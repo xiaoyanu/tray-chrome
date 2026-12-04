@@ -1,0 +1,60 @@
+{
+  "os": "Windows-10-10.0.19045-SP0",
+  "rounds_per_variant": 3,
+  "tabs": 3,
+  "exe_sha256": {
+    "rust": "da64ba012f9d49dde58b785b145841aa0d6dd565ecef594f499f82624ad0f1f9",
+    "cs_framework": "1b619afff83a2727cadfe1448885fba6fae1ef80d0f88e3818dbad8a8fed4280",
+    "cs_self_contained": "5ce9eb0e55205bf6e2e2e7987fa2060191d5f0e4aa27667abef1b5bf1351c320"
+  },
+  "variant_medians": {
+    "rust": {
+      "exe_bytes": 235008,
+      "window_ms": 41.6,
+      "page_ready_ms": 670.3,
+      "all_tabs_loaded_ms": 670.3,
+      "window_width_px": 900,
+      "window_height_px": 650,
+      "shown_host_private_mib": 3.49,
+      "shown_tree_private_mib": 293.13,
+      "shown_tree_working_mib": 518.41,
+      "shown_webview_processes": 9,
+      "hidden_host_private_mib": 3.51,
+      "hidden_tree_private_mib": 275.52,
+      "hidden_tree_working_mib": 515.62,
+      "hidden_webview_processes": 9
+    },
+    "cs_framework": {
+      "exe_bytes": 27277080,
+      "window_ms": 738.8,
+      "page_ready_ms": 1446.3,
+      "all_tabs_loaded_ms": 1549.0,
+      "window_width_px": 900,
+      "window_height_px": 650,
+      "shown_host_private_mib": 97.93,
+      "shown_tree_private_mib": 390.27,
+      "shown_tree_working_mib": 671.68,
+      "shown_webview_processes": 9,
+      "hidden_host_private_mib": 97.93,
+      "hidden_tree_private_mib": 389.34,
+      "hidden_tree_working_mib": 673.23,
+      "hidden_webview_processes": 9
+    },
+    "cs_self_contained": {
+      "exe_bytes": 81535155,
+      "window_ms": 1055.8,
+      "page_ready_ms": 1793.4,
+      "all_tabs_loaded_ms": 1906.4,
+      "window_width_px": 900,
+      "window_height_px": 650,
+      "shown_host_private_mib": 186.9,
+      "shown_tree_private_mib": 477.96,
+      "shown_tree_working_mib": 815.5,
+      "shown_webview_processes": 9,
+      "hidden_host_private_mib": 187.04,
+      "hidden_tree_private_mib": 478.14,
+      "hidden_tree_working_mib": 817.37,
+      "hidden_webview_processes": 9
+    }
+  }
+}
