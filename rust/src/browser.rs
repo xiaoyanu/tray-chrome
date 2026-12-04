@@ -2,25 +2,13 @@ use super::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
+    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FindStartCompletedHandler,
     Microsoft::Web::WebView2::Win32::*, NewWindowRequestedEventHandler, SourceChangedEventHandler,
 };
 use windows::{
     core::{Interface, BOOL, PWSTR},
     Win32::UI::Controls::EM_SETSEL,
 };
-
-pub(super) struct Toolbar {
-    pub address: HWND,
-    pub lock: HWND,
-    pub opacity: HWND,
-    add: HWND,
-    close: HWND,
-    back: HWND,
-    forward: HWND,
-    reload: HWND,
-    go: HWND,
-}
 
 pub(super) struct Tab {
     id: usize,
@@ -57,74 +45,6 @@ pub(super) unsafe fn begin(
     CreateCoreWebView2EnvironmentWithOptions(None, profile, None, &handler)
 }
 
-impl Toolbar {
-    pub(super) unsafe fn create(hwnd: HWND, instance: HINSTANCE) -> Result<Self> {
-        let button = |label, id| {
-            control(
-                hwnd,
-                instance,
-                w!("BUTTON"),
-                label,
-                id,
-                0,
-                WINDOW_EX_STYLE(0),
-            )
-        };
-        Ok(Self {
-            add: button(w!("+"), NEW)?,
-            close: button(w!("Close"), CLOSE)?,
-            back: button(w!("Back"), BACK)?,
-            forward: button(w!("Next"), FORWARD)?,
-            reload: button(w!("Reload"), RELOAD)?,
-            address: control(
-                hwnd,
-                instance,
-                w!("EDIT"),
-                w!(""),
-                ADDRESS,
-                ES_AUTOHSCROLL as u32,
-                WS_EX_CLIENTEDGE,
-            )?,
-            go: button(w!("Go"), GO)?,
-            opacity: button(w!("100%"), OPACITY)?,
-            lock: button(w!("Pass input"), LOCK)?,
-        })
-    }
-}
-
-unsafe fn control(
-    hwnd: HWND,
-    instance: HINSTANCE,
-    class: PCWSTR,
-    label: PCWSTR,
-    id: usize,
-    flags: u32,
-    exstyle: WINDOW_EX_STYLE,
-) -> Result<HWND> {
-    let handle = CreateWindowExW(
-        exstyle,
-        class,
-        label,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(flags),
-        0,
-        0,
-        1,
-        1,
-        Some(hwnd),
-        Some(HMENU(id as *mut _)),
-        Some(instance),
-        None,
-    )?;
-    let font = GetStockObject(DEFAULT_GUI_FONT);
-    SendMessageW(
-        handle,
-        WM_SETFONT,
-        Some(WPARAM(font.0 as usize)),
-        Some(LPARAM(1)),
-    );
-    Ok(handle)
-}
-
 impl App {
     pub(super) unsafe fn browser_action(&mut self, action: usize) {
         match action {
@@ -141,9 +61,11 @@ impl App {
                 self.switch_tab((self.active + jump) % count, false);
             }
             ADDRESS => {
+                self.reveal_chrome();
                 self.address_focus = true;
                 self.restore_focus();
             }
+            FIND => self.find_in_page(),
             GO => {
                 let mut input = vec![0; GetWindowTextLengthW(self.toolbar.address) as usize + 1];
                 let length = GetWindowTextW(self.toolbar.address, &mut input) as usize;
@@ -151,7 +73,7 @@ impl App {
                 let target = address_target(value.trim());
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     if let Some(view) = tab.controller.as_ref().and_then(core) {
-                        if let Err(error) = view.Navigate(&HSTRING::from(&target)) {
+                        if let Err(error) = navigate(&view, &target) {
                             show_error(self.hwnd, &error);
                             return;
                         }
@@ -185,17 +107,19 @@ impl App {
         let Some(environment) = self.environment.clone() else {
             return;
         };
+        if focus_address {
+            self.reveal_chrome();
+        }
         let id = self.next_tab;
         self.next_tab += 1;
         let hwnd = self.hwnd;
-        let button = match control(
+        let button = match ui::control(
             hwnd,
             self.instance,
             w!("BUTTON"),
-            w!("New tab"),
+            w!("新标签页"),
             id,
-            (BS_AUTOCHECKBOX | BS_PUSHLIKE) as u32,
-            WINDOW_EX_STYLE(0),
+            BS_OWNERDRAW as u32,
         ) {
             Ok(button) => button,
             Err(error) => return show_error(hwnd, &error),
@@ -299,7 +223,7 @@ impl App {
             self.mute_tabs(true);
         }
         self.layout();
-        view.Navigate(&HSTRING::from(&self.tabs[index].target))?;
+        navigate(&view, &self.tabs[index].target)?;
         if self.visible && index == self.active && !self.locked {
             self.restore_focus();
         }
@@ -358,6 +282,7 @@ impl App {
                 let caption: String = title.chars().take(54).collect();
                 if !caption.is_empty() {
                     let _ = SetWindowTextW(tab.button, &HSTRING::from(caption));
+                    let _ = InvalidateRect(Some(tab.button), None, false);
                 }
             }
         }
@@ -382,7 +307,7 @@ impl App {
     }
 
     pub(super) unsafe fn restore_focus(&self) {
-        if self.address_focus {
+        if self.address_focus && !self.clean {
             let _ = SetFocus(Some(self.toolbar.address));
             SendMessageW(
                 self.toolbar.address,
@@ -405,73 +330,117 @@ impl App {
         }
     }
 
+    unsafe fn drag_tab(&mut self, id: usize, point: POINT) {
+        let Some((dragging, origin)) = self.tab_drag else {
+            return;
+        };
+        let threshold = 6 * GetDpiForWindow(self.hwnd).max(96) as i32 / 96;
+        if self.locked || dragging != id || (point.x - origin).abs() < threshold {
+            return;
+        }
+        let Some(source) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let Some(destination) = self.tabs.iter().position(|tab| {
+            if tab.id == id || !IsWindowVisible(tab.button).as_bool() {
+                return false;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(tab.button, &mut rect).is_ok() && PtInRect(&rect, point).as_bool()
+        }) else {
+            return;
+        };
+        let active = self.active_tab_id();
+        let tab = self.tabs.remove(source);
+        self.tabs.insert(destination, tab);
+        self.active = self
+            .tabs
+            .iter()
+            .position(|tab| Some(tab.id) == active)
+            .unwrap_or(destination);
+        self.tab_drag = Some((id, point.x));
+        self.layout();
+    }
+
+    pub(super) fn active_tab_id(&self) -> Option<usize> {
+        self.tabs.get(self.active).map(|tab| tab.id)
+    }
+
+    unsafe fn reveal_chrome(&mut self) {
+        if self.clean {
+            self.clean = false;
+            self.layout();
+        }
+    }
+
+    unsafe fn find_in_page(&self) {
+        let Some(view) = self.active_core() else {
+            return;
+        };
+        let Some(environment) = &self.environment else {
+            return;
+        };
+        let result = (|| {
+            let find = view.cast::<ICoreWebView2_28>()?.Find()?;
+            let options = environment
+                .cast::<ICoreWebView2Environment15>()?
+                .CreateFindOptions()?;
+            find.Start(
+                &options,
+                &FindStartCompletedHandler::create(Box::new(|_| Ok(()))),
+            )
+        })();
+        if let Err(error) = result {
+            show_error(self.hwnd, &error);
+        }
+    }
+
     pub(super) unsafe fn layout(&self) {
         let mut client = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut client);
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
-        let px = |value| value * dpi / 96;
-        let gap = px(6);
-        let row = px(32);
-        let band = row * 2 + gap * 3;
-        let width = client.right;
-        let toolbar = &self.toolbar;
-        let count = self.tabs.len().max(1) as i32;
-        let max_tabs_width = width - px(98);
-        let tab_width = ((max_tabs_width - gap) / count).clamp(px(48), px(180));
-        let visible_tabs = ((max_tabs_width - gap) / tab_width).max(1) as usize;
-        let first_visible = (self.active + 1).saturating_sub(visible_tabs);
-        let mut x = gap;
+        let px = |v| v * dpi / 96;
+        let preview = self.opacity_preview.is_some();
+        self.toolbar.update_fonts(dpi);
+        let bands = ui::Bands::new(dpi, client.bottom, self.clean, self.tabs.len(), preview);
+        self.toolbar
+            .arrange(client.right, &bands, self.clean, preview);
+        let edge = bands.edge;
+        let tabs_y = edge + bands.row;
+        let tab_room = client.right - 2 * edge - bands.row;
+        let width = (tab_room / self.tabs.len().max(1) as i32).clamp(px(68), px(180));
+        let fit = (tab_room / width).max(1) as usize;
+        let start = (self.active + 1).saturating_sub(fit);
+        let show_tabs = bands.tab_height > 0;
+        ui::place(
+            self.toolbar.add,
+            show_tabs,
+            client.right - edge - bands.row,
+            tabs_y,
+            bands.row,
+            bands.tab_height,
+        );
         for (index, tab) in self.tabs.iter().enumerate() {
-            let fits = (first_visible..first_visible + visible_tabs).contains(&index);
-            let _ = ShowWindow(tab.button, if fits { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            if fits {
-                let _ = MoveWindow(tab.button, x, gap, tab_width - gap, row, true);
-                x += tab_width;
+            let display = show_tabs && (start..start + fit).contains(&index);
+            let x = edge + width * index.saturating_sub(start) as i32;
+            ui::place(tab.button, display, x, tabs_y, width, bands.tab_height);
+            if display {
+                let _ = InvalidateRect(Some(tab.button), None, true);
             }
-            SendMessageW(
-                tab.button,
-                BM_SETCHECK,
-                Some(WPARAM(usize::from(index == self.active))),
-                None,
-            );
             if let Some(controller) = &tab.controller {
                 let bounds = RECT {
-                    left: 0,
-                    top: band,
-                    right: width,
-                    bottom: client.bottom.max(band),
+                    left: edge,
+                    top: bands.web_top,
+                    right: (client.right - edge).max(edge),
+                    bottom: bands.web_bottom,
                 };
                 let _ = controller.SetBounds(bounds);
-                let _ = controller
-                    .SetIsVisible(self.visible && index == self.active && client.bottom > band);
+                let _ = controller.SetIsVisible(
+                    self.visible && index == self.active && bounds.bottom > bounds.top,
+                );
             }
         }
-        let _ = MoveWindow(toolbar.add, x, gap, px(30), row, true);
-        let _ = MoveWindow(toolbar.close, x + px(34), gap, px(52), row, true);
-        let mut x = gap;
-        let y = row + gap * 2;
-        for (control, w) in [
-            (toolbar.back, 46),
-            (toolbar.forward, 46),
-            (toolbar.reload, 54),
-        ] {
-            let _ = MoveWindow(control, x, y, px(w), row, true);
-            x += px(w) + gap;
-        }
-        let address_width = (width - x - px(187)).max(px(25));
-        let _ = MoveWindow(
-            toolbar.address,
-            x,
-            y + px(3),
-            address_width,
-            row - px(6),
-            true,
-        );
-        x += address_width + gap;
-        for (control, w) in [(toolbar.go, 38), (toolbar.opacity, 51), (toolbar.lock, 80)] {
-            let _ = MoveWindow(control, x, y, px(w), row, true);
-            x += px(w) + gap;
-        }
+        let _ = InvalidateRect(Some(self.hwnd), None, true);
     }
 
     pub(super) unsafe fn mute_tabs(&mut self, hide: bool) {
@@ -508,6 +477,24 @@ unsafe extern "system" fn tab_subclass(
     id: usize,
     data: usize,
 ) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN | WM_MOUSEMOVE => {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_ok() {
+                if msg == WM_LBUTTONDOWN {
+                    mutate(|app| app.tab_drag = Some((id, point.x)));
+                } else if wparam.0 & 1 != 0 && GetCapture() == hwnd {
+                    mutate(|app| app.drag_tab(id, point));
+                }
+            }
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => mutate(|app| app.tab_drag = None),
+        _ => {}
+    }
+    if msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU {
+        let _ = PostMessageW(Some(HWND(data as *mut _)), TAB_MENU, WPARAM(id), LPARAM(0));
+        return LRESULT(0);
+    }
     if msg == WM_MBUTTONUP {
         let top = HWND(data as *mut _);
         mutate(|app| {
@@ -520,6 +507,59 @@ unsafe extern "system" fn tab_subclass(
         return LRESULT(0);
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
+    let Some(button) = APP.with(|cell| {
+        cell.borrow().as_ref().and_then(|app| {
+            app.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| tab.button)
+        })
+    }) else {
+        return;
+    };
+    let mut anchor = RECT::default();
+    let _ = GetWindowRect(button, &mut anchor);
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("刷新标签页"));
+    let _ = AppendMenuW(menu, MF_STRING, 2, w!("复制标签页"));
+    let _ = AppendMenuW(menu, MF_STRING, 3, w!("关闭标签页"));
+    let _ = AppendMenuW(menu, MF_STRING, 4, w!("关闭其他标签页"));
+    let action = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        anchor.left,
+        anchor.bottom,
+        Some(0),
+        hwnd,
+        None,
+    )
+    .0;
+    let _ = DestroyMenu(menu);
+    mutate(|app| {
+        let Some(index) = app.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        match action {
+            1 => {
+                if let Some(view) = app.tabs[index].controller.as_ref().and_then(core) {
+                    let _ = view.Reload();
+                }
+            }
+            2 => app.new_tab(app.tabs[index].session_url(), false),
+            3 => app.close_tab(index),
+            4 => {
+                for other in (0..app.tabs.len()).rev() {
+                    if other != index {
+                        app.close_tab(other);
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
 }
 
 impl Tab {
@@ -541,6 +581,16 @@ impl Tab {
         } else {
             "about:blank".into()
         }
+    }
+}
+
+unsafe fn navigate(view: &ICoreWebView2, target: &str) -> Result<()> {
+    if target == "about:blank" {
+        let page = include_str!("../../Resources/start-page.html")
+            .replace(" autofocus required", " required");
+        view.NavigateToString(&HSTRING::from(page))
+    } else {
+        view.Navigate(&HSTRING::from(target))
     }
 }
 

@@ -1,3 +1,4 @@
+use super::{MIN_HEIGHT, MIN_WIDTH};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, os::windows::fs::OpenOptionsExt, path::PathBuf};
 
@@ -5,6 +6,7 @@ use std::{fs, io, os::windows::fs::OpenOptionsExt, path::PathBuf};
 #[serde(default)]
 pub(super) struct State {
     pub opacity: u8,
+    pub clean: bool,
     pub bounds: Option<[i32; 4]>,
     pub tabs: Vec<String>,
     pub active: usize,
@@ -14,6 +16,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             opacity: 100,
+            clean: false,
             bounds: None,
             tabs: Vec::new(),
             active: 0,
@@ -24,12 +27,12 @@ impl Default for State {
 impl State {
     fn from_json(bytes: &[u8]) -> Self {
         let mut state = serde_json::from_slice::<Self>(bytes).unwrap_or_default();
-        if !matches!(state.opacity, 25 | 50 | 75 | 100) {
+        if !(1..=100).contains(&state.opacity) {
             state.opacity = 100;
         }
         state.bounds = state.bounds.filter(|[left, top, right, bottom]| {
-            (420..=16384).contains(&(i64::from(*right) - i64::from(*left)))
-                && (260..=16384).contains(&(i64::from(*bottom) - i64::from(*top)))
+            (i64::from(MIN_WIDTH)..=16384).contains(&(i64::from(*right) - i64::from(*left)))
+                && (i64::from(MIN_HEIGHT)..=16384).contains(&(i64::from(*bottom) - i64::from(*top)))
         });
         for url in &mut state.tabs {
             if !is_session_url(url) {
@@ -97,7 +100,8 @@ mod tests {
             std::env::temp_dir().join(format!("traychrome-state-test-{}", std::process::id())),
         );
         let state = State {
-            opacity: 50,
+            opacity: 53,
+            clean: true,
             bounds: Some([40, 55, 790, 595]),
             tabs: vec!["https://example.test/".into(), "https://other.test/".into()],
             active: 1,

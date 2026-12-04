@@ -112,7 +112,8 @@ def trial(variant, exe, number, run_dir, fixture, tab_count):
     size = "900x650" if rust else f"{round(900 / DPI_SCALE)}x{round(650 / DPI_SCALE)}"
     extras = [f"{page}-t{n}" for n in range(2, tab_count + 1)]
     proc = launch(exe, profile, fixture.url + "/" + page, size=size,
-                  tabs=[f"{fixture.url}/{name}" for name in extras])
+                  tabs=[f"{fixture.url}/{name}" for name in extras],
+                  switches=("--instance-hotkey", "Ctrl+Alt+Shift+F9"))
     seen_pids = set()
     try:
         native_class = "TrayChromeRustPrototype" if rust else None
@@ -124,10 +125,7 @@ def trial(variant, exe, number, run_dir, fixture, tab_count):
         shown = stable_memory(proc.pid, 2)
         left, top, right, bottom = bounds(hwnd)
         seen_pids |= children(proc.pid)
-        if rust:
-            press(0x11, 0x12, 0x10, ord("B"))
-        else:
-            press(0x12, ord("X"))
+        press(0x11, 0x12, 0x10, 0x78)
         wait_for(lambda: not visible(hwnd), f"{page} hidden")
         hidden = stable_memory(proc.pid, 2)
         seen_pids |= children(proc.pid)

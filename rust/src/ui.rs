@@ -1,0 +1,559 @@
+use super::*;
+use windows::Win32::UI::Controls::*;
+
+const SS_CENTERIMAGE: u32 = 0x0000_0200;
+const FRAME: COLORREF = COLORREF(0x30302d);
+const CHROME: COLORREF = COLORREF(0x3c3c3c);
+const ADDRESS_SURFACE: COLORREF = COLORREF(0x494949);
+const FOREGROUND: COLORREF = COLORREF(0xf2f2f2);
+const SUBDUED: COLORREF = COLORREF(0xc6c6c6);
+const ACCENT: COLORREF = COLORREF(0xf1b879);
+
+pub(super) struct Bands {
+    pub edge: i32,
+    pub row: i32,
+    pub tab_height: i32,
+    pub web_top: i32,
+    pub web_bottom: i32,
+    pub bottom_top: i32,
+}
+
+impl Bands {
+    pub fn new(dpi: i32, height: i32, clean: bool, tabs: usize, slider: bool) -> Self {
+        let edge = 6 * dpi / 96;
+        let row = 34 * dpi / 96;
+        let tab_height = if !clean && tabs > 1 { 26 * dpi / 96 } else { 0 };
+        let controls = if clean { 0 } else { row };
+        let panel = if !clean && slider { row } else { 0 };
+        let web_top = edge + controls + tab_height;
+        let bottom_top = (height - edge - controls).max(web_top);
+        let web_bottom = (bottom_top - panel).max(web_top);
+        Self {
+            edge,
+            row,
+            tab_height,
+            web_top,
+            web_bottom,
+            bottom_top,
+        }
+    }
+}
+
+pub(super) struct Toolbar {
+    pub address: HWND,
+    pub lock: HWND,
+    pub opacity: HWND,
+    pub add: HWND,
+    pub slider: HWND,
+    pub slider_label: HWND,
+    pub more: HWND,
+    drag: HWND,
+    find: HWND,
+    hide: HWND,
+    back: HWND,
+    forward: HWND,
+    reload: HWND,
+    pub pin: HWND,
+    bottom_drag: HWND,
+    fonts: RefCell<Fonts>,
+}
+
+impl Toolbar {
+    pub unsafe fn create(hwnd: HWND, instance: HINSTANCE) -> Result<Self> {
+        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES | ICC_WIN95_CLASSES,
+        });
+        let button =
+            |label, id| control(hwnd, instance, w!("BUTTON"), label, id, BS_OWNERDRAW as u32);
+        let toolbar = Self {
+            address: control(
+                hwnd,
+                instance,
+                w!("EDIT"),
+                w!(""),
+                ADDRESS,
+                ES_AUTOHSCROLL as u32,
+            )?,
+            lock: button(w!("锁定窗口"), LOCK)?,
+            opacity: button(w!("100%"), OPACITY)?,
+            slider: control(
+                hwnd,
+                instance,
+                TRACKBAR_CLASSW,
+                w!("窗口不透明度"),
+                SLIDER,
+                TBS_NOTICKS,
+            )?,
+            slider_label: control(
+                hwnd,
+                instance,
+                w!("STATIC"),
+                w!("窗口不透明度"),
+                0,
+                SS_CENTERIMAGE,
+            )?,
+            add: button(w!("新建标签页"), NEW)?,
+            more: button(w!("更多"), MORE)?,
+            drag: button(w!("拖动窗口"), DRAG)?,
+            find: button(w!("页内查找"), FIND)?,
+            hide: button(w!("收起到托盘"), HIDE)?,
+            back: button(w!("后退"), BACK)?,
+            forward: button(w!("前进"), FORWARD)?,
+            reload: button(w!("刷新"), RELOAD)?,
+            pin: button(w!("窗口置顶"), PIN)?,
+            bottom_drag: button(w!("移动窗口"), DRAG)?,
+            fonts: RefCell::new(Fonts::default()),
+        };
+        let _ = SetWindowSubclass(toolbar.drag, Some(drag_proc), DRAG, hwnd.0 as usize);
+        let _ = SetWindowSubclass(toolbar.bottom_drag, Some(drag_proc), DRAG, hwnd.0 as usize);
+        SendMessageW(
+            toolbar.address,
+            EM_SETMARGINS,
+            Some(WPARAM(3)),
+            Some(LPARAM(6 | (6 << 16))),
+        );
+        SendMessageW(
+            toolbar.address,
+            EM_SETCUEBANNER,
+            Some(WPARAM(1)),
+            Some(LPARAM(w!("搜索或输入网址").0 as isize)),
+        );
+        SendMessageW(
+            toolbar.slider,
+            TBM_SETRANGEMAX,
+            Some(WPARAM(0)),
+            Some(LPARAM(100)),
+        );
+        SendMessageW(
+            toolbar.slider,
+            TBM_SETPAGESIZE,
+            Some(WPARAM(0)),
+            Some(LPARAM(10)),
+        );
+        toolbar.add_tooltips(hwnd, instance);
+        Ok(toolbar)
+    }
+
+    unsafe fn add_tooltips(&self, parent: HWND, instance: HINSTANCE) {
+        let Ok(tip) = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            None,
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return;
+        };
+        for (button, label) in [
+            (self.drag, w!("拖动窗口")),
+            (self.find, w!("页内查找 (Ctrl+F)")),
+            (self.lock, w!("锁定 / 解锁窗口")),
+            (self.hide, w!("收起到托盘")),
+            (self.add, w!("新建标签页 (Ctrl+T)")),
+            (self.back, w!("后退 (Alt+←)")),
+            (self.forward, w!("前进 (Alt+→)")),
+            (self.reload, w!("刷新 (Ctrl+R)")),
+            (self.pin, w!("窗口置顶")),
+            (self.opacity, w!("窗口不透明度")),
+            (self.more, w!("更多")),
+            (self.bottom_drag, w!("拖动窗口")),
+        ] {
+            let tool = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: parent,
+                uId: button.0 as usize,
+                lpszText: windows::core::PWSTR(label.0.cast_mut()),
+                ..Default::default()
+            };
+            SendMessageW(
+                tip,
+                TTM_ADDTOOLW,
+                None,
+                Some(LPARAM((&tool as *const TTTOOLINFOW) as isize)),
+            );
+        }
+    }
+
+    pub unsafe fn update_fonts(&self, dpi: i32) {
+        let mut fonts = self.fonts.borrow_mut();
+        if fonts.dpi == dpi {
+            return;
+        }
+        let next = Fonts {
+            dpi,
+            normal: make_font("Segoe UI", 12 * dpi / 96, FW_NORMAL),
+            selected: make_font("Segoe UI", 12 * dpi / 96, FW_SEMIBOLD),
+            icons: make_font("Segoe MDL2 Assets", 14 * dpi / 96, FW_NORMAL),
+        };
+        for control in [self.address, self.slider_label] {
+            if !next.normal.is_invalid() {
+                SendMessageW(
+                    control,
+                    WM_SETFONT,
+                    Some(WPARAM(next.normal.0 as usize)),
+                    None,
+                );
+            }
+        }
+        *fonts = next;
+    }
+
+    pub unsafe fn arrange(&self, width: i32, bands: &Bands, clean: bool, preview: bool) {
+        let edge = bands.edge;
+        let row = bands.row;
+        let right = width - edge;
+        for (button, x, y, w, h) in [
+            (self.drag, edge, edge, row, row),
+            (self.find, edge + row, edge, row, row),
+            (
+                self.address,
+                edge + row * 2,
+                edge + row / 5,
+                (width - 2 * edge - 4 * row).max(1),
+                row * 3 / 5,
+            ),
+            (self.lock, right - 2 * row, edge, row, row),
+            (self.hide, right - row, edge, row, row),
+            (self.back, edge, bands.bottom_top, row, row),
+            (self.forward, edge + row, bands.bottom_top, row, row),
+            (self.reload, edge + 2 * row, bands.bottom_top, row, row),
+            (self.pin, edge + 3 * row, bands.bottom_top, row, row),
+            (
+                self.opacity,
+                edge + 4 * row,
+                bands.bottom_top,
+                row * 3 / 2,
+                row,
+            ),
+            (self.more, edge + row * 11 / 2, bands.bottom_top, row, row),
+            (self.bottom_drag, right - row, bands.bottom_top, row, row),
+        ] {
+            place(button, !clean, x, y, w, h);
+        }
+        let label_width = 3 * row;
+        place(
+            self.slider_label,
+            !clean && preview,
+            edge * 2,
+            bands.web_bottom,
+            label_width,
+            row,
+        );
+        place(
+            self.slider,
+            !clean && preview,
+            edge * 2 + label_width,
+            bands.web_bottom,
+            (width - 3 * edge - label_width).max(1),
+            row,
+        );
+    }
+}
+
+#[derive(Default)]
+struct Fonts {
+    dpi: i32,
+    normal: HFONT,
+    selected: HFONT,
+    icons: HFONT,
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for font in [self.normal, self.selected, self.icons] {
+            if !font.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+            }
+        }
+    }
+}
+
+unsafe fn make_font(face: &str, height: i32, weight: FONT_WEIGHT) -> HFONT {
+    let mut logfont = LOGFONTW {
+        lfHeight: -height,
+        lfWeight: weight.0 as i32,
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: CLEARTYPE_QUALITY,
+        ..Default::default()
+    };
+    for (slot, value) in logfont.lfFaceName.iter_mut().zip(face.encode_utf16()) {
+        *slot = value;
+    }
+    CreateFontIndirectW(&logfont)
+}
+
+pub(super) unsafe fn place(hwnd: HWND, show: bool, x: i32, y: i32, w: i32, h: i32) {
+    if show {
+        let _ = MoveWindow(hwnd, x, y, w.max(1), h.max(1), true);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub(super) unsafe fn control(
+    hwnd: HWND,
+    instance: HINSTANCE,
+    class: PCWSTR,
+    label: PCWSTR,
+    id: usize,
+    flags: u32,
+) -> Result<HWND> {
+    let handle = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class,
+        label,
+        WS_CHILD | WS_TABSTOP | WINDOW_STYLE(flags),
+        0,
+        0,
+        1,
+        1,
+        Some(hwnd),
+        Some(HMENU(id as *mut _)),
+        Some(instance),
+        None,
+    )?;
+    let font = GetStockObject(DEFAULT_GUI_FONT);
+    SendMessageW(
+        handle,
+        WM_SETFONT,
+        Some(WPARAM(font.0 as usize)),
+        Some(LPARAM(1)),
+    );
+    Ok(handle)
+}
+
+unsafe extern "system" fn drag_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    if msg == WM_LBUTTONDOWN {
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let packed = (point.x as u16 as u32) | (u32::from(point.y as u16) << 16);
+        let _ = ReleaseCapture();
+        let _ = PostMessageW(
+            Some(HWND(data as *mut _)),
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTCAPTION as usize),
+            LPARAM(packed as isize),
+        );
+        return LRESULT(0);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+pub(super) unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let mut area = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut area);
+    let x = lparam.0 as i16 as i32;
+    let y = (lparam.0 >> 16) as i16 as i32;
+    let edge = 6 * GetDpiForWindow(hwnd).max(96) as i32 / 96;
+    let clean = APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|state| state.as_ref().map(|app| app.clean))
+            .unwrap_or(false)
+    });
+    let middle = (area.right - area.left) / 3;
+    if clean && y < area.top + edge && x >= area.left + middle && x < area.right - middle {
+        return LRESULT(HTCAPTION as isize);
+    }
+    let hit = match (
+        x < area.left + edge,
+        x >= area.right - edge,
+        y < area.top + edge,
+        y >= area.bottom - edge,
+    ) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, _, _, _) => HTLEFT,
+        (_, true, _, _) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ => HTCLIENT,
+    };
+    LRESULT(hit as isize)
+}
+
+pub(super) unsafe fn shape(hwnd: HWND) {
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    let corner = 16 * GetDpiForWindow(hwnd).max(96) as i32 / 96;
+    let region = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1, corner, corner);
+    if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
+        let _ = DeleteObject(HGDIOBJ(region.0));
+    }
+}
+
+unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    FillRect(dc, rect, brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+}
+
+pub(super) unsafe fn erase(hwnd: HWND, dc: HDC) {
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    fill(dc, &client, CHROME);
+    let edge = 6 * GetDpiForWindow(hwnd).max(96) as i32 / 96;
+    let bounds = [
+        RECT {
+            bottom: edge,
+            ..client
+        },
+        RECT {
+            top: client.bottom - edge,
+            ..client
+        },
+        RECT {
+            right: edge,
+            ..client
+        },
+        RECT {
+            left: client.right - edge,
+            ..client
+        },
+    ];
+    for rect in bounds {
+        fill(dc, &rect, FRAME);
+    }
+}
+
+pub(super) unsafe fn control_colors(dc: HDC, edit: bool) -> LRESULT {
+    let color = if edit { ADDRESS_SURFACE } else { CHROME };
+    SetTextColor(dc, FOREGROUND);
+    SetBkColor(dc, color);
+    SetDCBrushColor(dc, color);
+    LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+}
+
+pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
+    let id = item.CtlID as usize;
+    let dc = item.hDC;
+    let (active, locked, pinned, text_font, icon_font) = APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|state| {
+                state.as_ref().map(|app| {
+                    let active = app.active_tab_id() == Some(id);
+                    let fonts = app.toolbar.fonts.borrow();
+                    let text_font = if active { fonts.selected } else { fonts.normal };
+                    (active, app.locked, app.pinned, text_font, fonts.icons)
+                })
+            })
+            .unwrap_or_default()
+    });
+    let pushed = (item.itemState.0 & ODS_SELECTED.0) != 0;
+    let focus = (item.itemState.0 & ODS_FOCUS.0) != 0;
+    fill(
+        dc,
+        &item.rcItem,
+        if pushed { COLORREF(0x555555) } else { CHROME },
+    );
+    let text_color = if (id == PIN && pinned) || (id == LOCK && locked) {
+        ACCENT
+    } else if id >= TAB_BUTTON && !active {
+        SUBDUED
+    } else {
+        FOREGROUND
+    };
+    let (glyph, fallback) = match id {
+        DRAG => (0xe700, "☰"),
+        FIND => (0xe721, "⌕"),
+        LOCK if locked => (0xe72e, "●"),
+        LOCK => (0xe785, "○"),
+        HIDE => (0xe711, "×"),
+        NEW => (0xe710, "+"),
+        BACK => (0xe72b, "‹"),
+        FORWARD => (0xe72a, "›"),
+        RELOAD => (0xe72c, "⟳"),
+        PIN => (0xe718, "↑"),
+        MORE => (0xe712, "…"),
+        _ => (0, ""),
+    };
+    let mut buffer = [0u16; 128];
+    let (len, font) = if glyph == 0 {
+        (
+            GetWindowTextW(item.hwndItem, &mut buffer).max(0) as usize,
+            text_font,
+        )
+    } else {
+        buffer[0] = if icon_font.is_invalid() {
+            fallback.encode_utf16().next().unwrap_or(0)
+        } else {
+            glyph
+        };
+        (1, icon_font)
+    };
+    let saved = SaveDC(dc);
+    if !font.is_invalid() {
+        SelectObject(dc, HGDIOBJ(font.0));
+    } else {
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, text_color);
+    let mut rect = item.rcItem;
+    if id >= TAB_BUTTON {
+        rect.left += 6;
+        rect.right -= 8;
+        let sep = RECT {
+            left: item.rcItem.right - 1,
+            top: rect.top + 5,
+            right: item.rcItem.right,
+            bottom: rect.bottom - 5,
+        };
+        fill(dc, &sep, COLORREF(0x606060));
+    }
+    DrawTextW(
+        dc,
+        &mut buffer[..len],
+        &mut rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if focus {
+        let mut focus_rect = item.rcItem;
+        let _ = InflateRect(&mut focus_rect, -2, -2);
+        let _ = DrawFocusRect(dc, &focus_rect);
+    }
+    let _ = RestoreDC(dc, saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_bands_follow_tab_count_and_clean_mode() {
+        let single = Bands::new(96, 400, false, 1, false);
+        let multiple = Bands::new(96, 400, false, 2, false);
+        let opacity = Bands::new(96, 400, false, 2, true);
+        let clean = Bands::new(96, 400, true, 2, true);
+        assert!(single.web_top > clean.web_top);
+        assert_eq!(multiple.web_top - single.web_top, multiple.tab_height);
+        assert!(opacity.web_bottom < multiple.web_bottom);
+        assert!(clean.web_bottom > single.web_bottom);
+        assert_eq!(
+            Bands::new(144, 600, false, 2, false).web_top,
+            multiple.web_top * 3 / 2
+        );
+    }
+}
