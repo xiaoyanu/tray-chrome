@@ -468,6 +468,30 @@ fn normalize_hotkey(text: &str) -> Option<String> {
 }
 
 pub(crate) fn desktop_shortcut(root: &Path, id: &str) -> io::Result<Value> {
+    let group = read_group(&group_path(root, id)?)?;
+    if group.apps.is_empty() {
+        return Err(invalid("App 组为空，请先添加 App"));
+    }
+    let exe = std::env::current_exe()?;
+    let root = std::path::absolute(root)?;
+    let file = create_desktop_link(
+        exe.as_os_str(),
+        &group.name,
+        [
+            std::ffi::OsStr::new("--data-directory"),
+            root.as_os_str(),
+            std::ffi::OsStr::new("--launch-app-group"),
+            std::ffi::OsStr::new(id),
+        ],
+    )?;
+    Ok(json!(file))
+}
+
+pub(crate) fn create_desktop_link<'a>(
+    executable: &std::ffi::OsStr,
+    title: &str,
+    arguments: impl IntoIterator<Item = &'a std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
     use webview2_com::CoTaskMemPWSTR;
     use windows::{
         core::{Interface, HSTRING},
@@ -481,11 +505,7 @@ pub(crate) fn desktop_shortcut(root: &Path, id: &str) -> io::Result<Value> {
             },
         },
     };
-    let group = read_group(&group_path(root, id)?)?;
-    let exe = std::env::current_exe()?;
-    let root = std::path::absolute(root)?;
-    let base = group
-        .name
+    let base: String = title
         .chars()
         .map(|letter| {
             if letter.is_control() || "<>:\"/\\|?*".contains(letter) {
@@ -495,8 +515,14 @@ pub(crate) fn desktop_shortcut(root: &Path, id: &str) -> io::Result<Value> {
             }
         })
         .take(90)
-        .collect::<String>();
+        .collect();
     let base = base.trim_matches(|letter: char| letter.is_whitespace() || letter == '.');
+    let base = if base.is_empty() { "网页" } else { base };
+    let args = arguments
+        .into_iter()
+        .map(|arg| quote_argument(&arg.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
@@ -507,23 +533,13 @@ pub(crate) fn desktop_shortcut(root: &Path, id: &str) -> io::Result<Value> {
             let desktop = PathBuf::from(CoTaskMemPWSTR::from(desktop).to_string());
             let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(io::Error::other)?;
-            let root = root.to_string_lossy();
-            let trailing = root
-                .chars()
-                .rev()
-                .take_while(|character| *character == '\\')
-                .count();
-            let args = format!(
-                r#"--data-directory "{root}{}" --launch-app-group "{id}""#,
-                "\\".repeat(trailing)
-            );
             shortcut
-                .SetPath(&HSTRING::from(exe.as_os_str()))
+                .SetPath(&HSTRING::from(executable))
                 .map_err(io::Error::other)?;
             shortcut
                 .SetArguments(&HSTRING::from(args))
                 .map_err(io::Error::other)?;
-            if let Some(parent) = exe.parent() {
+            if let Some(parent) = Path::new(executable).parent() {
                 shortcut
                     .SetWorkingDirectory(&HSTRING::from(parent.as_os_str()))
                     .map_err(io::Error::other)?;
@@ -549,13 +565,39 @@ pub(crate) fn desktop_shortcut(root: &Path, id: &str) -> io::Result<Value> {
                     let _ = fs::remove_file(&path);
                     return Err(io::Error::other(err));
                 }
-                return Ok(json!(path));
+                return Ok(path);
             }
             Err(invalid("桌面上同名快捷方式太多"))
         })();
         CoUninitialize();
         result
     }
+}
+
+fn quote_argument(argument: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for character in argument.chars() {
+        if character == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let count = if character == '"' {
+            backslashes * 2 + 1
+        } else {
+            backslashes
+        };
+        quoted.extend(std::iter::repeat_n('\\', count));
+        quoted.push(character);
+        backslashes = 0;
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+pub(crate) fn launch_file(root: &Path, path: &Path, exe: &Path) -> io::Result<()> {
+    launch_group_file(root, path, None, exe)
 }
 
 pub(crate) fn launch(root: &Path, id: &str, exe: &Path) -> io::Result<()> {
@@ -567,7 +609,11 @@ pub(crate) fn launch_entry(root: &Path, id: &str, index: usize, exe: &Path) -> i
 }
 
 fn launch_group(root: &Path, id: &str, index: Option<usize>, exe: &Path) -> io::Result<()> {
-    let path = group_path(root, id)?;
+    launch_group_file(root, &group_path(root, id)?, index, exe)
+}
+
+fn launch_group_file(root: &Path, path: &Path, index: Option<usize>, exe: &Path) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
     let mut group = read_group(&path)?;
     resolve_icons(
         &mut group,
@@ -872,7 +918,7 @@ fn icon_from_frame(bytes: &[u8]) -> io::Result<HICON> {
         .map_err(invalid)
 }
 
-fn png_icon(bytes: &[u8]) -> io::Result<HICON> {
+pub(super) fn png_icon(bytes: &[u8]) -> io::Result<HICON> {
     if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return Err(invalid("PNG 图标格式不正确。"));
     }
@@ -952,6 +998,13 @@ fn gdip_status(status: Status) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_arguments_preserve_spaces_quotes_and_trailing_slashes() {
+        assert_eq!(quote_argument(r"C:\Data Dir\"), "\"C:\\Data Dir\\\\\"");
+        assert_eq!(quote_argument("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_argument(""), "\"\"");
+    }
 
     #[test]
     fn csharp_group_round_trips_all_layout_fields() {

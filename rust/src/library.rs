@@ -2,7 +2,7 @@ use super::*;
 use std::path::Path;
 
 const DYNAMIC: usize = 0x7100;
-const HOME: &str = "https://traychrome.invalid/";
+const HOME: &str = preferences::START_PAGE;
 
 fn snapshot() -> Option<(PathBuf, HWND)> {
     APP.with(|state| {
@@ -106,22 +106,41 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
         return;
     };
     let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOW, w!("显示 / 收起窗口"));
-    let _ = AppendMenuW(menu, MF_STRING, LOCK, w!("锁定 / 解锁窗口"));
-    let _ = AppendMenuW(menu, MF_STRING, CLEAN, w!("切换极简模式  Ctrl+Shift+B"));
-    let ads_enabled = APP.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .is_some_and(|app| app.preferences.adblock.enabled)
+    let (lock_label, checked) = APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref().expect("main window");
+        let lock = app
+            .lock_key
+            .map(|key| format!("锁定模式（鼠标穿透）    {}", key.label()))
+            .unwrap_or_else(|| "锁定模式（鼠标穿透）".into());
+        (
+            lock,
+            [
+                app.locked,
+                app.clean,
+                app.preferences.animation,
+                app.preferences.adblock.enabled,
+            ],
+        )
     });
-    let flags = if ads_enabled {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    let _ = AppendMenuW(menu, flags, AD_BLOCK, w!("广告拦截"));
-    let _ = AppendMenuW(menu, MF_STRING, AD_SETTINGS, w!("广告拦截设置"));
+    for ((action, label), checked) in [
+        (LOCK, lock_label.as_str()),
+        (CLEAN, "极简模式"),
+        (ANIMATION, "启用动画"),
+        (AD_BLOCK, "广告拦截"),
+    ]
+    .into_iter()
+    .zip(checked)
+    {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+            action,
+            &HSTRING::from(label),
+        );
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置 (&S)"));
     let urls = if let Ok(child) = CreatePopupMenu() {
         let urls = bookmark_entries(child, &root);
         if AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("收藏夹")).is_err() {
@@ -133,8 +152,8 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     };
     let _ = AppendMenuW(menu, MF_STRING, BOOKMARK_MANAGER, w!("书签管理器"));
     let _ = AppendMenuW(menu, MF_STRING, HISTORY, w!("历史记录"));
-    let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置"));
-    let _ = AppendMenuW(menu, MF_STRING, GROUP_MANAGER, w!("App 组管理 (G)"));
+    let _ = AppendMenuW(menu, MF_STRING, ICON_SETTINGS, w!("自定义图标..."));
+    let _ = AppendMenuW(menu, MF_STRING, GROUP_MANAGER, w!("App 组管理 (&G)"));
     let mut group_ids = Vec::new();
     let group_start = DYNAMIC + 4096;
     if let (Ok(groups), Ok(child)) = (
@@ -165,8 +184,14 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
             let _ = DestroyMenu(child);
         }
     }
+    let _ = AppendMenuW(menu, MF_STRING, RESET_WINDOW, w!("恢复默认大小和位置 (&P)"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("退出"));
+    let _ = AppendMenuW(menu, MF_STRING, SHORTCUT, w!("创建桌面快捷方式 (&C)"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, ADD_INSTANCE, w!("增加实例 (&N)"));
+    let _ = AppendMenuW(menu, MF_STRING, RESTART_INSTANCE, w!("重启实例 (&R)"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("关闭实例 (&Q)"));
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
     let _ = SetForegroundWindow(hwnd);
@@ -219,7 +244,7 @@ pub(super) unsafe fn end_group_switch(success: bool) {
 }
 
 impl Hotkey {
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         let mut parts = Vec::new();
         for (modifier, name) in [
             (MOD_CONTROL, "Ctrl"),
@@ -332,15 +357,18 @@ impl App {
             }
             self.boss_key = desired;
         }
-        if let Some(replacement) = icon.or_else(|| LoadIconW(None, IDI_APPLICATION).ok()) {
-            self.tray.hIcon = replacement;
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
-            if let Some(previous) = std::mem::replace(&mut self.custom_icon, icon) {
-                let _ = DestroyIcon(previous);
+        self.boss_override = Some(desired);
+        if let Some(icon) = icon {
+            self.replace_icon(icon_path.expect("loaded icon has a path"), icon);
+        } else {
+            let path = PathBuf::from(preferences::DEFAULT_ICON);
+            if let Ok(icon) = groups::load_icon(&path) {
+                self.replace_icon(path, icon);
             }
-            self.icon_path = icon_path;
         }
+        self.icon_override = true;
         self.clean = entry["clean"].as_bool().unwrap_or(false);
+        self.sync_mouse_hook();
         self.replace_tabs(urls);
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
         let width = entry["width"]

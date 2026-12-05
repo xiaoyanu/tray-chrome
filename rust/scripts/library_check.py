@@ -43,9 +43,11 @@ SCRIPT = """// ==UserScript==
 // @version 1
 // @match http://127.0.0.1/*
 // @run-at document-start
-// @grant none
+// @grant GM_openInTab
+// @grant GM.openInTab
 // ==/UserScript==
 window.trayChromeMigrationCheck = document.readyState;
+window.openScriptTab = (url, active) => GM.openInTab(url, {active});
 """
 
 
@@ -210,12 +212,29 @@ def feature_check(exe, output):
             return next((target for target in devtools(port) if target.get("url") == fixture.url + "/bookmarked"), None)
         browser = wait_for(page, "browser target")
         wait_for(lambda: eval_js(browser, "window.trayChromeMigrationCheck") == "loading", "document-start script")
+        ask(scripts, "close_settings")
+        eval_js(browser, "window.openScriptTab('/script-background', false)")
+        background = wait_for(lambda: next((target for target in devtools(port)
+            if target["url"] == fixture.url + "/script-background"), None), "script background tab")
+        wait_for(lambda: eval_js(background, "document.readyState") == "complete", "background tab loaded")
+        assert eval_js(browser, "document.visibilityState") == "visible", "background open moved focus off the current tab"
+        assert eval_js(background, "document.visibilityState") == "hidden"
+        eval_js(browser, "window.openScriptTab('/script-foreground', true)")
+        foreground = wait_for(lambda: next((target for target in devtools(port)
+            if target["url"] == fixture.url + "/script-foreground"), None), "script foreground tab")
+        wait_for(lambda: eval_js(foreground, "document.visibilityState") == "visible", "script activates foreground tab")
+        send_message(hwnd, ACTION, 6, 0)
+        send_message(hwnd, ACTION, 6, 0)
+        wait_for(lambda: eval_js(browser, "document.visibilityState") == "visible", "original tab active again")
+        send_message(hwnd, ACTION, 26, 0)
+        scripts = wait_for(lambda: panel(port, "scripts"), "scripts settings reopened")
+        wait_for(lambda: eval_js(scripts, "document.querySelector('#rows input[type=checkbox]') != null"), "script row ready")
         eval_js(scripts, "document.querySelector('#rows input[type=checkbox]').click()")
         wait_for(lambda: ask(scripts, "list")[0]["enabled"] is False, "disabled script persisted")
         send_message(hwnd, ACTION, 11, 0)
         wait_for(lambda: fixture.seen("ready", "bookmarked", 3), "disabled script page reloaded")
         assert eval_js(browser, "window.trayChromeMigrationCheck") is None
-        check.append("script URL intercepted, preview/confirmation, document-start injection, disable on reload")
+        check.append("script URL intercepted, preview/confirmation, document-start injection, foreground/background tabs, disable on reload")
 
         click_label(scripts, "App 组")
         wait_for(lambda: find_owned(proc.pid, "App 组管理"), "App group window")

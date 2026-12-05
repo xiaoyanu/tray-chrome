@@ -61,6 +61,8 @@ struct Window {
 
 #[derive(Clone, Copy)]
 enum SettingsTab {
+    Window,
+    Appearance,
     Scripts,
     Browser,
     Ads,
@@ -69,6 +71,8 @@ enum SettingsTab {
 impl SettingsTab {
     fn id(self) -> &'static str {
         match self {
+            Self::Window => "window",
+            Self::Appearance => "appearance",
             Self::Scripts => "scripts",
             Self::Browser => "browser",
             Self::Ads => "ads",
@@ -111,6 +115,22 @@ static REPLIES: OnceLock<Mutex<Vec<Reply>>> = OnceLock::new();
 
 pub(super) unsafe fn open(panel: Panel, install: Option<String>) {
     open_at(panel, install, SettingsTab::Scripts);
+}
+
+pub(super) unsafe fn open_window_settings() {
+    open_at(Panel::Settings, None, SettingsTab::Window);
+}
+
+pub(super) unsafe fn open_icon_settings() {
+    open_at(Panel::Settings, None, SettingsTab::Appearance);
+    if WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .get(&Panel::Settings)
+            .is_some_and(|window| window.ready)
+    }) {
+        post(Panel::Settings, json!({"event":"icon_settings"}));
+    }
 }
 
 pub(super) unsafe fn open_browser_settings() {
@@ -372,7 +392,7 @@ unsafe fn show_settings_tab(panel: Panel) {
     };
     post(
         panel,
-        json!({"event":"settings_tab","tab":settings_tab.id()}),
+        json!({"event":"settings_tab","tab":settings_tab.id(), "icon": matches!(settings_tab, SettingsTab::Appearance)}),
     );
     if let Some(url) = url {
         post(panel, json!({"event":"script_install","url":url}));
@@ -411,7 +431,9 @@ pub(super) unsafe fn proxy_toggled(enabled: bool, pending: bool) {
 
 unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, request: Request) {
     let Request { id, op, args } = request;
-    if panel == Panel::Groups && matches!(op.as_str(), "pick_icon" | "read_group_file") {
+    if (panel == Panel::Settings && op == "pick_icon")
+        || (panel == Panel::Groups && matches!(op.as_str(), "pick_icon" | "read_group_file"))
+    {
         let hwnd = HWND(window as *mut _);
         FILE_REQUESTS.with(|queue| {
             queue.borrow_mut().push(FileRequest {
@@ -443,10 +465,31 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         (Panel::Settings, "browser_get" | "browser_save") => {
             Some(browser_settings(op.as_str(), &args))
         }
+        (Panel::Settings, "ad_get" | "ad_save" | "ad_defaults") => {
+            Some(extra_settings(op.as_str(), &args))
+        }
         (
             Panel::Settings,
-            "appearance_get" | "appearance_save" | "ad_get" | "ad_save" | "ad_defaults",
-        ) => Some(extra_settings(op.as_str(), &args)),
+            "window_get" | "window_save" | "hotkeys_get" | "hotkeys_save" | "appearance_get"
+            | "appearance_save" | "current_zoom",
+        ) => Some(window_settings(op.as_str(), &args)),
+        (Panel::Settings, "about") => Some(Ok(json!({"version":env!("CARGO_PKG_VERSION")}))),
+        (Panel::Settings, "project_page" | "release_page") => {
+            let address = if op == "project_page" {
+                "https://github.com/xiaoyanu/tray-chrome"
+            } else {
+                "https://github.com/xiaoyanu/tray-chrome/releases"
+            };
+            Some(
+                super::window_settings::open_external(HWND(window as *mut _), address)
+                    .map(|_| Value::Null)
+                    .map_err(io::Error::other),
+            )
+        }
+        (Panel::Settings, "close_settings") => {
+            let _ = PostMessageW(Some(HWND(window as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            Some(Ok(Value::Null))
+        }
         (Panel::Settings, "proxy_restart") => {
             let hwnd = APP.with(|state| state.borrow().as_ref().map(|app| app.hwnd));
             Some(
@@ -504,6 +547,7 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
             let result = match (panel, op.as_str()) {
                 (Panel::Bookmarks, _) => bookmarks::handle(&root, &op, &args),
                 (Panel::History, _) => history::handle(&root, &op, &args),
+                (Panel::Settings, "check_update") => check_update(),
                 (Panel::Settings, _) => userscripts::handle(&root, &op, &args),
                 (Panel::Groups, "launch") => group_id(&args)
                     .and_then(|group| groups::launch(&root, group, &std::env::current_exe()?))
@@ -569,12 +613,19 @@ fn browser_settings(op: &str, args: &Value) -> io::Result<Value> {
             .ok_or_else(|| invalid("请选择是否启用代理"))?;
         let proxy =
             preferences::Proxy::parse(enabled, args["address"].as_str().unwrap_or_default())?;
+        let home = args["home"]
+            .as_str()
+            .map(preferences::homepage)
+            .transpose()?;
         let mut result = Err(invalid("浏览器尚未就绪"));
         mutate(|app| {
             result = app.update_preferences(|prefs| {
                 prefs.mobile = mobile;
                 prefs.default_zoom = zoom;
                 prefs.proxy = proxy;
+                if let Some(home) = home {
+                    prefs.home = home;
+                }
             })
         });
         result?;
@@ -585,6 +636,8 @@ fn browser_settings(op: &str, args: &Value) -> io::Result<Value> {
         Ok(json!({
             "mobile": app.preferences.mobile,
             "zoom": preferences::zoom_text(app.preferences.default_zoom),
+            "currentZoom": preferences::zoom_text(app.page_zoom()),
+            "home": app.preferences.home,
             "enabled": app.preferences.proxy.enabled,
             "address": app.preferences.proxy.address,
             "pending": app.proxy_pending()
@@ -600,12 +653,6 @@ fn extra_settings(op: &str, args: &Value) -> io::Result<Value> {
     }
 
     match op {
-        "appearance_save" => {
-            let dark = args["dark"]
-                .as_bool()
-                .ok_or_else(|| invalid("请选择外观主题"))?;
-            update(|prefs| prefs.dark_theme = dark)?;
-        }
         "ad_save" => {
             let enabled = args["enabled"]
                 .as_bool()
@@ -639,15 +686,178 @@ fn extra_settings(op: &str, args: &Value) -> io::Result<Value> {
             .as_ref()
             .ok_or_else(|| invalid("浏览器尚未就绪"))?
             .preferences;
-        if op.starts_with("ad_") {
-            Ok(json!({
-                "enabled": prefs.adblock.enabled,
-                "rules": prefs.adblock.rules.join("\n"),
-                "allow": prefs.adblock.allow.join("\n"),
-            }))
-        } else {
-            Ok(json!({"dark": prefs.dark_theme}))
+        Ok(json!({
+            "enabled": prefs.adblock.enabled,
+            "rules": prefs.adblock.rules.join("\n"),
+            "allow": prefs.adblock.allow.join("\n"),
+        }))
+    })
+}
+
+fn window_settings(op: &str, args: &Value) -> io::Result<Value> {
+    let mut result = Err(invalid("浏览器尚未就绪"));
+    mutate(|app| unsafe {
+        result = match op {
+            "window_save" => app.save_window(args),
+            "hotkeys_save" => app.save_hotkeys(args),
+            "appearance_save" => save_appearance(app, args),
+            "current_zoom" => {
+                if let Some(value) = args["zoom"].as_str().and_then(preferences::parse_zoom) {
+                    app.set_page_zoom(value);
+                    Ok(())
+                } else {
+                    Err(invalid("请输入 30–300 之间的缩放百分比"))
+                }
+            }
+            _ => Ok(()),
+        };
+    });
+    result?;
+    APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref().ok_or_else(|| invalid("浏览器尚未就绪"))?;
+        let prefs = &app.preferences;
+        let key_label =
+            |key: Option<Hotkey>| key.map(Hotkey::label).unwrap_or_else(|| "未绑定".into());
+        match op {
+            "window_get" | "window_save" => {
+                let [left, top, right, bottom] = app.normal_bounds.unwrap_or([0, 0, 360, 640]);
+                let dpi = unsafe { GetDpiForWindow(app.hwnd).max(96) } as i32;
+                Ok(
+                    json!({"width": (right-left)*96/dpi, "height": (bottom-top)*96/dpi,
+                    "pinned":app.pinned, "clean":app.clean, "animation":prefs.animation}),
+                )
+            }
+            "hotkeys_get" | "hotkeys_save" => Ok(json!({
+                "enabled": prefs.boss_enabled, "boss":prefs.boss_hotkey, "lock":prefs.lock_hotkey,
+                "pause": prefs.pause_on_boss, "actualBoss":key_label(app.boss_key),
+                "actualLock":key_label(app.lock_key), "bossOverride":app.boss_override.is_some(),
+                "lockOverride":app.lock_override.is_some()
+            })),
+            "current_zoom" => Ok(json!(preferences::zoom_text(app.page_zoom()))),
+            _ => {
+                let current_icon = app
+                    .icon_path
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .unwrap_or(&prefs.icon);
+                let icon_choice = preferences::ICONS
+                    .iter()
+                    .find(|(_, path)| *path == current_icon)
+                    .map_or("custom", |(id, _)| id);
+                Ok(
+                    json!({"dark":prefs.dark_theme, "toolbar":prefs.bottom_toolbar,
+                    "defaults": preferences::default_toolbar(), "rounded":prefs.rounded,
+                    "radius":prefs.radius, "opacity":app.opacity, "icon":icon_choice,
+                    "customIcon": if icon_choice == "custom" { current_icon } else { "" }}),
+                )
+            }
         }
+    })
+}
+
+unsafe fn save_appearance(app: &mut App, args: &Value) -> io::Result<()> {
+    let dark = args["dark"].as_bool().unwrap_or(app.preferences.dark_theme);
+    let toolbar = if let Some(selected) = args["toolbar"].as_array() {
+        preferences::TOOLBAR_ITEMS
+            .iter()
+            .filter(|(name, _)| selected.iter().any(|item| item.as_str() == Some(name)))
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    } else {
+        app.preferences.bottom_toolbar.clone()
+    };
+    let rounded = args["rounded"].as_bool().unwrap_or(app.preferences.rounded);
+    let radius = args["radius"]
+        .as_u64()
+        .filter(|value| *value <= 200)
+        .map_or(app.preferences.radius, |value| value as u8);
+    let current_icon = app.icon_path.as_deref();
+    let pending_icon = match args["icon"].as_str() {
+        None => None,
+        Some("custom") => {
+            let path = args["customIcon"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| invalid("请选择 PNG / ICO 图标文件"))?;
+            if let Some(crop) = args["croppedIcon"].as_str() {
+                Some(super::window_settings::cropped_icon(&app.data_root, crop)?)
+            } else if Some(Path::new(path)) == current_icon {
+                None
+            } else if path == app.preferences.icon {
+                Some(PathBuf::from(path))
+            } else {
+                Some(super::window_settings::save_icon_file(
+                    &app.data_root,
+                    Path::new(path),
+                )?)
+            }
+        }
+        Some(name) => {
+            let path = preferences::ICONS
+                .iter()
+                .find(|(id, _)| *id == name)
+                .ok_or_else(|| invalid("请选择图标"))?
+                .1;
+            (Some(Path::new(path)) != current_icon).then(|| PathBuf::from(path))
+        }
+    };
+    let replacement = pending_icon
+        .map(|path| groups::load_icon(&path).map(|icon| (path, icon)))
+        .transpose()?;
+    if let Err(error) = app.update_preferences(|prefs| {
+        prefs.dark_theme = dark;
+        prefs.bottom_toolbar = toolbar;
+        prefs.rounded = rounded;
+        prefs.radius = radius;
+        if let Some((path, _)) = &replacement {
+            prefs.icon = path.to_string_lossy().into_owned();
+        }
+    }) {
+        if let Some((_, icon)) = replacement {
+            let _ = DestroyIcon(icon);
+        }
+        return Err(error);
+    }
+    if let Some((path, icon)) = replacement {
+        app.replace_icon(path, icon);
+        app.icon_override = false;
+    }
+    if let Some(value) = args["opacity"].as_u64().filter(|value| *value <= 100) {
+        app.set_opacity(value as u8);
+    }
+    app.save_session()
+}
+
+fn check_update() -> io::Result<Value> {
+    let bytes = userscripts::download(
+        "https://api.github.com/repos/xiaoyanu/tray-chrome/releases?per_page=40",
+        3 * 1024 * 1024,
+        std::time::Duration::from_secs(15),
+    )?;
+    let releases: Vec<Value> = serde_json::from_slice(&bytes)?;
+    let version = |s: &str| -> Option<[u64; 3]> {
+        let mut parts = s.split('.');
+        let parsed = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ];
+        parts.next().is_none().then_some(parsed)
+    };
+    let latest = releases
+        .iter()
+        .filter(|release| release["draft"] == false && release["prerelease"] == false)
+        .filter_map(|release| {
+            let tag = release["tag_name"].as_str()?.strip_prefix("rust-v")?;
+            Some((version(tag)?, tag))
+        })
+        .max_by_key(|(version, _)| *version);
+    Ok(match latest {
+        Some((number, tag)) => {
+            json!({"tag":tag, "newer":Some(number) > version(env!("CARGO_PKG_VERSION"))})
+        }
+        None => json!({"tag":null,"newer":false}),
     })
 }
 
@@ -682,6 +892,19 @@ unsafe fn open_file_dialog(hwnd: HWND) {
             let Some(path) = path else {
                 return Ok(Value::Null);
             };
+            if request.panel == Panel::Settings
+                && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+                use std::io::Read;
+                let mut file = std::fs::File::open(&path)?.take(5 * 1024 * 1024 + 1);
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                if bytes.len() > 5 * 1024 * 1024 {
+                    return Err(invalid("请选择小于 5 MiB 的 PNG 图标"));
+                }
+                let handle = groups::png_icon(&bytes)?;
+                let _ = DestroyIcon(handle);
+                return Ok(json!({"path":path, "image":format!("data:image/png;base64,{}", userscripts::base64(&bytes))}));
+            }
             if icon {
                 return Ok(json!(path));
             }

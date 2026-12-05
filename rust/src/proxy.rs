@@ -56,6 +56,7 @@ impl App {
             active: self.active,
             proxy,
         });
+        self.reset_find();
         basic_auth::cancel(self.hwnd);
         manager::close_all();
         self.environment = None;

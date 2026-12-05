@@ -3,6 +3,90 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::Path};
 use url::Url;
 
+pub const START_PAGE: &str = "https://traychrome.invalid/";
+pub const BLANK_PAGE: &str = "traychrome:blank";
+pub const DEFAULT_ICON: &str = "pack://application:,,,/Resources/Ampeross-Ampola-Chrome.ico";
+pub const ICONS: [(&str, &str); 5] = [
+    ("default", DEFAULT_ICON),
+    (
+        "dingding",
+        "pack://application:,,,/Resources/alternative-icons/dingding.ico",
+    ),
+    (
+        "feishu",
+        "pack://application:,,,/Resources/alternative-icons/feishu.ico",
+    ),
+    (
+        "wecom",
+        "pack://application:,,,/Resources/alternative-icons/wecom.ico",
+    ),
+    (
+        "weixin",
+        "pack://application:,,,/Resources/alternative-icons/weixin.ico",
+    ),
+];
+
+pub const TOOLBAR_ITEMS: [(&str, usize); 13] = [
+    ("back", crate::BACK),
+    ("forward", crate::FORWARD),
+    ("refresh", crate::RELOAD),
+    ("bookmarks", crate::BOOKMARKS),
+    ("history", crate::HISTORY),
+    ("pin", crate::PIN),
+    ("zoom", crate::ZOOM),
+    ("opacity", crate::OPACITY),
+    ("browser", crate::OPEN_EXTERNAL),
+    ("ua", crate::MOBILE),
+    ("theme", crate::DARK_THEME),
+    ("proxy", crate::PROXY_MENU),
+    ("settings", crate::SETTINGS),
+];
+
+pub fn default_toolbar() -> Vec<String> {
+    [
+        "back",
+        "forward",
+        "refresh",
+        "bookmarks",
+        "history",
+        "pin",
+        "zoom",
+        "settings",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+pub fn homepage(value: &str) -> io::Result<String> {
+    let value = value.trim();
+    if matches!(value, START_PAGE | BLANK_PAGE | "about:blank") {
+        return Ok(if value == "about:blank" {
+            BLANK_PAGE
+        } else {
+            value
+        }
+        .into());
+    }
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(invalid("请填写有效的 HTTP / HTTPS 首页网址"));
+    }
+    let url = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("https://{value}")
+    };
+    Url::parse(&url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .map(|url| url.to_string())
+        .ok_or_else(|| invalid("请填写有效的 HTTP / HTTPS 首页网址"))
+}
+
+pub fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
@@ -11,6 +95,16 @@ pub(super) struct Preferences {
     pub proxy: Proxy,
     pub dark_theme: bool,
     pub adblock: crate::adblock::Config,
+    pub home: String,
+    pub bottom_toolbar: Vec<String>,
+    pub rounded: bool,
+    pub radius: u8,
+    pub icon: String,
+    pub animation: bool,
+    pub boss_enabled: bool,
+    pub boss_hotkey: String,
+    pub lock_hotkey: String,
+    pub pause_on_boss: bool,
 }
 
 impl Default for Preferences {
@@ -21,13 +115,25 @@ impl Default for Preferences {
             proxy: Proxy::default(),
             dark_theme: false,
             adblock: crate::adblock::Config::default(),
+            home: START_PAGE.into(),
+            bottom_toolbar: default_toolbar(),
+            rounded: true,
+            radius: 8,
+            icon: DEFAULT_ICON.into(),
+            animation: true,
+            boss_enabled: true,
+            boss_hotkey: "Alt+X".into(),
+            lock_hotkey: "Ctrl+Alt+L".into(),
+            pause_on_boss: true,
         }
     }
 }
 
 impl Preferences {
     pub fn load(root: &Path) -> io::Result<Self> {
-        data::read_json(&root.join("browser-settings.json"))
+        let mut prefs: Self = data::read_json(&root.join("browser-settings.json"))?;
+        prefs.home = homepage(&prefs.home).unwrap_or_else(|_| START_PAGE.into());
+        Ok(prefs)
     }
 
     pub fn update(root: &Path, apply: impl FnOnce(&mut Self)) -> io::Result<Self> {
@@ -140,6 +246,25 @@ pub(super) fn zoom_text(factor: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn homepage_accepts_local_sites_and_rejects_other_schemes() {
+        assert_eq!(
+            homepage(" localhost:8080/page ").unwrap(),
+            "https://localhost:8080/page"
+        );
+        assert_eq!(homepage("about:blank").unwrap(), BLANK_PAGE);
+        assert_eq!(homepage(START_PAGE).unwrap(), START_PAGE);
+        for invalid in [
+            "",
+            "file:///private",
+            "javascript:alert(1)",
+            "https://",
+            "https://example.test\n/",
+        ] {
+            assert!(homepage(invalid).is_err(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn zoom_is_host_scoped_and_accepts_fractional_percent() {

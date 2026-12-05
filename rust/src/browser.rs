@@ -1,11 +1,12 @@
 use super::*;
+use std::cell::Cell;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
-    ExecuteScriptCompletedHandler, FindStartCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
     NavigationCompletedEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-    ZoomFactorChangedEventHandler,
+    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use windows::{
     core::{Interface, BOOL, PWSTR},
@@ -16,8 +17,12 @@ pub(super) struct Tab {
     id: usize,
     button: HWND,
     target: String,
+    popup: Option<PopupRequest>,
     pub controller: Option<ICoreWebView2Controller>,
+    web_visible: Cell<Option<bool>>,
     muted_before_boss: Option<bool>,
+    frames: Option<Rc<RefCell<Vec<ICoreWebView2Frame2>>>>,
+    status: Rc<RefCell<browser_status::Status>>,
     scripts: Option<userscripts::Runtime>,
     pub zoom: f64,
     desktop_ua: HSTRING,
@@ -25,6 +30,24 @@ pub(super) struct Tab {
     started: bool,
     mode_in_flight: bool,
     reload_for_mode: bool,
+}
+
+pub(super) enum Popup {
+    External(String),
+    Tab(String, PopupRequest),
+}
+
+pub(super) struct PopupRequest {
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+impl Drop for PopupRequest {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.deferral.Complete();
+        }
+    }
 }
 
 pub(super) unsafe fn begin(
@@ -90,7 +113,7 @@ pub(super) unsafe fn begin(
 impl App {
     pub(super) unsafe fn browser_action(&mut self, action: usize) {
         match action {
-            NEW => self.new_tab("about:blank".into(), true),
+            NEW => self.new_tab(self.preferences.home.clone(), true),
             CLOSE => self.close_tab(self.active),
             REOPEN => {
                 if let Some(url) = self.closed_tabs.pop() {
@@ -107,7 +130,6 @@ impl App {
                 self.address_focus = true;
                 self.restore_focus();
             }
-            FIND => self.find_in_page(),
             GO => {
                 let mut input = vec![0; GetWindowTextLengthW(self.toolbar.address) as usize + 1];
                 let length = GetWindowTextW(self.toolbar.address, &mut input) as usize;
@@ -141,6 +163,24 @@ impl App {
     }
 
     pub(super) unsafe fn new_tab(&mut self, target: String, focus_address: bool) {
+        self.create_tab(target, focus_address, true, None);
+    }
+
+    pub(super) unsafe fn open_popup(&mut self, target: String, request: PopupRequest) {
+        self.create_tab(target, false, true, Some(request));
+    }
+
+    pub(super) unsafe fn open_script_tab(&mut self, target: String, active: bool) {
+        self.create_tab(target, false, active || self.tabs.is_empty(), None);
+    }
+
+    unsafe fn create_tab(
+        &mut self,
+        target: String,
+        focus_address: bool,
+        active: bool,
+        popup: Option<PopupRequest>,
+    ) {
         let Some(environment) = self.environment.clone() else {
             return;
         };
@@ -162,11 +202,16 @@ impl App {
             Err(error) => return show_error(hwnd, &error),
         };
         let _ = SetWindowSubclass(button, Some(tab_subclass), id, hwnd.0 as usize);
+        let previous = self.active_tab_id();
         self.tabs.push(Tab {
             id,
             button,
+            status: Rc::new(RefCell::new(browser_status::Status::new(target.clone()))),
             target,
+            popup,
             controller: None,
+            web_visible: Cell::new(None),
+            frames: None,
             muted_before_boss: None,
             scripts: None,
             zoom: self.preferences.default_zoom,
@@ -176,28 +221,93 @@ impl App {
             mode_in_flight: false,
             reload_for_mode: false,
         });
-        self.switch_tab(self.tabs.len() - 1, focus_address);
+        if active {
+            self.switch_tab(self.tabs.len() - 1, focus_address);
+        } else {
+            self.layout();
+            instances::schedule(hwnd);
+        }
+        self.create_tab_controller(environment, id, previous, true);
+    }
+
+    unsafe fn create_tab_controller(
+        &mut self,
+        environment: ICoreWebView2Environment,
+        id: usize,
+        previous: Option<usize>,
+        retry: bool,
+    ) {
+        let hwnd = self.hwnd;
+        let callback_environment = environment.clone();
         let handler =
             CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, value| {
                 let ready = result.and_then(|_| value.ok_or_else(|| Error::from(E_POINTER)));
-                mutate(|app| match ready {
-                    Ok(controller) => {
-                        if let Err(error) = app.initialize_tab(id, controller) {
-                            app.startup_error(&error);
-                            show_error(hwnd, &error);
+                mutate(|app| {
+                    let result = match ready {
+                        Ok(controller) => {
+                            let result = app.initialize_tab(id, controller.clone());
+                            if result.is_err() {
+                                let _ = controller.Close();
+                            }
+                            result
                         }
-                    }
-                    Err(error) => {
-                        app.startup_error(&error);
-                        show_error(hwnd, &error);
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        app.tab_initialization_failed(
+                            callback_environment,
+                            id,
+                            previous,
+                            retry,
+                            error,
+                        );
                     }
                 });
                 Ok(())
             }));
         if let Err(error) = environment.CreateCoreWebView2Controller(hwnd, &handler) {
-            self.startup_error(&error);
-            show_error(hwnd, &error);
+            self.tab_initialization_failed(environment, id, previous, retry, error);
         }
+    }
+
+    unsafe fn tab_initialization_failed(
+        &mut self,
+        environment: ICoreWebView2Environment,
+        id: usize,
+        previous: Option<usize>,
+        retry: bool,
+        error: Error,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        if retry && error.code() == windows::core::HRESULT(0x80010108u32 as i32) {
+            let tab = &mut self.tabs[index];
+            tab.controller = None;
+            tab.scripts = None;
+            tab.frames = None;
+            tab.muted_before_boss = None;
+            tab.started = false;
+            tab.mode_in_flight = false;
+            self.create_tab_controller(environment, id, previous, false);
+            return;
+        }
+        self.startup_error(&error);
+        self.tabs.remove(index).close();
+        if !self.tabs.is_empty() {
+            let selected = if self.active == index {
+                previous
+                    .and_then(|previous| self.tabs.iter().position(|tab| tab.id == previous))
+                    .unwrap_or_else(|| index.min(self.tabs.len() - 1))
+            } else {
+                self.active - usize::from(index < self.active)
+            };
+            self.switch_tab(selected, false);
+        } else {
+            self.active = 0;
+            self.layout();
+        }
+        show_error(self.hwnd, &error);
     }
 
     unsafe fn initialize_tab(
@@ -208,6 +318,7 @@ impl App {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return controller.Close();
         };
+        let hwnd = self.hwnd;
         let view = controller.CoreWebView2()?;
         let settings = view.Settings()?;
         let mut desktop_ua = PWSTR::null();
@@ -218,12 +329,20 @@ impl App {
         settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsWebMessageEnabled(false)?;
         page_display::apply_theme(&controller, self.preferences.dark_theme)?;
-        adblock::attach(&view, self.ad_filter.clone())?;
+        if self.tabs[index].popup.is_none() {
+            adblock::attach(&view, self.ad_filter.clone())?;
+        } else {
+            view.add_WindowCloseRequested(
+                &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                    PostMessageW(Some(hwnd), TAB_WEB_CLOSE, WPARAM(id), LPARAM(0))
+                })),
+                &mut 0,
+            )?;
+        }
         basic_auth::attach(&view, self.data_root.clone(), self.hwnd)?;
         if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
             settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
         }
-        let hwnd = self.hwnd;
         controller.add_AcceleratorKeyPressed(
             &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
@@ -273,11 +392,29 @@ impl App {
                     let mut url = PWSTR::null();
                     args.Uri(&mut url)?;
                     let url = CoTaskMemPWSTR::from(url).to_string();
-                    if url.starts_with("https://") || url.starts_with("http://") {
-                        args.SetHandled(true)?;
-                        POPUPS.with(|queue| queue.borrow_mut().push(url));
-                        PostMessageW(Some(hwnd), TAB_POPUP, WPARAM(0), LPARAM(0))?;
-                    }
+                    args.SetHandled(true)?;
+                    let mut user_initiated = BOOL::default();
+                    let _ = args.IsUserInitiated(&mut user_initiated);
+                    let popup = if user_initiated.as_bool()
+                        && window_mouse::take_external_click(id)
+                        && data::is_http_url(&url)
+                    {
+                        Popup::External(url)
+                    } else {
+                        let deferral = args.GetDeferral()?;
+                        Popup::Tab(url, PopupRequest { args, deferral })
+                    };
+                    POPUPS.with(|queue| {
+                        queue.borrow_mut().push(popup);
+                        if let Err(error) =
+                            PostMessageW(Some(hwnd), TAB_POPUP, WPARAM(0), LPARAM(0))
+                        {
+                            let abandoned = queue.borrow_mut().pop();
+                            drop(abandoned);
+                            return Err(error);
+                        }
+                        Ok(())
+                    })?;
                 }
                 Ok(())
             })),
@@ -315,13 +452,16 @@ impl App {
             Box::new(move || {
                 let _ = PostMessageW(Some(hwnd), OPEN_PANEL, WPARAM(SCRIPT_SETTINGS), LPARAM(0));
             }),
-            Box::new(move |view, environment, menu| {
-                auth_menu(view, environment, menu, &auth_root, hwnd)
+            Box::new(move |view, environment, menu, root_menu| {
+                browser_menu(view, environment, menu, root_menu, &auth_root, hwnd)
             }),
         )?;
+        browser_status::attach(&view, &self.tabs[index].status, hwnd, id)?;
+        self.tabs[index].frames = Some(browser_status::track_frames(&view));
         self.tabs[index].scripts = Some(scripts);
         self.tabs[index].desktop_ua = desktop_ua;
         self.tabs[index].controller = Some(controller);
+        self.tabs[index].web_visible.set(None);
         if self.boss_hidden {
             self.mute_tabs(true);
         }
@@ -370,7 +510,13 @@ impl App {
             return;
         }
         let tab = &mut self.tabs[index];
-        if !tab.started {
+        if tab.popup.is_some() {
+            // Scripts must be registered before WebView2 connects the opener to this tab.
+            let hwnd = self.hwnd;
+            tab.with_view(move |_| {
+                let _ = PostMessageW(Some(hwnd), TAB_POPUP_READY, WPARAM(id), LPARAM(0));
+            });
+        } else if !tab.started {
             tab.started = true;
             tab.navigate(tab.target.clone(), self.hwnd);
             self.startup_ready();
@@ -382,13 +528,46 @@ impl App {
         self.refresh_zoom(id, true);
     }
 
+    pub(super) unsafe fn finish_popup(&mut self, id: usize) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let Some(popup) = tab.popup.take() else {
+            return;
+        };
+        let Some(view) = tab.controller.as_ref().and_then(core) else {
+            return;
+        };
+        let result = popup
+            .args
+            .SetNewWindow(&view)
+            .and_then(|()| adblock::attach(&view, self.ad_filter.clone()));
+        tab.started = result.is_ok();
+        drop(popup);
+        if let Err(error) = result {
+            self.close_web_tab(id);
+            show_error(self.hwnd, &error);
+        }
+    }
+
     pub(super) unsafe fn change_preferences(&mut self, updated: preferences::Preferences) {
         let mode_changed = updated.mobile != self.preferences.mobile;
         let zoom_changed = updated.default_zoom != self.preferences.default_zoom;
         let theme_changed = updated.dark_theme != self.preferences.dark_theme;
+        let corners_changed = updated.rounded != self.preferences.rounded
+            || updated.radius != self.preferences.radius;
+        let toolbar_changed = updated.bottom_toolbar != self.preferences.bottom_toolbar;
         let ad_changed = updated.adblock != self.preferences.adblock;
         let ad_enabled_changed = updated.adblock.enabled != self.preferences.adblock.enabled;
         self.preferences = updated;
+        if corners_changed {
+            self.shape();
+        }
+        if toolbar_changed {
+            self.zoom_open = false;
+            self.opacity_preview = None;
+            self.layout();
+        }
         if theme_changed {
             let dark = self.preferences.dark_theme;
             ui::set_theme(dark);
@@ -409,6 +588,7 @@ impl App {
                 for view in self
                     .tabs
                     .iter()
+                    .filter(|tab| tab.popup.is_none())
                     .filter_map(|tab| tab.controller.as_ref().and_then(core))
                 {
                     if let Err(error) =
@@ -448,7 +628,10 @@ impl App {
             return;
         };
         let tab = &mut self.tabs[index];
-        let site = preferences::site(&tab.session_url());
+        let url = tab.session_url();
+        let site = (url != preferences::START_PAGE)
+            .then(|| preferences::site(&url))
+            .flatten();
         if let Some(site) = &site {
             if reread || tab.zoom_site.as_ref() != Some(site) {
                 tab.zoom =
@@ -556,9 +739,16 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        if self.tabs.len() == 1 {
+            self.hide(false);
+            return;
+        }
         let tab = self.tabs.remove(index);
         let url = tab.session_url();
-        if url != "about:blank" {
+        if !matches!(
+            url.as_str(),
+            "about:blank" | preferences::START_PAGE | preferences::BLANK_PAGE
+        ) {
             const MAX_CLOSED_TABS: usize = 20;
             if self.closed_tabs.len() == MAX_CLOSED_TABS {
                 self.closed_tabs.remove(0);
@@ -566,20 +756,32 @@ impl App {
             self.closed_tabs.push(url);
         }
         tab.close();
-        if self.tabs.is_empty() {
-            self.new_tab("about:blank".into(), true);
+        let active = if index < self.active {
+            self.active - 1
         } else {
-            let active = if index < self.active {
-                self.active - 1
-            } else {
-                self.active
-            };
-            self.switch_tab(active.min(self.tabs.len() - 1), false);
+            self.active
+        };
+        self.switch_tab(active.min(self.tabs.len() - 1), false);
+    }
+
+    pub(super) unsafe fn close_web_tab(&mut self, id: usize) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            if self.tabs.len() == 1 {
+                self.new_tab(self.preferences.home.clone(), false);
+                self.hide(false);
+            }
+            self.close_tab(index);
         }
     }
 
     unsafe fn switch_tab(&mut self, index: usize, focus_address: bool) {
+        if self.active != index {
+            self.clear_link_status();
+        }
         self.active = index;
+        if self.find.open {
+            self.start_find();
+        }
         instances::schedule(self.hwnd);
         self.address_focus = focus_address;
         self.refresh_tab(self.tabs[index].id, true);
@@ -616,7 +818,14 @@ impl App {
                 }
                 _ => tab.target.clone(),
             };
-            let displayed = if url == "about:blank" { "" } else { &url };
+            let displayed = if matches!(
+                url.as_str(),
+                "about:blank" | preferences::START_PAGE | preferences::BLANK_PAGE
+            ) {
+                ""
+            } else {
+                &url
+            };
             // Page title changes and a background tab load must not overwrite typed text.
             if selected || GetFocus() != self.toolbar.address {
                 let _ = SetWindowTextW(self.toolbar.address, &HSTRING::from(displayed));
@@ -624,7 +833,7 @@ impl App {
         }
     }
 
-    unsafe fn active_core(&self) -> Option<ICoreWebView2> {
+    pub(super) unsafe fn active_core(&self) -> Option<ICoreWebView2> {
         core(self.tabs.get(self.active)?.controller.as_ref()?)
     }
 
@@ -691,30 +900,16 @@ impl App {
     unsafe fn reveal_chrome(&mut self) {
         if self.clean {
             self.clean = false;
+            self.sync_mouse_hook();
             self.layout();
         }
     }
 
-    unsafe fn find_in_page(&self) {
-        let Some(view) = self.active_core() else {
-            return;
-        };
-        let Some(environment) = &self.environment else {
-            return;
-        };
-        let result = (|| {
-            let find = view.cast::<ICoreWebView2_28>()?.Find()?;
-            let options = environment
-                .cast::<ICoreWebView2Environment15>()?
-                .CreateFindOptions()?;
-            find.Start(
-                &options,
-                &FindStartCompletedHandler::create(Box::new(|_| Ok(()))),
-            )
-        })();
-        if let Err(error) = result {
-            show_error(self.hwnd, &error);
+    pub(super) fn clear_link_status(&self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.status.borrow_mut().clear_link();
         }
+        unsafe { ui::place(self.toolbar.link_status, false, 0, 0, 0, 0) };
     }
 
     pub(super) unsafe fn layout(&self) {
@@ -724,17 +919,91 @@ impl App {
         let px = |v| v * dpi / 96;
         let preview = self.opacity_preview.is_some();
         self.toolbar.update_fonts(dpi);
-        let bands = ui::Bands::new(
+        let tab = self.tabs.get(self.active);
+        let loading = tab.and_then(|tab| tab.status.borrow().loading_text());
+        let loading_height = if loading.is_some() { px(24) } else { 0 };
+        let bottom = self.bottom_toolbar();
+        let mut bands = ui::Bands::new(
             dpi,
             client.bottom,
             self.clean,
             self.tabs.len(),
+            !bottom.is_empty(),
             preview || self.zoom_open,
         );
-        self.toolbar
-            .arrange(client.right, &bands, self.clean, preview, self.zoom_open);
+        self.toolbar.arrange(client.right, &bands, self, &bottom);
         let edge = bands.edge;
+        let loading_y = (bands.web_bottom - loading_height).max(bands.web_top);
+        if let Some((text, delay)) = loading.as_ref() {
+            let _ = SetWindowTextW(self.toolbar.loading, &HSTRING::from(text));
+            if let Some(delay) = delay.filter(|_| self.visible) {
+                SetTimer(Some(self.hwnd), browser_status::SLOW_TIMER, delay, None);
+            }
+        } else {
+            let _ = KillTimer(Some(self.hwnd), browser_status::SLOW_TIMER);
+        }
+        ui::place(
+            self.toolbar.loading,
+            loading.is_some(),
+            edge,
+            loading_y,
+            (client.right - edge * 2).max(0),
+            loading_height,
+        );
+        bands.web_bottom = loading_y;
         let tabs_y = edge + bands.row;
+        if self.find.open {
+            let left = edge + px(4);
+            let top = bands.web_top;
+            let row = px(28);
+            let right = client.right - edge;
+            let button = px(25);
+            let count = px(58);
+            ui::place(
+                self.toolbar.find_input,
+                true,
+                left,
+                top + px(3),
+                (right - left - button * 3 - count).max(1),
+                row - px(6),
+            );
+            ui::place(
+                self.toolbar.find_count,
+                true,
+                right - button * 3 - count,
+                top,
+                count,
+                row,
+            );
+            for (offset, control) in [
+                self.toolbar.find_close,
+                self.toolbar.find_next,
+                self.toolbar.find_previous,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui::place(
+                    control,
+                    true,
+                    right - (offset as i32 + 1) * button,
+                    top,
+                    button,
+                    row,
+                );
+            }
+            bands.web_top = (top + row).min(bands.web_bottom);
+        } else {
+            for control in [
+                self.toolbar.find_input,
+                self.toolbar.find_count,
+                self.toolbar.find_close,
+                self.toolbar.find_next,
+                self.toolbar.find_previous,
+            ] {
+                ui::place(control, false, 0, 0, 0, 0);
+            }
+        }
         let tab_room = client.right - 2 * edge - bands.row;
         let width = (tab_room / self.tabs.len().max(1) as i32).clamp(px(68), px(180));
         let fit = (tab_room / width).max(1) as usize;
@@ -763,16 +1032,57 @@ impl App {
                     bottom: bands.web_bottom,
                 };
                 let _ = controller.SetBounds(bounds);
-                let _ = controller.SetIsVisible(
-                    self.visible && index == self.active && bounds.bottom > bounds.top,
-                );
+                let web_visible =
+                    self.visible && index == self.active && bounds.bottom > bounds.top;
+                if tab.web_visible.get() != Some(web_visible)
+                    && controller.SetIsVisible(web_visible).is_ok()
+                {
+                    tab.web_visible.set(Some(web_visible));
+                    if let Some(view) =
+                        core(controller).and_then(|view| view.cast::<ICoreWebView2_19>().ok())
+                    {
+                        let level = if web_visible {
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                        } else {
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                        };
+                        let _ = view.SetMemoryUsageTargetLevel(level);
+                    }
+                }
             }
+        }
+        if let Some(tab) = tab.filter(|_| self.visible) {
+            if let Some(view) = tab.controller.as_ref().and_then(core) {
+                browser_status::request_presentation(&tab.status, &view, self.hwnd, tab.id);
+            }
+            let status = tab.status.borrow();
+            let link = status.link();
+            if !self.locked && !link.trim().is_empty() {
+                let length = link.chars().count().min(400) as i32;
+                let width = px(16 + length * 7).min(client.right - edge * 2);
+                let height = px(23);
+                let text: String = link.chars().take(400).collect();
+                let _ = SetWindowTextW(self.toolbar.link_status, &HSTRING::from(text));
+                let _ = SetWindowPos(
+                    self.toolbar.link_status,
+                    Some(HWND_TOP),
+                    edge,
+                    bands.web_bottom - height,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                ui::place(self.toolbar.link_status, false, 0, 0, 0, 0);
+            }
+        } else {
+            ui::place(self.toolbar.link_status, false, 0, 0, 0, 0);
         }
         let _ = InvalidateRect(Some(self.hwnd), None, true);
     }
 
     pub(super) unsafe fn mute_tabs(&mut self, hide: bool) {
-        const PAUSE: PCWSTR = w!("(()=>{const pause=d=>{d.querySelectorAll('video,audio').forEach(m=>m.pause());d.querySelectorAll('iframe').forEach(f=>{try{if(f.contentDocument)pause(f.contentDocument)}catch{}})};pause(document)})()");
+        const PAUSE: PCWSTR = w!("(() => { function pause(root) { for (const media of root.querySelectorAll('video, audio')) { if (!media.paused) HTMLMediaElement.prototype.pause.call(media); } for (const element of root.querySelectorAll('*')) { if (element.shadowRoot) pause(element.shadowRoot); } } pause(document); })()");
         for tab in &mut self.tabs {
             let Some(view) = tab.controller.as_ref().and_then(core) else {
                 continue;
@@ -785,9 +1095,13 @@ impl App {
                 if audio.IsMuted(&mut muted).is_ok() && audio.SetIsMuted(true).is_ok() {
                     tab.muted_before_boss = Some(muted.as_bool());
                 }
-                // Cross-origin frames are covered by tab mute. Pausing their playback needs frame event tracking.
                 let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                 let _ = view.ExecuteScript(PAUSE, &done);
+                if let Some(frames) = &tab.frames {
+                    for frame in frames.borrow().clone() {
+                        let _ = frame.ExecuteScript(PAUSE, &done);
+                    }
+                }
             } else if !hide {
                 if let Some(previous) = tab.muted_before_boss.take() {
                     let _ = audio.SetIsMuted(previous);
@@ -797,13 +1111,55 @@ impl App {
     }
 }
 
-unsafe fn auth_menu(
+unsafe fn browser_menu(
     view: &ICoreWebView2,
     environment: &ICoreWebView2Environment9,
     items: &ICoreWebView2ContextMenuItemCollection,
+    root_menu: &ICoreWebView2ContextMenuItemCollection,
     root: &std::path::Path,
     hwnd: HWND,
 ) -> Result<()> {
+    let (clean, proxy) = APP.with(|state| {
+        state
+            .try_borrow()
+            .ok()
+            .and_then(|state| {
+                state
+                    .as_ref()
+                    .map(|app| (app.clean, app.preferences.proxy.enabled))
+            })
+            .unwrap_or_default()
+    });
+    let toggle_clean = menu_action(
+        environment,
+        if clean {
+            w!("退出极简模式")
+        } else {
+            w!("进入极简模式")
+        },
+        hwnd,
+        CLEAN,
+    )?;
+    let separator = environment.CreateContextMenuItem(
+        w!(""),
+        None,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+    )?;
+    root_menu.InsertValueAtIndex(0, &separator)?;
+    root_menu.InsertValueAtIndex(0, &toggle_clean)?;
+    let proxy_toggle = menu_action(
+        environment,
+        if proxy {
+            w!("禁用代理")
+        } else {
+            w!("启用代理")
+        },
+        hwnd,
+        PROXY_TOGGLE,
+    )?;
+    items.InsertValueAtIndex(0, &proxy_toggle)?;
+    let proxy_settings = menu_action(environment, w!("代理地址设置…"), hwnd, PROXY_SETTINGS)?;
+    items.InsertValueAtIndex(1, &proxy_settings)?;
     let mut source = PWSTR::null();
     view.Source(&mut source)?;
     let url = CoTaskMemPWSTR::from(source).to_string();
@@ -833,6 +1189,26 @@ unsafe fn auth_menu(
     items.InsertValueAtIndex(count, &item)
 }
 
+unsafe fn menu_action(
+    environment: &ICoreWebView2Environment9,
+    label: PCWSTR,
+    hwnd: HWND,
+    action: usize,
+) -> Result<ICoreWebView2ContextMenuItem> {
+    let item = environment.CreateContextMenuItem(
+        label,
+        None,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    )?;
+    item.add_CustomItemSelected(
+        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+            PostMessageW(Some(hwnd), ACTION, WPARAM(action), LPARAM(0))
+        })),
+        &mut 0,
+    )?;
+    Ok(item)
+}
+
 unsafe extern "system" fn tab_subclass(
     hwnd: HWND,
     msg: u32,
@@ -853,6 +1229,9 @@ unsafe extern "system" fn tab_subclass(
             }
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => mutate(|app| app.tab_drag = None),
+        WM_MOUSEWHEEL if scroll_tabs_at_cursor(HWND(data as *mut _), wparam, lparam) => {
+            return LRESULT(0)
+        }
         _ => {}
     }
     if msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU {
@@ -873,6 +1252,40 @@ unsafe extern "system" fn tab_subclass(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
+pub(super) unsafe fn scroll_tabs_at_cursor(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
+    let delta = (wparam.0 >> 16) as i16;
+    if delta == 0 {
+        return false;
+    }
+    let point = POINT {
+        x: lparam.0 as i16 as i32,
+        y: (lparam.0 >> 16) as i16 as i32,
+    };
+    let mut handled = false;
+    mutate(|app| {
+        if app.hwnd != hwnd || app.clean || app.locked || app.tabs.len() < 2 {
+            return;
+        }
+        let mut add = RECT::default();
+        if GetWindowRect(app.toolbar.add, &mut add).is_err()
+            || point.y < add.top
+            || point.y >= add.bottom
+        {
+            return;
+        }
+        handled = true;
+        if app
+            .tab_wheel
+            .is_some_and(|previous| previous.elapsed().as_millis() < 150)
+        {
+            return;
+        }
+        app.tab_wheel = Some(std::time::Instant::now());
+        app.browser_action(if delta > 0 { PREVIOUS } else { NEXT });
+    });
+    handled
+}
+
 pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
     let Some(button) = APP.with(|cell| {
         cell.borrow().as_ref().and_then(|app| {
@@ -891,6 +1304,8 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("复制标签页"));
     let _ = AppendMenuW(menu, MF_STRING, 3, w!("关闭标签页"));
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("关闭其他标签页"));
+    let _ = AppendMenuW(menu, MF_STRING, 5, w!("用新窗口打开"));
+    let _ = AppendMenuW(menu, MF_STRING, 6, w!("关闭右侧标签页"));
     let action = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -914,11 +1329,27 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
             }
             2 => app.new_tab(app.tabs[index].session_url(), false),
             3 => app.close_tab(index),
-            4 => {
-                for other in (0..app.tabs.len()).rev() {
+            4 | 6 => {
+                let start = if action == 6 { index + 1 } else { 0 };
+                for other in (start..app.tabs.len()).rev() {
                     if other != index {
                         app.close_tab(other);
                     }
+                }
+            }
+            5 => {
+                let result = app.instance_command().and_then(|mut command| {
+                    command.args([
+                        "--url",
+                        &app.tabs[index].session_url(),
+                        "--open",
+                        "--no-instance-hotkey",
+                    ]);
+                    app.window_arguments(&mut command);
+                    command.spawn()
+                });
+                if let Err(error) = result {
+                    show_error(hwnd, &Error::new(E_FAIL, error.to_string()));
                 }
             }
             _ => {}
@@ -938,6 +1369,9 @@ impl Tab {
     }
 
     unsafe fn apply_zoom(&self, mobile: bool) {
+        if self.popup.is_some() {
+            return;
+        }
         if let Some(controller) = &self.controller {
             if let Some(view) = core(controller) {
                 let _ = page_display::zoom(controller, &view, mobile, self.zoom);
@@ -986,7 +1420,7 @@ impl Tab {
                 Some(CoTaskMemPWSTR::from(source).to_string())
             })
             // The controller may still report about:blank while its initial URL is loading.
-            .filter(|url| !url.is_empty() && (url != "about:blank" || self.target == "about:blank"))
+            .filter(|url| !url.is_empty() && url != "about:blank")
             .unwrap_or_else(|| self.target.clone());
         if state::is_session_url(&url) {
             url
@@ -1007,7 +1441,10 @@ unsafe fn page_details(view: &ICoreWebView2) -> (String, String) {
 }
 
 unsafe fn navigate(view: &ICoreWebView2, target: &str) -> Result<()> {
-    if matches!(target, "about:blank" | "https://traychrome.invalid/") {
+    if target == preferences::BLANK_PAGE {
+        return view.Navigate(w!("about:blank"));
+    }
+    if matches!(target, "about:blank" | preferences::START_PAGE) {
         let page = include_str!("../../Resources/start-page.html")
             .replace(" autofocus required", " required");
         view.NavigateToString(&HSTRING::from(page))

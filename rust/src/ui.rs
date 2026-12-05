@@ -2,6 +2,7 @@ use super::*;
 use windows::Win32::UI::Controls::*;
 
 const SS_CENTERIMAGE: u32 = 0x0000_0200;
+const SS_ENDELLIPSIS: u32 = 0x0000_4000;
 #[derive(Clone, Copy)]
 struct Colors {
     frame: COLORREF,
@@ -53,14 +54,22 @@ pub(super) struct Bands {
 }
 
 impl Bands {
-    pub fn new(dpi: i32, height: i32, clean: bool, tabs: usize, slider: bool) -> Self {
+    pub fn new(
+        dpi: i32,
+        height: i32,
+        clean: bool,
+        tabs: usize,
+        bottom: bool,
+        slider: bool,
+    ) -> Self {
         let edge = 6 * dpi / 96;
         let row = 34 * dpi / 96;
         let tab_height = if !clean && tabs > 1 { 26 * dpi / 96 } else { 0 };
         let controls = if clean { 0 } else { row };
         let panel = if !clean && slider { row } else { 0 };
         let web_top = edge + controls + tab_height;
-        let bottom_top = (height - edge - controls).max(web_top);
+        let footer = if bottom && !clean { row } else { 0 };
+        let bottom_top = (height - edge - footer).max(web_top);
         let web_bottom = (bottom_top - panel).max(web_top);
         Self {
             edge,
@@ -80,7 +89,18 @@ pub(super) struct Toolbar {
     pub add: HWND,
     pub slider: HWND,
     pub slider_label: HWND,
+    pub find_input: HWND,
+    pub find_count: HWND,
+    pub find_close: HWND,
+    pub find_next: HWND,
+    pub find_previous: HWND,
+    pub loading: HWND,
+    pub link_status: HWND,
     pub more: HWND,
+    pub proxy: HWND,
+    external: HWND,
+    mobile: HWND,
+    theme: HWND,
     pub bookmarks: HWND,
     zoom: HWND,
     pub zoom_input: HWND,
@@ -169,6 +189,38 @@ impl Toolbar {
             reload: button(w!("刷新"), RELOAD)?,
             pin: button(w!("窗口置顶"), PIN)?,
             bottom_drag: button(w!("移动窗口"), DRAG)?,
+            find_input: control(
+                hwnd,
+                instance,
+                w!("EDIT"),
+                w!(""),
+                FIND_INPUT,
+                WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            )?,
+            find_count: control(hwnd, instance, w!("STATIC"), w!(""), 0, SS_CENTERIMAGE)?,
+            find_close: button(w!("关闭查找"), FIND_CLOSE)?,
+            find_next: button(w!("下一个结果"), FIND_NEXT)?,
+            find_previous: button(w!("上一个结果"), FIND_PREVIOUS)?,
+            loading: control(
+                hwnd,
+                instance,
+                w!("STATIC"),
+                w!(""),
+                0,
+                SS_CENTERIMAGE | SS_ENDELLIPSIS,
+            )?,
+            link_status: control(
+                hwnd,
+                instance,
+                w!("STATIC"),
+                w!(""),
+                0,
+                SS_CENTERIMAGE | SS_ENDELLIPSIS,
+            )?,
+            proxy: button(w!("代理"), PROXY_MENU)?,
+            external: button(w!("用默认浏览器打开"), OPEN_EXTERNAL)?,
+            mobile: button(w!("手机 / 桌面模式"), MOBILE)?,
+            theme: button(w!("黑白模式"), DARK_THEME)?,
             fonts: RefCell::new(Fonts::default()),
         };
         let _ = SetWindowSubclass(toolbar.drag, Some(drag_proc), DRAG, hwnd.0 as usize);
@@ -186,6 +238,13 @@ impl Toolbar {
             Some(LPARAM(w!("搜索或输入网址").0 as isize)),
         );
         SendMessageW(toolbar.zoom_input, EM_SETLIMITTEXT, Some(WPARAM(10)), None);
+        SendMessageW(toolbar.find_input, EM_SETLIMITTEXT, Some(WPARAM(512)), None);
+        SendMessageW(
+            toolbar.find_input,
+            EM_SETCUEBANNER,
+            Some(WPARAM(1)),
+            Some(LPARAM(w!("在网页中查找").0 as isize)),
+        );
         SendMessageW(
             toolbar.slider,
             TBM_SETRANGEMAX,
@@ -222,6 +281,9 @@ impl Toolbar {
         for (button, label) in [
             (self.drag, w!("拖动窗口")),
             (self.find, w!("页内查找 (Ctrl+F)")),
+            (self.find_close, w!("关闭 (Esc)")),
+            (self.find_next, w!("下一个 (Enter / F3)")),
+            (self.find_previous, w!("上一个 (Shift+Enter / Shift+F3)")),
             (self.lock, w!("锁定 / 解锁窗口")),
             (self.hide, w!("收起到托盘")),
             (self.add, w!("新建标签页 (Ctrl+T)")),
@@ -231,6 +293,10 @@ impl Toolbar {
             (self.pin, w!("窗口置顶")),
             (self.opacity, w!("窗口不透明度")),
             (self.more, w!("更多")),
+            (self.external, w!("用默认浏览器打开")),
+            (self.mobile, w!("手机 / 桌面模式")),
+            (self.theme, w!("黑白模式")),
+            (self.proxy, w!("代理")),
             (self.bookmarks, w!("收藏夹")),
             (self.history, w!("历史记录 (Ctrl+H)")),
             (self.zoom, w!("调整网页缩放比例")),
@@ -268,7 +334,15 @@ impl Toolbar {
             selected: make_font("Segoe UI", 12 * dpi / 96, FW_SEMIBOLD),
             icons: make_font("Segoe MDL2 Assets", 14 * dpi / 96, FW_NORMAL),
         };
-        for control in [self.address, self.slider_label, self.zoom_input] {
+        for control in [
+            self.address,
+            self.slider_label,
+            self.zoom_input,
+            self.loading,
+            self.link_status,
+            self.find_input,
+            self.find_count,
+        ] {
             if !next.normal.is_invalid() {
                 SendMessageW(
                     control,
@@ -281,18 +355,16 @@ impl Toolbar {
         *fonts = next;
     }
 
-    pub unsafe fn arrange(
-        &self,
-        width: i32,
-        bands: &Bands,
-        clean: bool,
-        preview: bool,
-        zoom_open: bool,
-    ) {
+    pub unsafe fn arrange(&self, width: i32, bands: &Bands, app: &App, bottom: &[usize]) {
+        let clean = app.clean;
+        let preview = app.opacity_preview.is_some();
+        let zoom_open = app.zoom_open;
         let edge = bands.edge;
         let row = bands.row;
         let right = width - edge;
-        let slot = row.min(((width - 2 * edge) / 8).max(1));
+        let more_top = bottom.is_empty();
+        let has_more = bottom.len() < preferences::TOOLBAR_ITEMS.len();
+        let top_buttons = if more_top { 5 } else { 4 };
         for (button, x, y, w, h) in [
             (self.drag, edge, edge, row, row),
             (self.find, edge + row, edge, row, row),
@@ -300,65 +372,61 @@ impl Toolbar {
                 self.address,
                 edge + row * 2,
                 edge + row / 5,
-                (width - 2 * edge - 4 * row).max(1),
+                (width - 2 * edge - top_buttons * row).max(1),
                 row * 3 / 5,
             ),
-            (self.lock, right - 2 * row, edge, row, row),
+            (
+                self.lock,
+                right - if more_top { 3 } else { 2 } * row,
+                edge,
+                row,
+                row,
+            ),
             (self.hide, right - row, edge, row, row),
-            (self.back, edge, bands.bottom_top, slot, row),
-            (self.forward, edge + slot, bands.bottom_top, slot, row),
-            (self.reload, edge + 2 * slot, bands.bottom_top, slot, row),
-            (self.bookmarks, edge + 3 * slot, bands.bottom_top, slot, row),
-            (self.history, edge + 4 * slot, bands.bottom_top, slot, row),
         ] {
             place(button, !clean, x, y, w, h);
         }
-        let full = width >= 2 * edge + row * 10;
-        let drag = width >= 2 * edge + row * 11;
-        place(
+        let buttons = [
+            self.back,
+            self.forward,
+            self.reload,
+            self.bookmarks,
+            self.history,
             self.pin,
-            !clean && full,
-            edge + 5 * row,
-            bands.bottom_top,
-            row,
-            row,
-        );
-        place(
-            self.opacity,
-            !clean && full,
-            edge + 7 * row,
-            bands.bottom_top,
-            row,
-            row,
-        );
-        place(
             self.zoom,
-            !clean,
-            edge + slot * if full { 6 } else { 5 },
-            bands.bottom_top,
-            slot,
-            row,
-        );
-        let settings_x = edge + slot * if full { 8 } else { 6 };
-        place(
+            self.opacity,
+            self.external,
+            self.mobile,
+            self.theme,
+            self.proxy,
             self.settings,
-            !clean,
-            settings_x,
-            bands.bottom_top,
-            slot,
-            row,
-        );
+        ];
+        let slots = bottom.len() as i32 + i32::from(has_more);
+        let slot = row.min(((width - 2 * edge) / slots.max(1)).max(1));
+        let mut x = edge;
+        for ((_, command), button) in preferences::TOOLBAR_ITEMS.into_iter().zip(buttons) {
+            let show = !clean && bottom.contains(&command);
+            place(button, show, x, bands.bottom_top, slot, row);
+            if show {
+                x += slot;
+            }
+        }
+        let (more_x, more_y) = if more_top {
+            (right - row * 2, edge)
+        } else {
+            (x, bands.bottom_top)
+        };
         place(
             self.more,
-            !clean,
-            settings_x + slot,
-            bands.bottom_top,
-            slot,
+            !clean && has_more,
+            more_x,
+            more_y,
+            if more_top { row } else { slot },
             row,
         );
         place(
             self.bottom_drag,
-            !clean && drag,
+            !clean && !more_top && right - (edge + slots * slot) >= row,
             right - row,
             bands.bottom_top,
             row,
@@ -480,6 +548,16 @@ unsafe extern "system" fn drag_proc(
     _id: usize,
     data: usize,
 ) -> LRESULT {
+    if msg == WM_RBUTTONDOWN {
+        let _ = ReleaseCapture();
+        let _ = PostMessageW(
+            Some(HWND(data as *mut _)),
+            WM_SYSCOMMAND,
+            WPARAM(SC_SIZE as usize | WMSZ_BOTTOMRIGHT as usize),
+            LPARAM(0),
+        );
+        return LRESULT(0);
+    }
     if msg == WM_LBUTTONDOWN {
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
@@ -531,10 +609,15 @@ pub(super) unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     LRESULT(hit as isize)
 }
 
-pub(super) unsafe fn shape(hwnd: HWND) {
+pub(super) unsafe fn shape(hwnd: HWND, radius: u8) {
+    if radius == 0 {
+        SetWindowRgn(hwnd, None, true);
+        return;
+    }
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
-    let corner = 16 * GetDpiForWindow(hwnd).max(96) as i32 / 96;
+    let corner = (i32::from(radius) * 2 * GetDpiForWindow(hwnd).max(96) as i32 / 96)
+        .min(client.right.min(client.bottom).max(1));
     let region = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1, corner, corner);
     if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
         let _ = DeleteObject(HGDIOBJ(region.0));
@@ -589,7 +672,7 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
     let colors = THEME.get();
     let id = item.CtlID as usize;
     let dc = item.hDC;
-    let (active, locked, pinned, text_font, icon_font) = APP.with(|cell| {
+    let (active, locked, pinned, mobile, dark, proxy, text_font, icon_font) = APP.with(|cell| {
         cell.try_borrow()
             .ok()
             .and_then(|state| {
@@ -597,7 +680,16 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
                     let active = app.active_tab_id() == Some(id);
                     let fonts = app.toolbar.fonts.borrow();
                     let text_font = if active { fonts.selected } else { fonts.normal };
-                    (active, app.locked, app.pinned, text_font, fonts.icons)
+                    (
+                        active,
+                        app.locked,
+                        app.pinned,
+                        app.preferences.mobile,
+                        app.preferences.dark_theme,
+                        app.preferences.proxy.enabled,
+                        text_font,
+                        fonts.icons,
+                    )
                 })
             })
             .unwrap_or_default()
@@ -613,19 +705,22 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
             colors.chrome
         },
     );
-    let text_color = if (id == PIN && pinned) || (id == LOCK && locked) {
-        colors.accent
-    } else if id >= TAB_BUTTON && !active {
-        colors.inactive
-    } else {
-        colors.text
-    };
+    let text_color =
+        if (id == PIN && pinned) || (id == LOCK && locked) || (id == PROXY_MENU && proxy) {
+            colors.accent
+        } else if id >= TAB_BUTTON && !active {
+            colors.inactive
+        } else {
+            colors.text
+        };
     let (glyph, fallback) = match id {
         DRAG => (0xe700, "☰"),
         FIND => (0xe721, "⌕"),
         LOCK if locked => (0xe72e, "●"),
         LOCK => (0xe785, "○"),
-        HIDE => (0xe711, "×"),
+        HIDE | FIND_CLOSE => (0xe711, "×"),
+        FIND_PREVIOUS => (0xe70e, "↑"),
+        FIND_NEXT => (0xe70d, "↓"),
         NEW => (0xe710, "+"),
         BACK => (0xe72b, "‹"),
         FORWARD => (0xe72a, "›"),
@@ -636,6 +731,12 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
         HISTORY => (0xe81c, "◷"),
         ZOOM => (0xe71e, "⌕"),
         SETTINGS => (0xe713, "⚙"),
+        OPEN_EXTERNAL => (0xe8a7, "↗"),
+        MOBILE if mobile => (0xe8ea, "▯"),
+        MOBILE => (0xe7f4, "▭"),
+        DARK_THEME if dark => (0xe708, "☾"),
+        DARK_THEME => (0xe706, "☼"),
+        PROXY_MENU => (0xe774, "◎"),
         _ => (0, ""),
     };
     let mut buffer = [0u16; 128];
@@ -692,16 +793,18 @@ mod tests {
 
     #[test]
     fn chrome_bands_follow_tab_count_and_clean_mode() {
-        let single = Bands::new(96, 400, false, 1, false);
-        let multiple = Bands::new(96, 400, false, 2, false);
-        let opacity = Bands::new(96, 400, false, 2, true);
-        let clean = Bands::new(96, 400, true, 2, true);
+        let single = Bands::new(96, 400, false, 1, true, false);
+        let multiple = Bands::new(96, 400, false, 2, true, false);
+        let opacity = Bands::new(96, 400, false, 2, true, true);
+        let clean = Bands::new(96, 400, true, 2, true, true);
         assert!(single.web_top > clean.web_top);
         assert_eq!(multiple.web_top - single.web_top, multiple.tab_height);
         assert!(opacity.web_bottom < multiple.web_bottom);
+        let toolbar_empty = Bands::new(96, 400, false, 2, false, false);
+        assert_eq!(toolbar_empty.web_bottom, multiple.web_bottom + multiple.row);
         assert!(clean.web_bottom > single.web_bottom);
         assert_eq!(
-            Bands::new(144, 600, false, 2, false).web_top,
+            Bands::new(144, 600, false, 2, true, false).web_top,
             multiple.web_top * 3 / 2
         );
     }

@@ -44,7 +44,9 @@ use windows::{
 };
 
 mod http;
+mod native;
 pub(crate) use http::{dispatch_http, XHR_STEP};
+pub(crate) use native::{dispatch as dispatch_native, MESSAGE as NATIVE_ACTION};
 
 const MAX_SCRIPT: u64 = 5 * 1024 * 1024;
 const MAX_DEPENDENCY: u64 = 10 * 1024 * 1024;
@@ -456,7 +458,7 @@ fn file_id(args: &Value) -> io::Result<&str> {
         .ok_or_else(|| invalid("无效的脚本文件名"))
 }
 
-fn download(url: &str, max: u64, timeout: Duration) -> io::Result<Vec<u8>> {
+pub(super) fn download(url: &str, max: u64, timeout: Duration) -> io::Result<Vec<u8>> {
     if !is_http_url(url) {
         return Err(invalid("仅支持 HTTP / HTTPS 下载地址"));
     }
@@ -625,7 +627,7 @@ fn mime_from_url(url: &str) -> &str {
     }
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(super) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -860,17 +862,32 @@ const SCRIPT_WRAPPER: &str = r#"
         });
         return append(element, parent || document.body || document.head || document.documentElement);
     }
-    const openInTab = url => {
-        const target = new URL(String(url), location.href);
+    function nativeAction(type, fields) {
+        if (!post || !meta.requestKey || !applies()) return;
+        const packet = create(null);
+        packet.us = token; packet.script = meta.id; packet.type = type; packet.key = meta.requestKey;
+        for (const field of fields) packet[field[0]] = field[1];
+        const serialized = stringify(packet);
+        if (encode(stringify(serialized)).length <= meta.httpLimit) post(serialized);
+    }
+    const openInTab = (url, options) => {
+        const target = new BrowserURL(string(url), location.href);
         if (!/^https?:$/.test(target.protocol)) throw new Error("Only HTTP(S) URLs can be opened");
-        return window.open(target.href, "_blank", "noopener");
+        const active = typeof options === "boolean" ? !options : !!options?.active;
+        if (authorized("GM_openInTab", "GM.openInTab")) {
+            nativeAction("openTab", [["url", target.href], ["active", active]]);
+        }
+        return {close() {}, closed: false};
     };
-    const setClipboard = text => navigator.clipboard.writeText(String(text));
-    const notification = async (text, title) => {
+    const setClipboard = text => {
+        if (authorized("GM_setClipboard", "GM.setClipboard")) {
+            nativeAction("clipboard", [["text", string(text)]]);
+        }
+    };
+    const notification = (text, title) => {
         const options = typeof text === "object" && text ? text : {text, title};
-        if (!("Notification" in window)) return;
-        if (Notification.permission === "granted" || await Notification.requestPermission() === "granted") {
-            new Notification(String(options.title || meta.name), {body: String(options.text || "")});
+        if (authorized("GM_notification", "GM.notification")) {
+            nativeAction("notify", [["title", string(options.title || meta.name)], ["text", string(options.text || "")]]);
         }
     };
     function registerMenuCommand(caption, callback) {
@@ -889,12 +906,12 @@ const SCRIPT_WRAPPER: &str = r#"
     function xhrMessage(type, id, fields) {
         const packet = create(null);
         packet.us = token; packet.script = meta.id; packet.id = id;
-        packet.type = type; packet.key = meta.xhrKey;
+        packet.type = type; packet.key = meta.requestKey;
         if (fields) {
             packet.method = fields.method; packet.url = fields.url; packet.headers = fields.headers;
             packet.data = fields.data; packet.timeout = fields.timeout; packet.anonymous = fields.anonymous;
         }
-        if (!post || !meta.xhrKey || !applies())
+        if (!post || !meta.requestKey || !applies())
             throw new Error("当前页面无权发送用户脚本请求");
         const serialized = stringify(packet);
         if (encode(stringify(serialized)).length > meta.httpLimit)
@@ -1019,7 +1036,7 @@ const SCRIPT_WRAPPER: &str = r#"
         xmlHttpRequest: xhrPromise,
         addStyle: promised(addStyle), addElement: promised(addElement),
         getValue: promised(getValue), setValue: promised(setValue), deleteValue: promised(removeValue), listValues: promised(values),
-        openInTab: promised(openInTab), setClipboard, notification,
+        openInTab: promised(openInTab), setClipboard: promised(setClipboard), notification: promised(notification),
         registerMenuCommand: promised(registerMenuCommand), unregisterMenuCommand: promised(unregisterMenuCommand),
         getResourceText: promised(getResourceText), getResourceURL: promised(getResourceURL), getResourceUrl: promised(getResourceURL), log,
     };
@@ -1033,7 +1050,7 @@ const SCRIPT_WRAPPER: &str = r#"
     if (meta.runAt === "document-start") run();
     else if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", schedule, {once: true});
     else schedule();
-    return meta.xhrKey ? function receiveHttp(id, payload) {
+    return meta.requestKey ? function receiveHttp(id, payload) {
         const finish = take(xhrs, id);
         if (remove(xhrs, id)) finish(clone(payload));
     } : undefined;
@@ -1078,7 +1095,9 @@ fn build_documents(
         let cache: Cache = read_json(&cache_path(directory, &script.id)).unwrap_or_default();
         let resources: BTreeMap<_, _> = script.resources.iter().filter_map(|(name, url)| cache.resources.get(url).map(|res| (name, res))).collect();
         let mut keys = keys.borrow_mut();
-        let access = if script.grants.iter().any(|grant| matches!(grant.as_str(), "GM_xmlhttpRequest" | "GM.xmlHttpRequest")) {
+        let access = if script.grants.iter().any(|grant| matches!(grant.as_str(),
+            "GM_xmlhttpRequest" | "GM.xmlHttpRequest" | "GM_openInTab" | "GM.openInTab"
+            | "GM_setClipboard" | "GM.setClipboard" | "GM_notification" | "GM.notification")) {
             keys.get(&script.id).cloned().or_else(|| {
                 let access = ScriptAccess::new().ok()?;
                 keys.insert(script.id.clone(), access.clone());
@@ -1092,7 +1111,7 @@ fn build_documents(
             "version": script.version, "description": script.description, "runAt": script.run_at,
             "noFrames": script.no_frames, "includes": includes, "excludes": excludes,
             "matchRules": script.matches, "includeRules": script.includes, "excludeRules": script.excludes,
-            "grants": script.grants, "values": values, "resources": resources, "raw": script.meta, "xhrKey": access.as_ref().map(|access| &access.request_key), "httpLimit": MAX_VALUES,
+            "grants": script.grants, "values": values, "resources": resources, "raw": script.meta, "requestKey": access.as_ref().map(|access| &access.request_key), "httpLimit": MAX_VALUES,
         });
         // A random global lexical binding is scoped to this document and is absent from window.
         let receiver = access.as_ref().map_or_else(String::new, |access| format!("const {} = ", access.receiver));
@@ -1158,6 +1177,7 @@ struct Registration {
 
 #[derive(Clone)]
 pub(crate) struct Runtime {
+    hwnd: HWND,
     directory: PathBuf,
     token: String,
     reply_token: String,
@@ -1313,6 +1333,7 @@ type ExtraMenu = Box<
         &ICoreWebView2,
         &ICoreWebView2Environment9,
         &ICoreWebView2ContextMenuItemCollection,
+        &ICoreWebView2ContextMenuItemCollection,
     ) -> Result<()>,
 >;
 
@@ -1327,6 +1348,7 @@ pub(crate) unsafe fn attach(
     let token = format!("{:?}", CoCreateGuid()?);
     let reply_token = format!("{:?}", CoCreateGuid()?);
     let runtime = Runtime {
+        hwnd,
         directory: scripts_directory(&root),
         token: token.clone(),
         reply_token: reply_token.clone(),
@@ -1477,6 +1499,9 @@ unsafe fn accept_message(
         "deleteValue" => ["GM_deleteValue", "GM.deleteValue"],
         "menu" | "unmenu" => ["GM_registerMenuCommand", "GM.registerMenuCommand"],
         "xhr" | "xhrAbort" if string_packet => ["GM_xmlhttpRequest", "GM.xmlHttpRequest"],
+        "openTab" if string_packet => ["GM_openInTab", "GM.openInTab"],
+        "clipboard" if string_packet => ["GM_setClipboard", "GM.setClipboard"],
+        "notify" if string_packet => ["GM_notification", "GM.notification"],
         _ => return Ok(()),
     };
     if !script
@@ -1486,7 +1511,10 @@ unsafe fn accept_message(
     {
         return Ok(());
     }
-    if matches!(kind, "xhr" | "xhrAbort") {
+    if matches!(
+        kind,
+        "xhr" | "xhrAbort" | "openTab" | "clipboard" | "notify"
+    ) {
         if script.no_frames && matches!(document, http::Document::Frame(_)) {
             return Ok(());
         }
@@ -1502,6 +1530,14 @@ unsafe fn accept_message(
         else {
             return Ok(());
         };
+        if !matches!(kind, "xhr" | "xhrAbort") {
+            if let Some(action) = native::Action::parse(kind, &message) {
+                if script_matches(&script, &origin) {
+                    native::queue(runtime.hwnd, action)?;
+                }
+            }
+            return Ok(());
+        }
         let Some(request_id) = message["id"]
             .as_str()
             .filter(|id| id.len() == 32 && id.bytes().all(|ch| ch.is_ascii_hexdigit()))
@@ -1678,8 +1714,6 @@ unsafe fn attach_menu(
             return Ok(());
         };
         let items = args.MenuItems()?;
-        let mut count = 0;
-        items.Count(&mut count)?;
         let options = environment.CreateContextMenuItem(
             w!("Tray Chrome 选项"),
             None,
@@ -1698,8 +1732,8 @@ unsafe fn attach_menu(
         manage.add_CustomItemSelected(&on_chosen, &mut 0)?;
         let children = options.Children()?;
         children.InsertValueAtIndex(0, &manage)?;
-        extra_menu(&view, &environment, &children)?;
         items.InsertValueAtIndex(0, &options)?;
+        extra_menu(&view, &environment, &children, &items)?;
         let commands = commands.borrow().clone();
         if !commands.is_empty() {
             let entry = environment.CreateContextMenuItem(
@@ -1727,7 +1761,9 @@ unsafe fn attach_menu(
                 item.add_CustomItemSelected(&on_selected, &mut 0)?;
                 children.InsertValueAtIndex(index as u32, &item)?;
             }
-            items.InsertValueAtIndex(count + 1, &entry)?;
+            let mut count = 0;
+            items.Count(&mut count)?;
+            items.InsertValueAtIndex(count, &entry)?;
         }
         Ok(())
     }));

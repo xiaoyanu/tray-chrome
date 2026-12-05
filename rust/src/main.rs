@@ -4,7 +4,10 @@ mod adblock;
 mod basic_auth;
 mod bookmarks;
 mod browser;
+mod browser_status;
 mod data;
+mod diagnostics;
+mod find;
 mod groups;
 mod history;
 mod instances;
@@ -16,6 +19,8 @@ mod proxy;
 mod state;
 mod ui;
 mod userscripts;
+mod window_mouse;
+mod window_settings;
 
 use browser::Tab;
 use manager::Panel;
@@ -55,6 +60,9 @@ const TAB_PAGE_ZOOM: u32 = WM_APP + 14;
 const TAB_NATIVE_ZOOM: u32 = WM_APP + 15;
 const PROXY_EXITED: u32 = WM_APP + 16;
 const ZOOM_FOCUS_CHANGED: u32 = WM_APP + 17;
+const PAGE_STATUS_CHANGED: u32 = WM_APP + 18;
+const TAB_POPUP_READY: u32 = WM_APP + 19;
+const TAB_WEB_CLOSE: u32 = WM_APP + 22;
 const LOCK: usize = 1;
 const BOSS: usize = 2;
 const EXIT: usize = 3;
@@ -97,6 +105,20 @@ const SCRIPT_SETTINGS: usize = 39;
 const DARK_THEME: usize = 40;
 const AD_BLOCK: usize = 41;
 const AD_SETTINGS: usize = 42;
+const ANIMATION: usize = 43;
+const ICON_SETTINGS: usize = 44;
+const RESET_WINDOW: usize = 45;
+const SHORTCUT: usize = 46;
+const ADD_INSTANCE: usize = 47;
+const RESTART_INSTANCE: usize = 48;
+const OPEN_EXTERNAL: usize = 49;
+const PROXY_MENU: usize = 50;
+const PROXY_SETTINGS: usize = 51;
+const FIND_INPUT: usize = 52;
+const FIND_PREVIOUS: usize = 53;
+const FIND_NEXT: usize = 54;
+const FIND_CLOSE: usize = 55;
+const DEVTOOLS: usize = 56;
 const TAB_BUTTON: usize = 100;
 const MIN_WIDTH: i32 = 280;
 const MIN_HEIGHT: i32 = 220;
@@ -104,7 +126,7 @@ const MIN_HEIGHT: i32 = 220;
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static SCRIPT_INSTALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static POPUPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static POPUPS: RefCell<Vec<browser::Popup>> = const { RefCell::new(Vec::new()) };
 }
 
 struct App {
@@ -120,6 +142,7 @@ struct App {
     profile: PathBuf,
     mode_generation: isize,
     zoom_open: bool,
+    find: find::Find,
     running_proxy: preferences::Proxy,
     proxy_restart: Option<proxy::Restart>,
     visible: bool,
@@ -137,13 +160,18 @@ struct App {
     normal_bounds: Option<[i32; 4]>,
     closed_tabs: Vec<String>,
     tab_drag: Option<(usize, i32)>,
+    tab_wheel: Option<std::time::Instant>,
+    mouse: window_mouse::Mouse,
     data_root: PathBuf,
     boss_key: Option<Hotkey>,
     lock_key: Option<Hotkey>,
+    boss_override: Option<Option<Hotkey>>,
+    lock_override: Option<Hotkey>,
     group_switch: bool,
     group_ready: Option<PathBuf>,
     startup_tabs: usize,
     icon_path: Option<PathBuf>,
+    icon_override: bool,
     custom_icon: Option<HICON>,
     _script_watch: Option<userscripts::Watch>,
 }
@@ -156,6 +184,7 @@ struct Launch {
     position: (i32, i32),
     size: (i32, i32),
     profile: PathBuf,
+    preferences: preferences::Preferences,
     store: Store,
     saved: State,
     session_lock: Option<File>,
@@ -171,8 +200,14 @@ struct Launch {
 struct Hotkey(HOT_KEY_MODIFIERS, u32);
 
 fn main() {
-    if let Err(error) = unsafe { run() } {
-        unsafe { show_error(HWND::default(), &error) };
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        diagnostics::write(format_args!("{info}"));
+        default_panic_hook(info);
+    }));
+    match unsafe { run() } {
+        Ok(()) => diagnostics::write(format_args!("Exit")),
+        Err(error) => unsafe { show_error(HWND::default(), &error) },
     }
 }
 
@@ -186,13 +221,25 @@ unsafe fn run() -> Result<()> {
     let mut disable_boss = false;
     let mut group_ready = None;
     let mut launch_group = None;
+    let mut app_group = None;
+    let mut help = false;
+    let mut restart_from = None;
+    let mut selected_tab = None;
+    let mut startup_opacity = None;
     let mut directory_override = None;
     let mut icon_path = None;
     let mut group_size = None;
     let mut group_position = None;
     let mut position = None;
     let mut size = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args()
+        .skip(1)
+        .flat_map(|arg| match arg.split_once('=') {
+            Some((key @ ("--url" | "--tab" | "--size" | "--app-group"), value)) => {
+                vec![key.to_owned(), value.to_owned()]
+            }
+            _ => vec![arg],
+        });
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--url" => url = args.next(),
@@ -222,6 +269,28 @@ unsafe fn run() -> Result<()> {
             "--group-ready" => group_ready = args.next().map(PathBuf::from),
             "--data-directory" => directory_override = args.next().map(PathBuf::from),
             "--launch-app-group" => launch_group = args.next(),
+            "--app-group" => {
+                app_group = Some(
+                    args.next()
+                        .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))
+                        .ok_or_else(|| {
+                            Error::new(E_INVALIDARG, "--app-group 需要指定 JSON 文件路径")
+                        })?,
+                );
+            }
+            "--help" | "-h" => help = true,
+            "--restart-from" => {
+                restart_from = args.next().and_then(|value| value.parse::<u32>().ok())
+            }
+            "--selected-tab" => {
+                selected_tab = args.next().and_then(|value| value.parse::<usize>().ok())
+            }
+            "--opacity" => {
+                startup_opacity = args
+                    .next()
+                    .and_then(|value| value.parse::<u8>().ok())
+                    .filter(|value| (1..=100).contains(value))
+            }
             "--icon" => icon_path = args.next().map(PathBuf::from),
             "--group-size" => group_size = args.next().and_then(|value| parse_pair(&value, 'x')),
             "--group-position" => {
@@ -248,6 +317,11 @@ unsafe fn run() -> Result<()> {
         }
     }
 
+    if help {
+        MessageBoxW(None, w!("--url <网址>、--tab <网址>（可重复）\n--open / --hidden 显示或收起窗口\n--clean / --unclean 启用或关闭极简模式\n--size 宽x高、--position X,Y\n--icon <PNG / ICO 路径>\n--app-group <JSON 文件>\n--instance-hotkey <组合>、--lock-hotkey <组合>"),
+            w!("TrayChrome 命令行帮助"), MB_OK | MB_ICONINFORMATION);
+        return Ok(());
+    }
     let instance = HINSTANCE(GetModuleHandleW(None)?.0);
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let local = std::env::var_os("LOCALAPPDATA")
@@ -256,11 +330,33 @@ unsafe fn run() -> Result<()> {
     let directory = PathBuf::from(local).join("TrayChromeRustPrototype");
     let data_root = directory_override
         .or_else(|| std::env::var_os("TRAYCHROME_STATE_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| directory.clone());
+        .unwrap_or(directory);
+    let data_root =
+        std::path::absolute(data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    diagnostics::start(&data_root);
     if let Some(id) = launch_group {
         return std::env::current_exe()
             .and_then(|exe| groups::launch(&data_root, &id, &exe))
             .map_err(|err| Error::new(E_FAIL, err.to_string()));
+    }
+    if let Some(path) = app_group {
+        return std::env::current_exe()
+            .and_then(|exe| groups::launch_file(&data_root, std::path::Path::new(&path), &exe))
+            .map_err(|err| Error::new(E_FAIL, err.to_string()));
+    }
+    let preferences = preferences::Preferences::load(&data_root)
+        .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
+    if let Some(pid) = restart_from {
+        use windows::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let waited = WaitForSingleObject(process, 10_000);
+            let _ = CloseHandle(process);
+            if waited != WAIT_OBJECT_0 {
+                return Err(Error::new(E_FAIL, "旧实例尚未退出"));
+            }
+        }
     }
     let store = Store::new(data_root.clone());
     let restore = url.is_none() && extra_tabs.is_empty();
@@ -278,14 +374,18 @@ unsafe fn run() -> Result<()> {
     } else {
         None
     };
-    let saved = store.load();
+    let mut saved = store.load();
+    if let Some(opacity) = startup_opacity {
+        saved.opacity = opacity;
+    }
     let clean = clean.unwrap_or(saved.clean);
     let (targets, active) = if restore && !saved.tabs.is_empty() {
         (saved.tabs.clone(), saved.active)
     } else {
-        let mut targets = vec![url.unwrap_or_else(|| "about:blank".into())];
+        let mut targets = vec![url.unwrap_or_else(|| preferences.home.clone())];
         targets.extend(extra_tabs);
-        (targets, 0)
+        let active = selected_tab.unwrap_or_default().min(targets.len() - 1);
+        (targets, active)
     };
     let saved_rect = if group_ready.is_some() {
         None
@@ -317,13 +417,7 @@ unsafe fn run() -> Result<()> {
         ])
         .map(|rect| (rect.left, rect.top))
     });
-    let margin = 20 * dpi / 96;
-    let position = position.unwrap_or_else(|| {
-        (
-            (work.right - size.0 - margin).max(work.left),
-            (work.bottom - size.1 - margin).max(work.top),
-        )
-    });
+    let position = position.unwrap_or_else(|| default_position(work, dpi, size));
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     let outcome = run_window(
         instance,
@@ -334,7 +428,8 @@ unsafe fn run() -> Result<()> {
             clean,
             position,
             size,
-            profile: directory.join("WebView2"),
+            profile: data_root.join("WebView2"),
+            preferences,
             store,
             saved,
             session_lock,
@@ -364,6 +459,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         position,
         size,
         profile,
+        preferences,
         store,
         saved,
         session_lock,
@@ -375,18 +471,37 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         icon_path,
     } = launch;
     let opacity = saved.opacity;
-    let preferences = preferences::Preferences::load(&data_root)
-        .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
+    let pinned = saved.pinned;
     ui::set_theme(preferences.dark_theme);
     let ad_filter = Rc::new(RefCell::new(adblock::Filter::new(&preferences.adblock)));
     let running_proxy =
         preferences::Proxy::parse(preferences.proxy.enabled, &preferences.proxy.address)
             .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    let custom_icon = icon_path
-        .as_deref()
-        .map(groups::load_icon)
-        .transpose()
-        .map_err(|err| Error::new(E_FAIL, err.to_string()))?;
+    let icon_override = icon_path.is_some();
+    let (icon_path, custom_icon) = match icon_path {
+        Some(path) => {
+            let path = if path.to_string_lossy().starts_with("pack://") {
+                path
+            } else {
+                std::path::absolute(path).map_err(|err| Error::new(E_FAIL, err.to_string()))?
+            };
+            let icon =
+                groups::load_icon(&path).map_err(|err| Error::new(E_FAIL, err.to_string()))?;
+            (Some(path), Some(icon))
+        }
+        None => {
+            let path = PathBuf::from(&preferences.icon);
+            let (path, icon) = match groups::load_icon(&path) {
+                Ok(icon) => (path, Some(icon)),
+                Err(_) => {
+                    let path = PathBuf::from(preferences::DEFAULT_ICON);
+                    let icon = groups::load_icon(&path).ok();
+                    (path, icon)
+                }
+            };
+            (Some(path), icon)
+        }
+    };
     let icon = match custom_icon {
         Some(icon) => icon,
         None => LoadIconW(None, IDI_APPLICATION)?,
@@ -428,26 +543,43 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     };
     let toolbar = Toolbar::create(hwnd, instance)?;
     SetWindowTextW(toolbar.opacity, &HSTRING::from(format!("{opacity}%")))?;
+    let boss_override = if disable_boss {
+        Some(None)
+    } else {
+        boss_key.map(Some)
+    };
+    let lock_override = lock_key;
     let fallback = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
-    let boss_key = if disable_boss {
+    let default_boss = Hotkey(MOD_ALT, u32::from(b'X'));
+    let default_lock = Hotkey(MOD_CONTROL | MOD_ALT, u32::from(b'L'));
+    let boss = boss_override.unwrap_or_else(|| {
+        preferences
+            .boss_enabled
+            .then(|| Hotkey::parse(&preferences.boss_hotkey))
+            .flatten()
+    });
+    let lock = lock_override.or_else(|| Hotkey::parse(&preferences.lock_hotkey));
+    let boss_key = if boss.is_none() {
         None
     } else {
         register_hotkey(
             hwnd,
             BOSS,
-            boss_key,
-            Hotkey(MOD_ALT, u32::from(b'X')),
+            boss.filter(|key| boss_override.is_some() || *key != default_boss),
+            default_boss,
             Hotkey(fallback, u32::from(b'B')),
         )
     };
-    let lock_key = register_hotkey(
-        hwnd,
-        LOCK,
-        lock_key,
-        Hotkey(MOD_CONTROL | MOD_ALT, u32::from(b'L')),
-        Hotkey(fallback, u32::from(b'L')),
-    );
-    let tip = if (disable_boss || boss_key.is_some()) && lock_key.is_some() {
+    let lock_key = lock.and_then(|key| {
+        register_hotkey(
+            hwnd,
+            LOCK,
+            Some(key).filter(|key| lock_override.is_some() || *key != default_lock),
+            default_lock,
+            Hotkey(fallback, u32::from(b'L')),
+        )
+    });
+    let tip = if (boss.is_none() || boss_key.is_some()) && (lock.is_none() || lock_key.is_some()) {
         "TrayChrome"
     } else {
         "TrayChrome · 有快捷键被占用，请用托盘菜单"
@@ -472,16 +604,20 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             profile: profile.clone(),
             mode_generation: 0,
             zoom_open: false,
+            find: find::Find::default(),
             running_proxy: running_proxy.clone(),
             proxy_restart: None,
             visible,
             locked: false,
-            pinned: false,
+            pinned,
             clean,
             opacity_preview: None,
             opacity,
             boss_hidden: false,
-            address_focus: targets[active] == "about:blank",
+            address_focus: matches!(
+                targets[active].as_str(),
+                "about:blank" | preferences::START_PAGE | preferences::BLANK_PAGE
+            ),
             tray,
             store,
             saved,
@@ -489,13 +625,18 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             normal_bounds: None,
             closed_tabs: Vec::new(),
             tab_drag: None,
+            tab_wheel: None,
+            mouse: window_mouse::Mouse::default(),
             data_root,
             boss_key,
             lock_key,
+            boss_override,
+            lock_override,
             group_switch: false,
             group_ready,
             startup_tabs: targets.len(),
             icon_path,
+            icon_override,
             custom_icon,
             _script_watch: script_watch,
         });
@@ -504,9 +645,11 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
     mutate(|app| {
-        ui::shape(app.hwnd);
+        app.shape();
+        app.sync_topmost();
         app.layout();
         app.remember_bounds();
+        app.sync_mouse_hook();
     });
     browser::begin(hwnd, &profile, targets, active, running_proxy.active())?;
     instances::schedule(hwnd);
@@ -540,6 +683,22 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
                 APP.with(|state| state.borrow().as_ref().is_some_and(|app| app.zoom_open));
             if zoom_open && message.wParam.0 as u16 == VK_ESCAPE.0 {
                 mutate(|app| app.close_zoom());
+                continue;
+            }
+            if message.wParam.0 as u16 == VK_RETURN.0
+                && APP.with(|state| {
+                    state
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|app| app.toolbar.find_input == message.hwnd)
+                })
+            {
+                let action = if GetKeyState(VK_SHIFT.0.into()) < 0 {
+                    FIND_PREVIOUS
+                } else {
+                    FIND_NEXT
+                };
+                mutate(|app| app.find_action(action));
                 continue;
             }
             if message.wParam.0 as u16 == VK_RETURN.0 {
@@ -667,7 +826,7 @@ unsafe extern "system" fn window_proc(
                 app.preview_opacity();
             }
         }),
-        MORE_MENU => more_menu(hwnd),
+        MORE_MENU => more_menu(hwnd, wparam.0 == PROXY_MENU),
         BOOKMARK_MENU => library::bookmark_menu(hwnd),
         basic_auth::PROMPT => basic_auth::dispatch(hwnd),
         userscripts::XHR_STEP => userscripts::dispatch_http(hwnd),
@@ -686,7 +845,9 @@ unsafe extern "system" fn window_proc(
                 manager::open(Panel::Settings, Some(url));
             }
         }
-        OPEN_PANEL if wparam.0 == SETTINGS => manager::open_browser_settings(),
+        OPEN_PANEL if wparam.0 == SETTINGS => manager::open_window_settings(),
+        OPEN_PANEL if wparam.0 == PROXY_SETTINGS => manager::open_browser_settings(),
+        OPEN_PANEL if wparam.0 == ICON_SETTINGS => manager::open_icon_settings(),
         OPEN_PANEL if wparam.0 == AD_SETTINGS => manager::open_ad_settings(),
         OPEN_PANEL => manager::open(
             match wparam.0 {
@@ -707,6 +868,8 @@ unsafe extern "system" fn window_proc(
                 mutate(|app| app.action(wparam.0 & 0xffff));
             } else if wparam.0 & 0xffff == ZOOM_INPUT && wparam.0 >> 16 == EN_KILLFOCUS as usize {
                 let _ = PostMessageW(Some(hwnd), ZOOM_FOCUS_CHANGED, WPARAM(0), LPARAM(0));
+            } else if wparam.0 & 0xffff == FIND_INPUT && wparam.0 >> 16 == EN_CHANGE as usize {
+                SetTimer(Some(hwnd), find::TIMER, 200, None);
             }
         }
         ACTION | WM_HOTKEY => mutate(|app| app.action(wparam.0)),
@@ -715,20 +878,51 @@ unsafe extern "system" fn window_proc(
             instances::schedule(app.hwnd);
         }),
         TAB_POPUP => {
-            let urls = POPUPS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+            let popups = POPUPS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
             mutate(|app| {
-                for url in urls {
-                    app.new_tab(url, false);
+                for popup in popups {
+                    match popup {
+                        browser::Popup::External(url) => {
+                            if let Err(error) = window_settings::open_external(app.hwnd, &url) {
+                                show_error(app.hwnd, &error);
+                            }
+                        }
+                        browser::Popup::Tab(url, request) => app.open_popup(url, request),
+                    }
                 }
             });
         }
+        TAB_POPUP_READY => mutate(|app| app.finish_popup(wparam.0)),
+        TAB_WEB_CLOSE => mutate(|app| app.close_web_tab(wparam.0)),
+        userscripts::NATIVE_ACTION => userscripts::dispatch_native(hwnd),
+        PAGE_STATUS_CHANGED => mutate(|app| {
+            if app.active_tab_id() == Some(wparam.0) {
+                app.layout();
+            }
+        }),
+        WM_MOUSEWHEEL if browser::scroll_tabs_at_cursor(hwnd, wparam, lparam) => {}
+        window_mouse::BEGIN => mutate(|app| app.begin_clean_drag(lparam)),
+        WM_MOUSEMOVE if window_mouse::moving() => mutate(|app| app.move_clean_drag()),
+        WM_LBUTTONUP | WM_CAPTURECHANGED if window_mouse::moving() => {
+            mutate(|app| app.end_clean_drag())
+        }
+        find::CHANGED => mutate(|app| app.update_find_count()),
+        WM_TIMER if wparam.0 == find::TIMER => {
+            let _ = KillTimer(Some(hwnd), find::TIMER);
+            mutate(|app| app.start_find());
+        }
+        WM_TIMER if wparam.0 == browser_status::SLOW_TIMER => {
+            let _ = KillTimer(Some(hwnd), browser_status::SLOW_TIMER);
+            mutate(|app| app.layout());
+        }
         WM_SIZE => mutate(|app| {
-            ui::shape(app.hwnd);
+            app.shape();
             app.layout();
             app.remember_bounds();
             instances::schedule(app.hwnd);
         }),
         WM_MOVE => mutate(|app| {
+            app.clear_link_status();
             app.on_move();
             app.remember_bounds();
             instances::schedule(app.hwnd);
@@ -764,6 +958,13 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE => mutate(|app| app.hide(false)),
         TRAY if lparam.0 as u32 == WM_LBUTTONUP => mutate(|app| app.action(TRAY_SHOW)),
         TRAY if lparam.0 as u32 == WM_RBUTTONUP => tray_menu(hwnd),
+        TRAY if lparam.0 as u32 == WM_MBUTTONUP => mutate(|app| {
+            app.action(if GetKeyState(VK_CONTROL.0.into()) < 0 {
+                ADD_INSTANCE
+            } else {
+                EXIT
+            });
+        }),
         WM_DESTROY => {
             mutate(|app| app.shutdown());
             PostQuitMessage(0);
@@ -777,76 +978,83 @@ unsafe fn tray_menu(hwnd: HWND) {
     library::tray_menu(hwnd);
 }
 
-unsafe fn more_menu(hwnd: HWND) {
-    let Some((button, pinned, clean, mobile, dark, proxy_enabled, proxy_pending)) =
-        APP.with(|state| {
-            state.borrow().as_ref().map(|app| {
-                (
-                    app.toolbar.more,
-                    app.pinned,
-                    app.clean,
-                    app.preferences.mobile,
-                    app.preferences.dark_theme,
-                    app.preferences.proxy.enabled,
-                    app.proxy_pending(),
-                )
-            })
-        })
-    else {
+unsafe fn more_menu(hwnd: HWND, only_proxy: bool) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let anchor = APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref()?;
+        let toolbar = &app.toolbar;
+        let button = if only_proxy {
+            toolbar.proxy
+        } else {
+            toolbar.more
+        };
+        let place_above = only_proxy || !app.bottom_toolbar().is_empty();
+        if only_proxy {
+            append_proxy_menu(menu, app.preferences.proxy.enabled);
+        } else {
+            for ((_, command), (label, checked)) in preferences::TOOLBAR_ITEMS.into_iter().zip([
+                (w!("后退"), false),
+                (w!("前进"), false),
+                (w!("刷新"), false),
+                (w!("收藏夹"), false),
+                (w!("历史记录"), false),
+                (w!("置顶"), app.pinned),
+                (w!("缩放"), false),
+                (w!("窗口透明度"), false),
+                (w!("用默认浏览器打开"), false),
+                (w!("手机模式"), app.preferences.mobile),
+                (w!("暗色模式"), app.preferences.dark_theme),
+                (w!("代理"), false),
+                (w!("设置"), false),
+            ]) {
+                if app.bottom_toolbar().contains(&command) {
+                    continue;
+                }
+                if command == PROXY_MENU {
+                    if let Ok(child) = CreatePopupMenu() {
+                        append_proxy_menu(child, app.preferences.proxy.enabled);
+                        let label = if app.proxy_pending() {
+                            w!("代理（等待重启）")
+                        } else {
+                            label
+                        };
+                        if AppendMenuW(menu, MF_POPUP, child.0 as usize, label).is_err() {
+                            let _ = DestroyMenu(child);
+                        }
+                    }
+                } else {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                        command,
+                        label,
+                    );
+                }
+            }
+        }
+        Some((button, place_above))
+    });
+    let Some((button, place_above)) = anchor else {
+        let _ = DestroyMenu(menu);
         return;
     };
     let mut area = RECT::default();
-    let _ = GetWindowRect(button, &mut area);
-    let Ok(menu) = CreatePopupMenu() else { return };
-    for (command, label, checked) in [
-        (BOOKMARKS, w!("收藏夹"), false),
-        (HISTORY, w!("历史记录"), false),
-        (GROUP_MANAGER, w!("App 组管理"), false),
-        (PIN, w!("窗口置顶"), pinned),
-        (CLEAN, w!("极简模式  Ctrl+Shift+B"), clean),
-        (OPACITY, w!("窗口不透明度"), false),
-        (REOPEN, w!("重新打开关闭的标签页  Ctrl+Shift+T"), false),
-        (ZOOM, w!("缩放"), false),
-        (MOBILE, w!("手机模式"), mobile),
-        (DARK_THEME, w!("暗色模式"), dark),
-    ] {
-        let flags = if checked {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(menu, flags, command, label);
+    if GetWindowRect(button, &mut area).is_err() {
+        let _ = DestroyMenu(menu);
+        return;
     }
-    if let Ok(proxy_menu) = CreatePopupMenu() {
-        let flags = MF_STRING
-            | if proxy_enabled {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-        let _ = AppendMenuW(proxy_menu, flags, PROXY_TOGGLE, w!("启用代理"));
-        let _ = AppendMenuW(proxy_menu, MF_STRING, SETTINGS, w!("代理设置"));
-        let _ = AppendMenuW(
-            proxy_menu,
-            MF_STRING,
-            PROXY_RESTART,
-            w!("重启实例（使代理生效）"),
-        );
-        let label = if proxy_pending {
-            w!("代理（等待重启）")
-        } else {
-            w!("代理")
-        };
-        if AppendMenuW(menu, MF_POPUP, proxy_menu.0 as usize, label).is_err() {
-            let _ = DestroyMenu(proxy_menu);
-        }
-    }
-    let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置  Ctrl+Shift+,"));
+    let y = if place_above { area.top } else { area.bottom };
+    let align = if place_above {
+        TPM_BOTTOMALIGN
+    } else {
+        TPM_TOPALIGN
+    };
     let selection = TrackPopupMenu(
         menu,
-        TPM_RETURNCMD | TPM_BOTTOMALIGN,
+        TPM_RETURNCMD | align,
         area.left,
-        area.top,
+        y,
         Some(0),
         hwnd,
         None,
@@ -857,7 +1065,26 @@ unsafe fn more_menu(hwnd: HWND) {
     }
 }
 
+unsafe fn append_proxy_menu(menu: HMENU, enabled: bool) {
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED },
+        PROXY_TOGGLE,
+        w!("启用代理"),
+    );
+    let _ = AppendMenuW(menu, MF_STRING, PROXY_SETTINGS, w!("代理设置"));
+    let _ = AppendMenuW(menu, MF_STRING, PROXY_RESTART, w!("重启实例（使代理生效）"));
+}
+
 impl App {
+    fn bottom_toolbar(&self) -> Vec<usize> {
+        preferences::TOOLBAR_ITEMS
+            .iter()
+            .filter(|(name, _)| self.preferences.bottom_toolbar.iter().any(|id| id == name))
+            .map(|(_, command)| *command)
+            .collect()
+    }
+
     unsafe fn action(&mut self, action: usize) {
         match action {
             EXIT => {
@@ -871,15 +1098,55 @@ impl App {
                 let _ = DestroyWindow(self.hwnd);
             }
             LOCK => self.toggle_lock(),
+            FIND | FIND_PREVIOUS | FIND_NEXT | FIND_CLOSE => self.find_action(action),
+            DEVTOOLS => {
+                if let Some(view) = self.active_core() {
+                    if let Err(error) = view.OpenDevToolsWindow() {
+                        show_error(self.hwnd, &error);
+                    }
+                }
+            }
             SHOW_INSTANCE => self.show(),
             BOOKMARKS => {
                 let _ = PostMessageW(Some(self.hwnd), BOOKMARK_MENU, WPARAM(0), LPARAM(0));
             }
             BOOKMARK_MANAGER | HISTORY | SETTINGS | SCRIPT_SETTINGS | GROUP_MANAGER
-            | AD_SETTINGS => {
+            | AD_SETTINGS | ICON_SETTINGS | PROXY_SETTINGS => {
                 let _ = PostMessageW(Some(self.hwnd), OPEN_PANEL, WPARAM(action), LPARAM(0));
             }
             ADD_BOOKMARK => self.bookmark_current(),
+            PROXY_MENU => {
+                let _ = PostMessageW(Some(self.hwnd), MORE_MENU, WPARAM(PROXY_MENU), LPARAM(0));
+            }
+            OPEN_EXTERNAL => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    let url = tab.session_url();
+                    if url != preferences::START_PAGE && data::is_http_url(&url) {
+                        if let Err(error) = window_settings::open_external(self.hwnd, &url) {
+                            show_error(self.hwnd, &error);
+                        }
+                    }
+                }
+            }
+            ANIMATION | RESET_WINDOW | SHORTCUT | ADD_INSTANCE | RESTART_INSTANCE => {
+                let result = match action {
+                    ANIMATION => {
+                        let enabled = !self.preferences.animation;
+                        self.update_preferences(|prefs| prefs.animation = enabled)
+                    }
+                    RESET_WINDOW => self.reset_window(),
+                    SHORTCUT => window_settings::create_page_shortcut(self).map(|path| {
+                        let message =
+                            HSTRING::from(format!("桌面快捷方式已创建\n{}", path.display()));
+                        MessageBoxW(Some(self.hwnd), &message, TITLE, MB_OK | MB_ICONINFORMATION);
+                    }),
+                    ADD_INSTANCE => window_settings::add_instance(self),
+                    _ => self.restart_instance(),
+                };
+                if let Err(error) = result {
+                    show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+                }
+            }
             MOBILE => {
                 let mobile = !self.preferences.mobile;
                 if let Err(error) = self.update_preferences(|prefs| prefs.mobile = mobile) {
@@ -944,10 +1211,13 @@ impl App {
             }
             ZOOM_RESET => self.set_page_zoom(self.preferences.default_zoom),
             BOSS | TRAY_SHOW => {
-                if self.visible && !IsIconic(self.hwnd).as_bool() {
-                    self.hide(action == BOSS);
-                } else {
+                if !self.visible
+                    || IsIconic(self.hwnd).as_bool()
+                    || (action == BOSS && !self.locked && self.is_window_covered())
+                {
                     self.show();
+                } else {
+                    self.hide(action == BOSS);
                 }
             }
             HIDE => self.hide(false),
@@ -956,6 +1226,7 @@ impl App {
             }
             CLEAN => {
                 self.clean = !self.clean;
+                self.sync_mouse_hook();
                 self.opacity_preview = None;
                 self.zoom_open = false;
                 self.address_focus = false;
@@ -1041,6 +1312,14 @@ impl App {
     }
 
     unsafe fn hide(&mut self, boss: bool) {
+        self.hide_with_animation(boss, true);
+    }
+
+    unsafe fn hide_immediately(&mut self) {
+        self.hide_with_animation(false, false);
+    }
+
+    unsafe fn hide_with_animation(&mut self, boss: bool, animate: bool) {
         basic_auth::cancel(self.hwnd);
         if self.visible {
             self.address_focus = GetFocus() == self.toolbar.address;
@@ -1049,28 +1328,36 @@ impl App {
         let _ = ReleaseCapture();
         self.opacity_preview = None;
         self.visible = false;
+        self.sync_mouse_hook();
+        self.clear_link_status();
         instances::schedule(self.hwnd);
-        self.boss_hidden = boss;
-        if boss {
+        self.boss_hidden = boss && self.preferences.pause_on_boss;
+        if self.boss_hidden {
             self.mute_tabs(true);
         }
+        if !animate || !self.show_animation(true) {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
         self.layout();
-        let _ = ShowWindow(self.hwnd, SW_HIDE);
     }
 
     unsafe fn show(&mut self) {
+        let animate = !self.visible && !IsIconic(self.hwnd).as_bool();
         self.visible = true;
+        self.sync_mouse_hook();
         instances::schedule(self.hwnd);
         self.boss_hidden = false;
-        let _ = ShowWindow(
-            self.hwnd,
-            if self.locked {
-                SW_SHOWNOACTIVATE
-            } else {
-                SW_RESTORE
-            },
-        );
         self.layout();
+        if !animate || !self.show_animation(false) {
+            let _ = ShowWindow(
+                self.hwnd,
+                if self.locked {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_RESTORE
+                },
+            );
+        }
         self.mute_tabs(false);
         if !self.locked {
             let _ = SetForegroundWindow(self.hwnd);
@@ -1080,7 +1367,9 @@ impl App {
 
     unsafe fn toggle_lock(&mut self) {
         self.locked = !self.locked;
+        self.sync_mouse_hook();
         if self.locked {
+            self.clear_link_status();
             let _ = EndMenu();
             let _ = ReleaseCapture();
             self.tab_drag = None;
@@ -1132,16 +1421,10 @@ impl App {
         let value = SendMessageW(self.toolbar.slider, TBM_GETPOS, None, None)
             .0
             .clamp(0, 100) as u8;
-        self.opacity = if value == 0 { previous } else { value };
-        self.apply_opacity();
-        let _ = SetWindowTextW(
-            self.toolbar.opacity,
-            &HSTRING::from(format!("{}%", self.opacity)),
-        );
-        let _ = InvalidateRect(Some(self.toolbar.opacity), None, false);
         if value == 0 {
-            self.hide(false);
+            self.set_opacity(previous);
         }
+        self.set_opacity(value);
     }
 
     unsafe fn apply_opacity(&self) {
@@ -1178,11 +1461,14 @@ impl App {
         }
         self.saved.opacity = self.opacity;
         self.saved.clean = self.clean;
+        self.saved.pinned = self.pinned;
         self.saved.bounds = self.normal_bounds.or(self.saved.bounds);
         self.store.save(&self.saved)
     }
 
     unsafe fn shutdown(&mut self) {
+        self.mouse.stop();
+        self.reset_find();
         basic_auth::cancel(self.hwnd);
         instances::remove(&self.data_root);
         let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
@@ -1199,6 +1485,14 @@ impl App {
 
 fn window_alpha(opacity: u8) -> u8 {
     ((u16::from(opacity) * 255 + 50) / 100) as u8
+}
+
+fn default_position(work: RECT, dpi: i32, size: (i32, i32)) -> (i32, i32) {
+    let margin = 20 * dpi / 96;
+    (
+        (work.right - size.0 - margin).max(work.left),
+        (work.bottom - size.1 - margin).max(work.top),
+    )
 }
 
 unsafe fn startup_screen(position: Option<(i32, i32)>) -> (RECT, i32) {
@@ -1252,6 +1546,7 @@ fn on_screen_bounds([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
 }
 
 unsafe fn show_error(hwnd: HWND, error: &Error) {
+    diagnostics::write(format_args!("{error}"));
     let _ = MessageBoxW(
         Some(hwnd),
         &HSTRING::from(error.to_string()),
@@ -1270,10 +1565,23 @@ unsafe fn shortcut(key: u32) -> Option<usize> {
     let alt = GetKeyState(VK_MENU.0.into()) < 0;
     let shift = GetKeyState(VK_SHIFT.0.into()) < 0;
     match (ctrl, alt, shift, key as u16) {
+        (false, false, _, 0x72) => Some(if shift { FIND_PREVIOUS } else { FIND_NEXT }),
+        (false, false, false, 0x7b) => Some(DEVTOOLS),
+        (false, false, false, 0x1b)
+            if APP.with(|state| {
+                state.try_borrow().ok().is_some_and(|state| {
+                    state.as_ref().is_some_and(|app| {
+                        app.find.open && !app.zoom_open && app.opacity_preview.is_none()
+                    })
+                })
+            }) =>
+        {
+            Some(FIND_CLOSE)
+        }
         (true, false, _, 0x4c) => Some(ADDRESS),
         (true, false, true, 0x42) => Some(CLEAN),
         (true, false, false, 0x46) => Some(FIND),
-        (true, false, true, 0x4f) => Some(BOOKMARK_MANAGER),
+        (true, false, true, 0x4f) => Some(BOOKMARKS),
         (true, false, true, 0xbc) => Some(SETTINGS),
         (true, false, _, 0xbb | 0x6b) => Some(ZOOM_UP),
         (true, false, _, 0xbd | 0x6d) => Some(ZOOM_DOWN),

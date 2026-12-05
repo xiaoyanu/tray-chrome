@@ -94,6 +94,7 @@ def check(exe, output):
         def open_settings(hwnd):
             action(hwnd, 26)
             settings = wait_for(lambda: panel(port, "scripts"), "settings")
+            click_label(settings, "浏览器设置")
             wait_for(lambda: eval_js(settings, "!document.getElementById('browser-settings').hidden"), "browser settings tab")
             return settings
 

@@ -275,6 +275,9 @@ def smoke(exe, root):
         state_dir = profile.parent / f"{profile.name}-state"
         state_dir.mkdir()
         (state_dir / "session.json").write_text(json.dumps({"tabs": [fixture.url]}), encoding="utf-8")
+        (state_dir / "browser-settings.json").write_text(json.dumps({"bottom_toolbar": [
+            "back", "forward", "refresh", "bookmarks", "history", "pin", "zoom", "opacity", "settings",
+        ]}), encoding="utf-8")
         proc = launch(exe, profile, None, size="700x480", origin=(160, 150), switches=test_shortcuts)
         try:
             hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype"), "prototype window", pump=backdrop.update)
@@ -291,7 +294,8 @@ def smoke(exe, root):
             address = next(child for child in collect_windows(hwnd) if text(child, class_name) == "Edit")
             back = element(hwnd, "后退")
             assert bounds(address)[1] < point[1] < bounds(back)[1], "address, page and navigation must be in separate bands"
-            opacity = wait_for(lambda: element(hwnd, "100%"), "opacity control")
+            opacity = wait_for(lambda: (button := element(hwnd, "100%")) and visible(button) and button,
+                               "visible opacity control")
             lift(hwnd, -2)
             lift(hwnd, -1)
             click(center(opacity))

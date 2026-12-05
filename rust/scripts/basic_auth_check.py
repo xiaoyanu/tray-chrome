@@ -126,7 +126,8 @@ def check(exe):
                 mouse_event(0x08, 0, 0, 0, 0)  # Right button down.
                 mouse_event(0x10, 0, 0, 0, 0)
                 time.sleep(0.6)
-                press(0x24)  # The first item is Tray Chrome options.
+                press(0x24)  # Clean mode is first.
+                press(0x28)  # Move past the separator to Tray Chrome options.
                 press(0x27)  # Open its submenu.
                 time.sleep(0.45)
                 press(0x23)  # The last item forgets this site's login.

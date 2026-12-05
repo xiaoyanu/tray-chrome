@@ -7,6 +7,7 @@ use std::{fs, io, os::windows::fs::OpenOptionsExt, path::PathBuf};
 pub(super) struct State {
     pub opacity: u8,
     pub clean: bool,
+    pub pinned: bool,
     pub bounds: Option<[i32; 4]>,
     pub tabs: Vec<String>,
     pub active: usize,
@@ -17,6 +18,7 @@ impl Default for State {
         Self {
             opacity: 100,
             clean: false,
+            pinned: false,
             bounds: None,
             tabs: Vec::new(),
             active: 0,
@@ -45,7 +47,7 @@ impl State {
 }
 
 pub(super) fn is_session_url(url: &str) -> bool {
-    url == "about:blank" || url.starts_with("https://") || url.starts_with("http://")
+    matches!(url, "about:blank" | super::preferences::BLANK_PAGE) || super::data::is_http_url(url)
 }
 
 pub(super) struct Store {
@@ -102,6 +104,7 @@ mod tests {
         let state = State {
             opacity: 53,
             clean: true,
+            pinned: true,
             bounds: Some([40, 55, 790, 595]),
             tabs: vec!["https://example.test/".into(), "https://other.test/".into()],
             active: 1,

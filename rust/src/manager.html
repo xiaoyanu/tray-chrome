@@ -28,6 +28,8 @@ nav .chosen { background:var(--hover); border-color:var(--border) }
 #ad-rules { min-height:150px }
 #default-zoom { width:72px }
 #proxy-address { flex:1; min-width:100px }
+#icon-crop { justify-self:center; max-width:100%; height:auto; touch-action:none; cursor:move }
+.crop-preview { width:64px; height:64px; border:1px solid var(--border) }
 .settings-status { color:var(--muted); min-height:1.4em }
 .settings-status.error { color:var(--error) }
 main { display:flex; flex-direction:column; min-height:calc(100vh - 1px); padding:12px 16px; gap:8px }
@@ -74,12 +76,15 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
 [hidden] { display:none!important }
 </style>
 <nav id="nav" hidden aria-label="设置">
+ <button id="window-tab">窗口设置</button>
  <button id="appearance-tab">外观设置</button>
  <button id="browser-tab">浏览器设置</button>
  <button id="ads-tab">广告拦截</button>
+ <button id="hotkeys-tab">快捷键</button>
  <button data-feature="bookmarks">收藏夹</button>
  <button data-feature="groups">App 组</button>
  <button id="scripts-tab" class="chosen" aria-current="page">脚本</button>
+ <button id="about-tab">关于</button>
 </nav>
 <main>
  <h1 id="heading"></h1>
@@ -87,6 +92,23 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
  <div class="bar" id="tools" hidden></div>
  <div id="rows" tabindex="0"></div>
  <div id="status" role="status"></div>
+ <form id="window-settings" class="settings-form" hidden>
+  <fieldset>
+   <legend>窗口大小</legend>
+   <div class="choices">
+    <label>宽度 <input id="window-width" inputmode="numeric" size="6"></label>
+    <label>高度 <input id="window-height" inputmode="numeric" size="6"></label>
+   </div>
+  </fieldset>
+  <fieldset>
+   <legend>窗口行为</legend>
+   <label><input type="checkbox" id="window-pinned">窗口置顶</label>
+   <label><input type="checkbox" id="window-clean">极简模式（隐藏工具栏）</label>
+   <label><input type="checkbox" id="window-animation">启用窗口动画</label>
+  </fieldset>
+  <div class="choices"><button type="submit">应用</button><button type="button" id="window-save-close">保存并关闭</button></div>
+  <div id="window-status" class="settings-status" role="status"></div>
+ </form>
  <form id="browser-settings" class="settings-form" hidden>
   <fieldset>
    <legend>网页显示</legend>
@@ -95,6 +117,21 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
     <label><input type="radio" name="browser-mode" id="desktop-mode">桌面模式</label>
    </div>
    <label>默认缩放 <input id="default-zoom" inputmode="decimal" maxlength="10" required> %（30–300）</label>
+   <div class="choices">
+    <label>当前网站缩放 <input id="current-zoom" inputmode="decimal" maxlength="10"> %</label>
+    <button type="button" id="apply-current-zoom">应用到当前网站</button>
+   </div>
+  </fieldset>
+  <fieldset>
+   <legend>首页（普通启动和新标签页）</legend>
+   <label>首页类型
+    <select id="home-choice">
+     <option value="start">内置起始页（搜索 / 输入网址）</option>
+     <option value="blank">纯空白页（about:blank）</option>
+     <option value="custom">自定义网址</option>
+    </select>
+   </label>
+   <label id="home-url-row" hidden>网址 <input id="home-url" placeholder="https://example.com" spellcheck="false"></label>
   </fieldset>
   <fieldset>
    <legend>代理服务器</legend>
@@ -109,8 +146,43 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
  </form>
  <form id="appearance-settings" class="settings-form" hidden>
   <fieldset>
+   <legend>底栏与更多菜单</legend>
+   <p>勾选放在底栏，其余放在「…」。</p>
+   <div id="toolbar-choices" class="choices"></div>
+   <div class="choices">
+    <button type="button" id="toolbar-all">全部勾选</button>
+    <button type="button" id="toolbar-default">恢复默认底栏</button>
+    <button type="button" id="toolbar-none">隐藏底部栏（清空选择）</button>
+   </div>
+  </fieldset>
+  <fieldset>
    <legend>主题</legend>
    <label><input type="checkbox" id="dark-theme">暗色模式</label>
+  </fieldset>
+  <fieldset>
+   <legend>窗口透明度</legend>
+   <label>不透明度 <output id="opacity-percent"></output>
+    <input type="range" id="appearance-opacity" min="0" max="100" value="100">
+   </label>
+   <div>0% 收起窗口，再次唤出时恢复应用前的透明度。</div>
+  </fieldset>
+  <fieldset>
+   <legend>圆角设置</legend>
+   <label><input type="checkbox" id="rounded-corners">启用圆角</label>
+   <label>圆角半径 <input type="number" id="corner-radius" min="0" max="200"> px</label>
+  </fieldset>
+  <fieldset id="icon-settings">
+   <legend>图标设置</legend>
+   <div class="choices">
+    <label><input type="radio" name="icon" value="default">默认图标</label>
+    <label><input type="radio" name="icon" value="dingding">钉钉</label>
+    <label><input type="radio" name="icon" value="feishu">飞书</label>
+    <label><input type="radio" name="icon" value="wecom">企业微信</label>
+    <label><input type="radio" name="icon" value="weixin">微信</label>
+    <label><input type="radio" name="icon" value="custom">自定义</label>
+   </div>
+   <div class="choices"><button type="button" id="pick-custom-icon">选择自定义图标...</button>
+    <output id="custom-icon-name"></output></div>
   </fieldset>
   <div class="choices"><button type="submit">保存</button></div>
   <div id="appearance-status" class="settings-status" role="status"></div>
@@ -134,6 +206,44 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
   </div>
   <div id="ad-status" class="settings-status" role="status"></div>
  </form>
+ <form id="hotkeys-settings" class="settings-form" hidden>
+  <fieldset>
+   <legend>全局快捷键</legend>
+   <label><input type="checkbox" id="boss-enabled">启用窗口显示 / 隐藏快捷键</label>
+   <label>显示 / 隐藏 <input id="boss-hotkey" placeholder="Alt+X"></label>
+   <label>锁定 / 解锁 <input id="lock-hotkey" placeholder="留空可关闭"></label>
+   <label><input type="checkbox" id="hotkey-media">快捷键隐藏窗口时静音并暂停播放</label>
+   <div id="active-hotkeys" class="settings-status"></div>
+  </fieldset>
+  <fieldset>
+   <legend>快捷键帮助</legend>
+   <div>Ctrl+T 新建标签 · Ctrl+W 关闭标签 · Ctrl+Shift+T 恢复标签</div>
+   <div>Ctrl+L 聚焦地址栏 · Ctrl+F 页内查找 · Ctrl+H 历史记录</div>
+   <div>Ctrl+Shift+B 极简模式 · Ctrl+Shift+, 设置</div>
+   <div>极简模式下按住 Alt 左键拖动网页可移动窗口。</div>
+  </fieldset>
+  <button type="submit">应用</button>
+  <div id="hotkeys-status" class="settings-status" role="status"></div>
+ </form>
+ <section id="about-settings" class="settings-form" hidden>
+  <fieldset>
+   <legend>关于 TrayChrome</legend>
+   <p>TrayChrome 是基于 Rust、Win32 和 WebView2 的 Windows 托盘浏览器。</p>
+   <p>当前版本 <strong id="about-version"></strong></p>
+   <div class="choices">
+    <button type="button" id="check-update">检查更新</button>
+    <button type="button" id="project-page">打开 GitHub 页面</button>
+    <button type="button" id="release-page">查看发行版本</button>
+   </div>
+   <div id="about-status" class="settings-status" role="status"></div>
+  </fieldset>
+  <fieldset><legend>命令行</legend>
+   <pre>traychrome-rust.exe --url https://example.com --open
+traychrome-rust.exe --clean --size 500x640
+traychrome-rust.exe --app-group "C:\Groups\work.json"
+traychrome-rust.exe --help</pre>
+  </fieldset>
+ </section>
 </main>
 <div id="context" role="menu" hidden></div>
 <dialog id="dialog"><form id="edit"></form></dialog>
@@ -157,7 +267,11 @@ chrome.webview.addEventListener('message', ({data}) => {
     return;
   }
   if (data.event === 'settings_tab' && panel === 'scripts') {
-    showSettingsTab(data.tab);
+    showSettingsTab(data.tab, data.icon);
+    return;
+  }
+  if (data.event === 'icon_settings' && panel === 'scripts') {
+    $('icon-settings').scrollIntoView({block:'center'});
     return;
   }
   if (data.event === 'theme_changed' && panel === 'scripts') {
@@ -525,9 +639,77 @@ function scriptManager() {
       catch (err) { browserStatus(err.message, true); }
     }
   };
-  $('appearance-settings').onsubmit = event => {
+  const toolbarOptions = [
+    ['back','后退'], ['forward','前进'], ['refresh','刷新'], ['bookmarks','收藏夹'],
+    ['history','历史记录'], ['pin','置顶'], ['zoom','缩放'], ['opacity','窗口透明度'],
+    ['browser','用默认浏览器打开'], ['ua','手机 / 桌面模式'], ['theme','黑白模式'],
+    ['proxy','代理'], ['settings','设置'],
+  ];
+  for (const [id, name] of toolbarOptions) {
+    const checkbox = node('input');
+    checkbox.type = 'checkbox';
+    checkbox.id = 'toolbar-' + id;
+    checkbox.value = id;
+    const label = node('label');
+    label.append(checkbox, name);
+    $('toolbar-choices').append(label);
+  }
+  $('toolbar-all').onclick = () => selectToolbar(toolbarOptions.map(([id]) => id));
+  $('toolbar-default').onclick = () => selectToolbar(defaultToolbar);
+  $('toolbar-none').onclick = () => selectToolbar([]);
+  $('appearance-opacity').oninput = () => {
+    $('opacity-percent').value = $('appearance-opacity').value + '%';
+  };
+  $('pick-custom-icon').onclick = async () => {
+    try {
+      const file = await request('pick_icon');
+      if (!file) return;
+      if (typeof file === 'string') setIcon('custom', file);
+      else await cropIcon(file);
+    } catch (err) { settingsStatus('appearance-status', err.message, true); }
+  };
+  $('appearance-settings').onsubmit = async event => {
     event.preventDefault();
-    saveSettings('appearance_save', {dark:$('dark-theme').checked}, 'appearance-status');
+    try {
+      applyAppearance(await request('appearance_save', {
+        dark:$('dark-theme').checked, rounded:$('rounded-corners').checked,
+        radius:$('corner-radius').valueAsNumber, opacity:$('appearance-opacity').valueAsNumber,
+        toolbar:[...$('toolbar-choices').querySelectorAll('input:checked')].map(input => input.value),
+        icon:document.querySelector('input[name="icon"]:checked').value, customIcon, croppedIcon,
+      }));
+      settingsStatus('appearance-status', '设置已保存。');
+    } catch (err) { settingsStatus('appearance-status', err.message, true); }
+  };
+  $('window-settings').onsubmit = event => { event.preventDefault(); saveWindow(); };
+  $('window-save-close').onclick = () => saveWindow(true);
+  $('hotkeys-settings').onsubmit = async event => {
+    event.preventDefault();
+    try {
+      applyHotkeys(await request('hotkeys_save', {
+        enabled:$('boss-enabled').checked, boss:$('boss-hotkey').value,
+        lock:$('lock-hotkey').value, pause:$('hotkey-media').checked,
+      }));
+      settingsStatus('hotkeys-status', '设置已保存。');
+    } catch (err) { settingsStatus('hotkeys-status', err.message, true); }
+  };
+  $('home-choice').onchange = () => { $('home-url-row').hidden = $('home-choice').value !== 'custom'; };
+  $('apply-current-zoom').onclick = async () => {
+    try {
+      $('current-zoom').value = await request('current_zoom', {zoom:$('current-zoom').value});
+      browserStatus('已应用当前网站缩放。');
+    } catch (err) { browserStatus(err.message, true); }
+  };
+  $('project-page').onclick = () => request('project_page').catch(err => settingsStatus('about-status', err.message, true));
+  $('release-page').onclick = () => request('release_page').catch(err => settingsStatus('about-status', err.message, true));
+  $('check-update').onclick = async () => {
+    $('check-update').disabled = true;
+    settingsStatus('about-status', '正在检查更新…');
+    try {
+      const update = await request('check_update');
+      settingsStatus('about-status', update.newer ? '发现 Rust 版 ' + update.tag :
+        update.tag ? '当前已是最新的 Rust 版。' : 'GitHub 暂无 Rust 版发行包。');
+    } catch (err) { settingsStatus('about-status', '检查更新失败，' + err.message, true); }
+    finally { $('check-update').disabled = false; }
   };
   $('ad-settings').onsubmit = event => {
     event.preventDefault();
@@ -563,17 +745,141 @@ function applyBrowserSettings(settings, saved = false) {
   $('mobile-mode').checked = settings.mobile;
   $('desktop-mode').checked = !settings.mobile;
   $('default-zoom').value = settings.zoom;
+  $('current-zoom').value = settings.currentZoom;
+  const home = settings.home;
+  const choice = home === 'https://traychrome.invalid/' ? 'start' : home === 'traychrome:blank' ? 'blank' : 'custom';
+  $('home-choice').value = choice;
+  $('home-url').value = choice === 'custom' ? home : '';
+  $('home-choice').onchange();
   $('proxy-enabled').checked = settings.enabled;
   $('proxy-address').value = settings.address;
   browserStatus(settings.pending ? '代理设置已保存，重启后生效。' : saved ? '设置已保存。' : '修改代理后请重启浏览器。');
 }
+let defaultToolbar = [], customIcon = '', croppedIcon = null;
+function selectToolbar(ids) {
+  for (const input of $('toolbar-choices').querySelectorAll('input')) input.checked = ids.includes(input.value);
+}
+function setIcon(choice, path, crop = null) {
+  document.querySelectorAll('input[name="icon"]').forEach(input => { input.checked = input.value === choice; });
+  customIcon = path;
+  croppedIcon = crop;
+  $('custom-icon-name').value = path.split(/[\\/]/).pop();
+  $('custom-icon-name').title = path;
+}
+async function cropIcon(file) {
+  const image = new Image();
+  image.src = file.image;
+  await image.decode();
+  const view = node('canvas');
+  view.id = 'icon-crop';
+  view.setAttribute('aria-label', '拖动方框选择图标区域');
+  const scale = Math.min(340 / image.naturalWidth, 320 / image.naturalHeight);
+  view.width = Math.max(1, Math.round(image.naturalWidth * scale));
+  view.height = Math.max(1, Math.round(image.naturalHeight * scale));
+  const context = view.getContext('2d');
+  const preview = node('canvas', undefined, 'crop-preview');
+  preview.width = preview.height = 256;
+  preview.setAttribute('aria-label', '图标预览');
+  const previewContext = preview.getContext('2d');
+  const sizeControl = input('range', '裁剪大小', '100');
+  sizeControl.min = 5;
+  sizeControl.max = 100;
+  const limit = Math.min(view.width, view.height);
+  let size = limit, x = (view.width - size) / 2, y = (view.height - size) / 2;
+  function redraw() {
+    x = Math.min(view.width - size, Math.max(0, x));
+    y = Math.min(view.height - size, Math.max(0, y));
+    context.clearRect(0, 0, view.width, view.height);
+    context.drawImage(image, 0, 0, view.width, view.height);
+    context.fillStyle = '#0007';
+    context.fillRect(0, 0, view.width, y);
+    context.fillRect(0, y + size, view.width, view.height - y - size);
+    context.fillRect(0, y, x, size);
+    context.fillRect(x + size, y, view.width - x - size, size);
+    context.strokeStyle = '#369cff';
+    context.strokeRect(x + 0.5, y + 0.5, Math.max(0, size - 1), Math.max(0, size - 1));
+    previewContext.clearRect(0, 0, 256, 256);
+    previewContext.drawImage(image, x / scale, y / scale, size / scale, size / scale, 0, 0, 256, 256);
+  }
+  sizeControl.oninput = () => {
+    const next = Math.max(1, Math.floor(limit * sizeControl.valueAsNumber / 100));
+    x += (size - next) / 2; y += (size - next) / 2; size = next;
+    redraw();
+  };
+  const point = event => {
+    const bounds = view.getBoundingClientRect();
+    return [(event.clientX - bounds.left) * view.width / bounds.width,
+      (event.clientY - bounds.top) * view.height / bounds.height];
+  };
+  let offset = [];
+  view.onpointerdown = event => {
+    if (event.button !== 0) return;
+    const [left, top] = point(event);
+    if (left < x || top < y || left > x + size || top > y + size) {
+      x = left - size / 2; y = top - size / 2;
+    }
+    redraw();
+    offset = [left - x, top - y];
+    view.setPointerCapture(event.pointerId);
+  };
+  view.onpointermove = event => {
+    if (!view.hasPointerCapture(event.pointerId)) return;
+    const [left, top] = point(event);
+    x = left - offset[0]; y = top - offset[1];
+    redraw();
+  };
+  redraw();
+  const caption = 'data:image/png;base64,';
+  editDialog('裁剪图标', [view, field('裁剪大小', sizeControl), field('预览', preview)], () => {
+    const uri = preview.toDataURL('image/png');
+    setIcon('custom', file.path, uri.slice(caption.length));
+  }, '使用裁剪图标');
+}
+function applyAppearance(settings) {
+  defaultToolbar = settings.defaults;
+  selectToolbar(settings.toolbar);
+  $('dark-theme').checked = settings.dark;
+  $('rounded-corners').checked = settings.rounded;
+  $('corner-radius').value = settings.radius;
+  $('appearance-opacity').value = settings.opacity;
+  $('appearance-opacity').oninput();
+  setIcon(settings.icon, settings.customIcon);
+}
+function applyWindow(settings) {
+  $('window-width').value = settings.width;
+  $('window-height').value = settings.height;
+  $('window-pinned').checked = settings.pinned;
+  $('window-clean').checked = settings.clean;
+  $('window-animation').checked = settings.animation;
+}
+async function saveWindow(close = false) {
+  try {
+    applyWindow(await request('window_save', {
+      width:$('window-width').value, height:$('window-height').value, pinned:$('window-pinned').checked,
+      clean:$('window-clean').checked, animation:$('window-animation').checked,
+    }));
+    settingsStatus('window-status', '设置已保存。');
+    if (close) await request('close_settings');
+  } catch (err) { settingsStatus('window-status', err.message, true); }
+}
+function applyHotkeys(settings) {
+  $('boss-enabled').checked = settings.enabled;
+  $('boss-hotkey').value = settings.boss;
+  $('lock-hotkey').value = settings.lock;
+  $('hotkey-media').checked = settings.pause;
+  const override = settings.bossOverride || settings.lockOverride ? '（含实例专用键）' : '';
+  $('active-hotkeys').textContent = '本实例显示 / 隐藏 ' + settings.actualBoss + '，锁定 / 解锁 ' + settings.actualLock + override;
+}
 const settingsTabs = {
+  window: { title:'窗口设置', form:'window-settings', status:'window-status' },
+  hotkeys: { title:'快捷键', form:'hotkeys-settings', status:'hotkeys-status' },
+  about: { title:'关于', form:'about-settings', status:'about-status' },
   scripts: { title:'用户脚本' },
   browser: { title:'浏览器设置', form:'browser-settings', status:'proxy-status' },
   appearance: { title:'外观设置', form:'appearance-settings', status:'appearance-status' },
   ads: { title:'广告拦截', form:'ad-settings', status:'ad-status' },
 };
-async function showSettingsTab(name) {
+async function showSettingsTab(name, focusIcon = false) {
   const current = settingsTabs[name];
   if (!current) return;
   for (const [key, tab] of Object.entries(settingsTabs)) {
@@ -590,7 +896,13 @@ async function showSettingsTab(name) {
   settingsStatus(current.status, '');
   try {
     if (name === 'browser') applyBrowserSettings(await request('browser_get'));
-    if (name === 'appearance') $('dark-theme').checked = (await request('appearance_get')).dark;
+    if (name === 'appearance') {
+      applyAppearance(await request('appearance_get'));
+      if (focusIcon) $('icon-settings').scrollIntoView({block:'center'});
+    }
+    if (name === 'window') applyWindow(await request('window_get'));
+    if (name === 'hotkeys') applyHotkeys(await request('hotkeys_get'));
+    if (name === 'about') $('about-version').textContent = (await request('about')).version;
     if (name === 'ads') {
       const data = await request('ad_get');
       $('ad-enabled').checked = data.enabled;
@@ -613,6 +925,8 @@ async function saveBrowserSettings() {
   try {
     applyBrowserSettings(await request('browser_save', {
       mobile:$('mobile-mode').checked, zoom:$('default-zoom').value,
+      home:$('home-choice').value === 'start' ? 'https://traychrome.invalid/' :
+        $('home-choice').value === 'blank' ? 'traychrome:blank' : $('home-url').value,
       enabled:$('proxy-enabled').checked, address:$('proxy-address').value,
     }), true);
     return true;
