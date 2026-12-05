@@ -24,6 +24,8 @@ use std::{
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoTaskMemPWSTR,
     ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
+    FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler, FrameDestroyedEventHandler,
+    FrameNavigationStartingEventHandler, FrameWebMessageReceivedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationStartingEventHandler,
     WebMessageReceivedEventHandler,
 };
@@ -31,6 +33,7 @@ use windows::{
     core::{w, Interface, Result, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
+        Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
         System::Com::CoCreateGuid,
         UI::Shell::{
             SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
@@ -39,6 +42,9 @@ use windows::{
         UI::WindowsAndMessaging::PostMessageW,
     },
 };
+
+mod http;
+pub(crate) use http::{dispatch_http, XHR_STEP};
 
 const MAX_SCRIPT: u64 = 5 * 1024 * 1024;
 const MAX_DEPENDENCY: u64 = 10 * 1024 * 1024;
@@ -77,6 +83,7 @@ struct Script {
     excludes: Vec<String>,
     exclude_matches: Vec<String>,
     grants: Vec<String>,
+    connects: Vec<String>,
     requires: Vec<String>,
     resources: BTreeMap<String, String>,
     meta: String,
@@ -158,6 +165,7 @@ fn parse(code: &str, id: &str) -> io::Result<Script> {
             "exclude" => script.excludes.push(value.into()),
             "exclude-match" => script.exclude_matches.push(value.into()),
             "grant" => script.grants.push(value.into()),
+            "connect" => script.connects.push(value.into()),
             "require" => script.requires.push(value.into()),
             "resource" => {
                 if let Some((name, url)) = value.split_once(char::is_whitespace) {
@@ -750,23 +758,65 @@ const SCRIPT_WRAPPER: &str = r#"
 ((token, replyToken, meta, script) => {
     "use strict";
     if (!/^https?:$/.test(location.protocol) || (meta.noFrames && window !== window.top)) return;
-    const test = (rules) => rules.some(({source, flags}) => {
-        try { return new RegExp(source, flags).test(location.href); }
-        catch (_) { return false; }
+    const match = Function.call.bind(RegExp.prototype.exec);
+    const compile = rules => rules.flatMap(({source, flags}) => {
+        try { return [new RegExp(source, flags)]; } catch (_) { return []; }
     });
-    if ((meta.includes.length && !test(meta.includes)) || test(meta.excludes)) return;
+    const includes = compile(meta.includes), excludes = compile(meta.excludes);
+    const applies = () => {
+        const href = location.href;
+        for (let i = 0; i < excludes.length; i++) if (match(excludes[i], href)) return false;
+        if (!meta.includes.length) return true;
+        for (let i = 0; i < includes.length; i++) if (match(includes[i], href)) return true;
+        return false;
+    };
+    if (!applies()) return;
 
     const wv = window.chrome?.webview, post = wv?.postMessage.bind(wv);
     const clone = JSON.parse, stringify = JSON.stringify;
     const own = Function.call.bind(Object.prototype.hasOwnProperty);
     const data = Object.assign(Object.create(null), meta.values);
     const commands = new Map();
+    const xhrs = new Map();
+    const take = Function.call.bind(Map.prototype.get), remove = Function.call.bind(Map.prototype.delete);
+    const remember = Function.call.bind(Map.prototype.set);
+    const create = Object.create, utf8 = TextDecoder, bytesType = Uint8Array;
+    const decode = Function.call.bind(TextDecoder.prototype.decode);
+    const codeUnit = Function.call.bind(String.prototype.charCodeAt);
+    const bufferOf = Function.call.bind(Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(Uint8Array.prototype), "buffer").get);
+    const toBytes = atob.bind(window), BrowserBlob = Blob, Parser = DOMParser;
+    const parseDocument = Function.call.bind(DOMParser.prototype.parseFromString);
+    const scheduleCallback = setTimeout.bind(window);
+    const newId = crypto.getRandomValues.bind(crypto);
+    const BrowserURL = URL, entries = Object.entries, string = String;
+    const apply = Reflect.apply, BrowserPromise = Promise;
+    const queryParams = URLSearchParams, toQuery = Function.call.bind(URLSearchParams.prototype.toString);
+    const setHas = Function.call.bind(Set.prototype.has);
+    const encoder = new TextEncoder();
+    const encode = encoder.encode.bind(encoder);
+    const iterator = Symbol.iterator;
+    const blobParts = value => ({
+        __proto__: null,
+        [iterator]() {
+            let done = false;
+            return {
+                __proto__: null,
+                next() {
+                    if (done) return {__proto__: null, done: true};
+                    done = true;
+                    return {__proto__: null, done: false, value};
+                },
+            };
+        },
+    });
+    const HEX = "0123456789abcdef";
     const declared = new Set(meta.grants);
     const send = (type, payload) => {
         if (window !== window.top) return;
         post?.({us: token, script: meta.id, type, ...payload});
     };
-    const authorized = (api, alternate) => declared.has(api) || declared.has(alternate);
+    const authorized = (api, alternate) => setHas(declared, api) || setHas(declared, alternate);
     const copy = value => value === undefined ? undefined : clone(stringify(value));
     const info = {script: {
         name: meta.name, namespace: meta.namespace, description: meta.description,
@@ -836,6 +886,117 @@ const SCRIPT_WRAPPER: &str = r#"
     function unregisterMenuCommand(id) {
         if (commands.delete(id)) send("unmenu", {id});
     }
+    function xhrMessage(type, id, fields) {
+        const packet = create(null);
+        packet.us = token; packet.script = meta.id; packet.id = id;
+        packet.type = type; packet.key = meta.xhrKey;
+        if (fields) {
+            packet.method = fields.method; packet.url = fields.url; packet.headers = fields.headers;
+            packet.data = fields.data; packet.timeout = fields.timeout; packet.anonymous = fields.anonymous;
+        }
+        if (!post || !meta.xhrKey || !applies())
+            throw new Error("当前页面无权发送用户脚本请求");
+        const serialized = stringify(packet);
+        if (encode(stringify(serialized)).length > meta.httpLimit)
+            throw new Error("HTTP 请求过大");
+        post(serialized);
+    }
+    function xhr(details = {}) {
+        const random = newId(new bytesType(16));
+        let id = "";
+        for (let i = 0; i < random.length; i++) id += HEX[random[i] >> 4] + HEX[random[i] & 15];
+        const fire = (event, result) => {
+            const callback = own(details, event) ? details[event] : undefined;
+            if (typeof callback === "function") {
+                try { apply(callback, details, [result]); } catch (error) { console.error(error); }
+            }
+        };
+        const failure = error => ({__proto__: null, error, status: 0, statusText: "", readyState: 4,
+            responseHeaders: "", finalUrl: details.url, context: details.context});
+        const finish = message => {
+            if (own(message, "error")) {
+                const result = failure(message.error);
+                fire(message.timeout ? "ontimeout" : "onerror", result);
+                fire("onloadend", result);
+                return;
+            }
+            const raw = toBytes(message.base64);
+            const bytes = new bytesType(raw.length);
+            for (let i = 0; i < raw.length; i++) bytes[i] = codeUnit(raw, i);
+            const contentType = details.overrideMimeType || message.contentType || "";
+            const result = {__proto__: null, status: message.status, statusText: message.statusText,
+                responseHeaders: message.headers, finalUrl: message.finalUrl,
+                readyState: 4, context: details.context};
+            const responseType = details.responseType || "";
+            if (responseType === "arraybuffer") result.response = bufferOf(bytes);
+            else if (responseType === "blob") result.response = new BrowserBlob(blobParts(bytes), {__proto__: null, type: contentType});
+            else {
+                const charset = match(/charset\s*=\s*["']?([\w-]+)/i, contentType)?.[1];
+                let decoder;
+                try { decoder = new utf8(charset); } catch (_) { decoder = new utf8(); }
+                result.responseText = decode(decoder, bytes);
+                result.response = result.responseText;
+                const xml = match(/xml/i, contentType);
+                if (xml) result.responseXML = parseDocument(new Parser(), result.responseText, "text/xml");
+                if (responseType === "json") {
+                    try { result.response = clone(result.responseText); } catch (_) { result.response = undefined; }
+                } else if (responseType === "document") {
+                    result.response = result.responseXML || parseDocument(new Parser(), result.responseText, "text/html");
+                }
+            }
+            fire("onreadystatechange", result);
+            fire("onload", result);
+            fire("onloadend", result);
+        };
+        remember(xhrs, id, finish);
+        try {
+            if (!authorized("GM_xmlhttpRequest", "GM.xmlHttpRequest"))
+                throw new Error("脚本未声明 @grant GM_xmlhttpRequest");
+            if (details.url == null || details.url === "") throw new Error("请求地址不能为空");
+            const headers = create(null);
+            const headersList = entries(details.headers || create(null));
+            for (let i = 0; i < headersList.length; i++) {
+                const item = headersList[i];
+                headers[item[0]] = string(item[1]);
+            }
+            let data = details.data;
+            if (data instanceof queryParams) data = toQuery(data);
+            else if (data != null && typeof data !== "string") data = stringify(data);
+            xhrMessage("xhr", id, {
+                method: String(details.method || "GET").toUpperCase(),
+                url: new BrowserURL(String(details.url), location.href).href, headers,
+                data: data ?? null, timeout: Math.trunc(Number(details.timeout) || 0), anonymous: !!details.anonymous,
+            });
+        } catch (error) {
+            scheduleCallback(() => {
+                if (remove(xhrs, id)) finish({error: String(error.message || error)});
+            }, 0);
+        }
+        return {abort() {
+            if (!remove(xhrs, id)) return;
+            try { xhrMessage("xhrAbort", id); } catch (_) {}
+            const result = failure("请求已取消");
+            fire("onabort", result);
+            fire("onloadend", result);
+        }};
+    }
+    function xhrPromise(details = {}) {
+        let request;
+        const result = new BrowserPromise((resolve, reject) => {
+            function settle(name, target) {
+                const callback = own(details, name) ? details[name] : undefined;
+                return response => {
+                    try {
+                        if (typeof callback === "function") apply(callback, details, [response]);
+                    } finally { target(response); }
+                };
+            }
+            request = xhr({...details, onload: settle("onload", resolve), onerror: settle("onerror", reject),
+                ontimeout: settle("ontimeout", reject), onabort: settle("onabort", reject)});
+        });
+        result.abort = () => request.abort();
+        return result;
+    }
     wv?.addEventListener("message", event => {
         if (!event.isTrusted || event.data?.us !== replyToken || event.data?.type !== "menu") return;
         commands.get(event.data.id)?.();
@@ -855,6 +1016,7 @@ const SCRIPT_WRAPPER: &str = r#"
     const promised = fn => async (...args) => fn(...args);
     const gm = {
         info,
+        xmlHttpRequest: xhrPromise,
         addStyle: promised(addStyle), addElement: promised(addElement),
         getValue: promised(getValue), setValue: promised(setValue), deleteValue: promised(removeValue), listValues: promised(values),
         openInTab: promised(openInTab), setClipboard, notification,
@@ -864,17 +1026,49 @@ const SCRIPT_WRAPPER: &str = r#"
     const run = () => {
         try {
             script.call(window, info, gm, window, addStyle, addElement, getValue, setValue, removeValue, values,
-                openInTab, setClipboard, notification, registerMenuCommand, unregisterMenuCommand, getResourceText, getResourceURL, log);
+                openInTab, setClipboard, notification, registerMenuCommand, unregisterMenuCommand, getResourceText, getResourceURL, log, xhr);
         } catch (error) { console.error("[TrayChrome 用户脚本] " + meta.name, error); }
     };
     const schedule = () => (meta.runAt === "document-idle" ? setTimeout(run, 0) : run());
     if (meta.runAt === "document-start") run();
     else if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", schedule, {once: true});
     else schedule();
+    return meta.xhrKey ? function receiveHttp(id, payload) {
+        const finish = take(xhrs, id);
+        if (remove(xhrs, id)) finish(clone(payload));
+    } : undefined;
 })
 "#;
 
-fn build_documents(directory: &Path, token: &str, reply_token: &str) -> Vec<String> {
+#[derive(Clone)]
+struct ScriptAccess {
+    request_key: String,
+    receiver: String,
+}
+
+impl ScriptAccess {
+    fn new() -> Result<Self> {
+        let mut random = [0_u8; 32];
+        unsafe { BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok()? };
+        let (request, receiver) = random.split_at(16);
+        Ok(Self {
+            request_key: format!("{:032x}", u128::from_be_bytes(request.try_into().unwrap())),
+            receiver: format!(
+                "__trayChromeHttp_{:032x}",
+                u128::from_be_bytes(receiver.try_into().unwrap())
+            ),
+        })
+    }
+}
+
+type ScriptKeys = RefCell<BTreeMap<String, ScriptAccess>>;
+
+fn build_documents(
+    directory: &Path,
+    token: &str,
+    reply_token: &str,
+    keys: &ScriptKeys,
+) -> Vec<String> {
     load(directory).unwrap_or_default().into_iter().filter(|(script, _)| script.enabled).map(|(script, code)| {
         let includes = script.matches.iter().map(|rule| match_pattern(rule))
             .chain(script.includes.iter().map(|rule| include_pattern(rule))).collect::<Vec<_>>();
@@ -883,14 +1077,26 @@ fn build_documents(directory: &Path, token: &str, reply_token: &str) -> Vec<Stri
         let values: Map<String, Value> = read_json(&values_path(directory, &script.id)).unwrap_or_default();
         let cache: Cache = read_json(&cache_path(directory, &script.id)).unwrap_or_default();
         let resources: BTreeMap<_, _> = script.resources.iter().filter_map(|(name, url)| cache.resources.get(url).map(|res| (name, res))).collect();
+        let mut keys = keys.borrow_mut();
+        let access = if script.grants.iter().any(|grant| matches!(grant.as_str(), "GM_xmlhttpRequest" | "GM.xmlHttpRequest")) {
+            keys.get(&script.id).cloned().or_else(|| {
+                let access = ScriptAccess::new().ok()?;
+                keys.insert(script.id.clone(), access.clone());
+                Some(access)
+            })
+        } else {
+            None
+        };
         let metadata = json!({
             "id": script.id, "name": script.name, "namespace": script.namespace,
             "version": script.version, "description": script.description, "runAt": script.run_at,
             "noFrames": script.no_frames, "includes": includes, "excludes": excludes,
             "matchRules": script.matches, "includeRules": script.includes, "excludeRules": script.excludes,
-            "grants": script.grants, "values": values, "resources": resources, "raw": script.meta,
+            "grants": script.grants, "values": values, "resources": resources, "raw": script.meta, "xhrKey": access.as_ref().map(|access| &access.request_key), "httpLimit": MAX_VALUES,
         });
-        let mut output = format!("{SCRIPT_WRAPPER}({},{},{metadata},function(GM_info,GM,unsafeWindow,GM_addStyle,GM_addElement,GM_getValue,GM_setValue,GM_deleteValue,GM_listValues,GM_openInTab,GM_setClipboard,GM_notification,GM_registerMenuCommand,GM_unregisterMenuCommand,GM_getResourceText,GM_getResourceURL,GM_log){{\n", json!(token), json!(reply_token));
+        // A random global lexical binding is scoped to this document and is absent from window.
+        let receiver = access.as_ref().map_or_else(String::new, |access| format!("const {} = ", access.receiver));
+        let mut output = format!("{receiver}{SCRIPT_WRAPPER}({},{},{metadata},function(GM_info,GM,unsafeWindow,GM_addStyle,GM_addElement,GM_getValue,GM_setValue,GM_deleteValue,GM_listValues,GM_openInTab,GM_setClipboard,GM_notification,GM_registerMenuCommand,GM_unregisterMenuCommand,GM_getResourceText,GM_getResourceURL,GM_log,GM_xmlhttpRequest){{\n", json!(token), json!(reply_token));
         for url in script.requires {
             if let Some(dependency) = cache.requires.get(&url) {
                 output.push_str(dependency.trim_start_matches('\u{feff}'));
@@ -957,9 +1163,15 @@ pub(crate) struct Runtime {
     reply_token: String,
     registration: Rc<RefCell<Registration>>,
     known_files: Rc<RefCell<Option<Fingerprint>>>,
+    keys: Rc<ScriptKeys>,
+    http: Rc<http::Context>,
 }
 
 impl Runtime {
+    pub(crate) fn cancel_requests(&self) {
+        self.http.close_tab();
+    }
+
     pub(crate) unsafe fn prepare(
         &self,
         view: &ICoreWebView2,
@@ -979,6 +1191,7 @@ impl Runtime {
                 &self.directory,
                 &self.token,
                 &self.reply_token,
+                &self.keys,
             ));
             *self.known_files.borrow_mut() = Some(fingerprint);
         }
@@ -1095,11 +1308,21 @@ struct MenuCommand {
     caption: String,
 }
 
+type ExtraMenu = Box<
+    dyn Fn(
+        &ICoreWebView2,
+        &ICoreWebView2Environment9,
+        &ICoreWebView2ContextMenuItemCollection,
+    ) -> Result<()>,
+>;
+
 pub(crate) unsafe fn attach(
     view: &ICoreWebView2,
     root: PathBuf,
+    hwnd: HWND,
     on_install: Box<dyn Fn(String)>,
     on_manage: Box<dyn Fn()>,
+    extra_menu: ExtraMenu,
 ) -> Result<Runtime> {
     let token = format!("{:?}", CoCreateGuid()?);
     let reply_token = format!("{:?}", CoCreateGuid()?);
@@ -1109,7 +1332,10 @@ pub(crate) unsafe fn attach(
         reply_token: reply_token.clone(),
         registration: Rc::new(RefCell::new(Registration::default())),
         known_files: Rc::new(RefCell::new(None)),
+        keys: Rc::default(),
+        http: Rc::new(http::Context::new(view, hwnd)?),
     };
+    let on_navigation_http = runtime.http.clone();
     let menu = Rc::new(RefCell::new(Vec::<MenuCommand>::new()));
     let on_navigation_menu = menu.clone();
     view.Settings()?.SetIsWebMessageEnabled(true)?;
@@ -1128,53 +1354,84 @@ pub(crate) unsafe fn attach(
             {
                 args.SetCancel(true)?;
                 on_install(url);
+            } else {
+                on_navigation_http.navigate();
             }
             Ok(())
         })),
         &mut 0,
     )?;
 
-    let directory = runtime.directory.clone();
-    let message_token = token.clone();
+    let message_runtime = runtime.clone();
     let message_menu = menu.clone();
     view.add_WebMessageReceived(
         &WebMessageReceivedEventHandler::create(Box::new(move |view, args| {
             if let (Some(view), Some(args)) = (view, args) {
-                let _ = accept_message(&view, &args, &directory, &message_token, &message_menu);
+                let _ = accept_message(
+                    http::Document::Top(view),
+                    &args,
+                    &message_runtime,
+                    Some(&message_menu),
+                    &message_runtime.http,
+                );
             }
             Ok(())
         })),
         &mut 0,
     )?;
+
+    if let Ok(view4) = view.cast::<ICoreWebView2_4>() {
+        let frame_runtime = runtime.clone();
+        view4.add_FrameCreated(
+            &FrameCreatedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    attach_frame(&args.Frame()?, &frame_runtime)?;
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
 
     if let (Ok(view2), Ok(view11)) = (
         view.cast::<ICoreWebView2_2>(),
         view.cast::<ICoreWebView2_11>(),
     ) {
         if let Ok(environment) = view2.Environment()?.cast::<ICoreWebView2Environment9>() {
-            attach_menu(&view11, environment, menu, reply_token, Rc::from(on_manage))?;
+            attach_menu(
+                &view11,
+                environment,
+                menu,
+                reply_token,
+                Rc::from(on_manage),
+                extra_menu,
+            )?;
         }
     }
     Ok(runtime)
 }
 
 unsafe fn accept_message(
-    view: &ICoreWebView2,
+    document: http::Document,
     args: &ICoreWebView2WebMessageReceivedEventArgs,
-    directory: &Path,
-    token: &str,
-    menu: &RefCell<Vec<MenuCommand>>,
+    runtime: &Runtime,
+    menu: Option<&RefCell<Vec<MenuCommand>>>,
+    http: &Rc<http::Context>,
 ) -> Result<()> {
+    let directory = &runtime.directory;
+    let token = runtime.token.as_str();
     let mut origin = PWSTR::null();
     args.Source(&mut origin)?;
     let origin = CoTaskMemPWSTR::from(origin).to_string();
     if !is_http_url(&origin) {
         return Ok(());
     }
-    let mut current = PWSTR::null();
-    view.Source(&mut current)?;
-    if CoTaskMemPWSTR::from(current).to_string() != origin {
-        return Ok(());
+    if let http::Document::Top(view) = &document {
+        let mut current = PWSTR::null();
+        view.Source(&mut current)?;
+        if CoTaskMemPWSTR::from(current).to_string() != origin {
+            return Ok(());
+        }
     }
     let mut message = PWSTR::null();
     args.WebMessageAsJson(&mut message)?;
@@ -1182,9 +1439,16 @@ unsafe fn accept_message(
     if message.len() > MAX_VALUES || !message.contains(token) {
         return Ok(());
     }
-    let Ok(message) = serde_json::from_str::<Value>(&message) else {
+    let Ok(mut message) = serde_json::from_str::<Value>(&message) else {
         return Ok(());
     };
+    let string_packet = message.is_string();
+    if let Some(text) = message.as_str() {
+        let Ok(parsed) = serde_json::from_str(text) else {
+            return Ok(());
+        };
+        message = parsed;
+    }
     if message["us"].as_str() != Some(token) {
         return Ok(());
     }
@@ -1212,6 +1476,7 @@ unsafe fn accept_message(
         "setValue" => ["GM_setValue", "GM.setValue"],
         "deleteValue" => ["GM_deleteValue", "GM.deleteValue"],
         "menu" | "unmenu" => ["GM_registerMenuCommand", "GM.registerMenuCommand"],
+        "xhr" | "xhrAbort" if string_packet => ["GM_xmlhttpRequest", "GM.xmlHttpRequest"],
         _ => return Ok(()),
     };
     if !script
@@ -1221,16 +1486,66 @@ unsafe fn accept_message(
     {
         return Ok(());
     }
+    if matches!(kind, "xhr" | "xhrAbort") {
+        if script.no_frames && matches!(document, http::Document::Frame(_)) {
+            return Ok(());
+        }
+        let Some(key) = message["key"].as_str() else {
+            return Ok(());
+        };
+        let Some(access) = runtime
+            .keys
+            .borrow()
+            .get(&script.id)
+            .filter(|access| access.request_key == key)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(request_id) = message["id"]
+            .as_str()
+            .filter(|id| id.len() == 32 && id.bytes().all(|ch| ch.is_ascii_hexdigit()))
+        else {
+            return Ok(());
+        };
+        if kind == "xhrAbort" {
+            http::abort(http, &script.id, request_id);
+        } else if script_matches(&script, &origin) {
+            http::start(
+                http.clone(),
+                document,
+                script,
+                &origin,
+                &message,
+                request_id,
+                &access.receiver,
+            );
+        } else {
+            http::source_mismatch(&document, &access.receiver, request_id);
+        }
+    } else if let Some(menu) = menu {
+        accept_document_message(directory, script, menu, kind, &message);
+    }
+    Ok(())
+}
+
+fn accept_document_message(
+    directory: &Path,
+    script: Script,
+    menu: &RefCell<Vec<MenuCommand>>,
+    kind: &str,
+    message: &Value,
+) {
     if matches!(kind, "setValue" | "deleteValue") {
         let Some(key) = message["key"].as_str().filter(|key| key.len() <= 1024) else {
-            return Ok(());
+            return;
         };
         let directory_values = directory.join(".values");
         if ensure_directory(&directory_values).is_err() {
-            return Ok(());
+            return;
         }
         let _ = update_json(
-            &values_path(directory, id),
+            &values_path(directory, &script.id),
             |state: &mut Map<String, Value>| {
                 if kind == "deleteValue" {
                     state.remove(key);
@@ -1248,7 +1563,7 @@ unsafe fn accept_message(
             .as_str()
             .filter(|id| id.len() == 32 && id.bytes().all(|ch| ch.is_ascii_hexdigit()))
         else {
-            return Ok(());
+            return;
         };
         let mut menu = menu.borrow_mut();
         menu.retain(|command| command.id != id);
@@ -1268,7 +1583,86 @@ unsafe fn accept_message(
             });
         }
     }
+}
+
+unsafe fn attach_frame(frame: &ICoreWebView2Frame, runtime: &Runtime) -> Result<()> {
+    let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() else {
+        return Ok(());
+    };
+    let context = Rc::new(runtime.http.frame());
+    let on_navigation = context.clone();
+    let on_destroyed = context.clone();
+    frame2.add_NavigationStarting(
+        &FrameNavigationStartingEventHandler::create(Box::new(move |_, _| {
+            on_navigation.navigate();
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    frame.add_Destroyed(
+        &FrameDestroyedEventHandler::create(Box::new(move |_, _| {
+            on_destroyed.navigate();
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+
+    let frame_runtime = runtime.clone();
+    frame2.add_WebMessageReceived(
+        &FrameWebMessageReceivedEventHandler::create(Box::new(move |frame, args| {
+            if let (Some(frame), Some(args)) = (frame, args) {
+                let _ = accept_message(
+                    http::Document::Frame(frame.cast()?),
+                    &args,
+                    &frame_runtime,
+                    None,
+                    &context,
+                );
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+
+    if let Ok(frame7) = frame.cast::<ICoreWebView2Frame7>() {
+        let frame_runtime = runtime.clone();
+        frame7.add_FrameCreated(
+            &FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    attach_frame(&args.Frame()?, &frame_runtime)?;
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
     Ok(())
+}
+
+fn script_matches(script: &Script, url: &str) -> bool {
+    let matches = |rule: Pattern| {
+        regex::RegexBuilder::new(&rule.source)
+            .case_insensitive(rule.flags.contains('i'))
+            .build()
+            .map(|pattern| pattern.is_match(url))
+    };
+    let includes = script
+        .matches
+        .iter()
+        .map(|rule| match_pattern(rule))
+        .chain(script.includes.iter().map(|rule| include_pattern(rule)));
+    let excludes = script
+        .exclude_matches
+        .iter()
+        .map(|rule| match_pattern(rule))
+        .chain(script.excludes.iter().map(|rule| include_pattern(rule)));
+    !excludes
+        .map(matches)
+        .any(|excluded| excluded.unwrap_or(true))
+        && ((script.matches.is_empty() && script.includes.is_empty())
+            || includes
+                .map(matches)
+                .any(|included| included.unwrap_or(false)))
 }
 
 unsafe fn attach_menu(
@@ -1277,6 +1671,7 @@ unsafe fn attach_menu(
     commands: Rc<RefCell<Vec<MenuCommand>>>,
     token: String,
     on_manage: Rc<dyn Fn()>,
+    extra_menu: ExtraMenu,
 ) -> Result<()> {
     let callback = ContextMenuRequestedEventHandler::create(Box::new(move |view, args| {
         let (Some(view), Some(args)) = (view, args) else {
@@ -1286,7 +1681,7 @@ unsafe fn attach_menu(
         let mut count = 0;
         items.Count(&mut count)?;
         let options = environment.CreateContextMenuItem(
-            w!("TrayChrome 选项"),
+            w!("Tray Chrome 选项"),
             None,
             COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
         )?;
@@ -1301,8 +1696,10 @@ unsafe fn attach_menu(
             Ok(())
         }));
         manage.add_CustomItemSelected(&on_chosen, &mut 0)?;
-        options.Children()?.InsertValueAtIndex(0, &manage)?;
-        items.InsertValueAtIndex(count, &options)?;
+        let children = options.Children()?;
+        children.InsertValueAtIndex(0, &manage)?;
+        extra_menu(&view, &environment, &children)?;
+        items.InsertValueAtIndex(0, &options)?;
         let commands = commands.borrow().clone();
         if !commands.is_empty() {
             let entry = environment.CreateContextMenuItem(
@@ -1380,10 +1777,22 @@ mod tests {
         let list = handle(&tmp, "list", &Value::Null).unwrap();
         assert_eq!(list.as_array().unwrap().len(), 1);
         assert_eq!(list[0]["enabled"], false);
-        assert!(build_documents(&scripts_directory(&tmp), "private", "public").is_empty());
+        assert!(build_documents(
+            &scripts_directory(&tmp),
+            "private",
+            "public",
+            &ScriptKeys::default()
+        )
+        .is_empty());
         handle(&tmp, "toggle", &json!({"id":id,"enabled":true})).unwrap();
         assert_eq!(
-            build_documents(&scripts_directory(&tmp), "private", "public").len(),
+            build_documents(
+                &scripts_directory(&tmp),
+                "private",
+                "public",
+                &ScriptKeys::default()
+            )
+            .len(),
             1
         );
         fs::remove_dir_all(tmp).unwrap();

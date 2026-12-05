@@ -2,12 +2,46 @@ use super::*;
 use windows::Win32::UI::Controls::*;
 
 const SS_CENTERIMAGE: u32 = 0x0000_0200;
-const FRAME: COLORREF = COLORREF(0x30302d);
-const CHROME: COLORREF = COLORREF(0x3c3c3c);
-const ADDRESS_SURFACE: COLORREF = COLORREF(0x494949);
-const FOREGROUND: COLORREF = COLORREF(0xf2f2f2);
-const SUBDUED: COLORREF = COLORREF(0xc6c6c6);
-const ACCENT: COLORREF = COLORREF(0xf1b879);
+#[derive(Clone, Copy)]
+struct Colors {
+    frame: COLORREF,
+    chrome: COLORREF,
+    edit: COLORREF,
+    text: COLORREF,
+    inactive: COLORREF,
+    accent: COLORREF,
+    pressed: COLORREF,
+    divider: COLORREF,
+}
+
+const LIGHT: Colors = Colors {
+    frame: COLORREF(0xe4e4e4),
+    chrome: COLORREF(0xf5f5f5),
+    edit: COLORREF(0xffffff),
+    text: COLORREF(0x222222),
+    inactive: COLORREF(0x626262),
+    accent: COLORREF(0xb45015),
+    pressed: COLORREF(0xdadada),
+    divider: COLORREF(0xd0d0d0),
+};
+const DARK: Colors = Colors {
+    frame: COLORREF(0x30302d),
+    chrome: COLORREF(0x3c3c3c),
+    edit: COLORREF(0x494949),
+    text: COLORREF(0xf2f2f2),
+    inactive: COLORREF(0xc6c6c6),
+    accent: COLORREF(0xf1b879),
+    pressed: COLORREF(0x555555),
+    divider: COLORREF(0x606060),
+};
+
+thread_local! {
+    static THEME: std::cell::Cell<Colors> = const { std::cell::Cell::new(LIGHT) };
+}
+
+pub(super) fn set_theme(dark: bool) {
+    THEME.set(if dark { DARK } else { LIGHT });
+}
 
 pub(super) struct Bands {
     pub edge: i32,
@@ -514,9 +548,10 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
 }
 
 pub(super) unsafe fn erase(hwnd: HWND, dc: HDC) {
+    let colors = THEME.get();
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
-    fill(dc, &client, CHROME);
+    fill(dc, &client, colors.chrome);
     let edge = 6 * GetDpiForWindow(hwnd).max(96) as i32 / 96;
     let bounds = [
         RECT {
@@ -537,19 +572,21 @@ pub(super) unsafe fn erase(hwnd: HWND, dc: HDC) {
         },
     ];
     for rect in bounds {
-        fill(dc, &rect, FRAME);
+        fill(dc, &rect, colors.frame);
     }
 }
 
 pub(super) unsafe fn control_colors(dc: HDC, edit: bool) -> LRESULT {
-    let color = if edit { ADDRESS_SURFACE } else { CHROME };
-    SetTextColor(dc, FOREGROUND);
+    let colors = THEME.get();
+    let color = if edit { colors.edit } else { colors.chrome };
+    SetTextColor(dc, colors.text);
     SetBkColor(dc, color);
     SetDCBrushColor(dc, color);
     LRESULT(GetStockObject(DC_BRUSH).0 as isize)
 }
 
 pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
+    let colors = THEME.get();
     let id = item.CtlID as usize;
     let dc = item.hDC;
     let (active, locked, pinned, text_font, icon_font) = APP.with(|cell| {
@@ -570,14 +607,18 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
     fill(
         dc,
         &item.rcItem,
-        if pushed { COLORREF(0x555555) } else { CHROME },
+        if pushed {
+            colors.pressed
+        } else {
+            colors.chrome
+        },
     );
     let text_color = if (id == PIN && pinned) || (id == LOCK && locked) {
-        ACCENT
+        colors.accent
     } else if id >= TAB_BUTTON && !active {
-        SUBDUED
+        colors.inactive
     } else {
-        FOREGROUND
+        colors.text
     };
     let (glyph, fallback) = match id {
         DRAG => (0xe700, "☰"),
@@ -629,7 +670,7 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
             right: item.rcItem.right,
             bottom: rect.bottom - 5,
         };
-        fill(dc, &sep, COLORREF(0x606060));
+        fill(dc, &sep, colors.divider);
     }
     DrawTextW(
         dc,

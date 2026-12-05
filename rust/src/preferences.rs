@@ -9,6 +9,8 @@ pub(super) struct Preferences {
     pub mobile: bool,
     pub default_zoom: f64,
     pub proxy: Proxy,
+    pub dark_theme: bool,
+    pub adblock: crate::adblock::Config,
 }
 
 impl Default for Preferences {
@@ -17,6 +19,8 @@ impl Default for Preferences {
             mobile: true,
             default_zoom: 0.8,
             proxy: Proxy::default(),
+            dark_theme: false,
+            adblock: crate::adblock::Config::default(),
         }
     }
 }

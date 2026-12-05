@@ -4,7 +4,7 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 
 ## 启动和操作
 
-在 `rust` 目录构建后，运行 `target\release\traychrome-rust.exe`。新版使用和 C# 版相近的深色无标题栏，顶部是拖动、页内查找、地址、锁定和收起。底部是前进、后退、刷新、置顶、不透明度和更多，右下角也可以拖动窗口。新标签使用内置起始页。没有保存位置时，在鼠标所在屏幕的右下角打开 360×640 的窄窗（按 DPI 换算）。
+在 `rust` 目录构建后，运行 `target\release\traychrome-rust.exe`。顶部是拖动、页内查找、地址、锁定和收起。底部是前进、后退、刷新、置顶、不透明度和更多，右下角也可以拖动窗口。新标签使用内置起始页。没有保存位置时，在鼠标所在屏幕的右下角打开 360×640 的窄窗（按 DPI 换算）。
 
 - `Ctrl+L` 或 `Ctrl+Shift+L` 聚焦地址栏，输入网址或搜索词后按 Enter。用 `Ctrl+F` 打开 WebView2 页内查找。
 - `Ctrl+T` 新建标签，`Ctrl+W` 关闭，`Ctrl+Shift+T` 重新打开最近关闭的网页。多标签时显示标签栏和 `+`，可拖动排序、中键关闭，或右键刷新、复制、关闭当前或其他标签。用 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换。
@@ -12,6 +12,9 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 - 从「更多 → 手机模式」切换手机和桌面浏览，默认使用手机模式。鼠标拖动或按住 Shift 拖动可以模拟触控手势。
 - 点底栏放大镜或「更多 → 缩放」，可用 − / + 和百分比输入框调整网页缩放。支持 30–300%，默认 80%，按网站主机名记忆，同站点的标签会一起更新。也可用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。
 - 从「更多 → 代理」启用代理或打开代理设置。填写主机和端口，保存后选「重启实例（使代理生效）」。重启会重新载入当前标签并继续使用原 WebView2 数据目录。若其他实例占用同一目录，需先关闭这些实例。
+- 从「更多 → 暗色模式」或「设置 → 外观设置」切换主题。默认浅色，主窗口和管理器会一起切换，支持主题的网页也会跟随。
+- 托盘右键「广告拦截」可即时启停。到「设置 → 广告拦截」编辑每行一条的拦截规则和允许规则，也可加载内置规则。允许规则优先，初始关闭。
+- HTTP Basic Auth 登录框的「记住」按协议、主机和端口保存账号，密码由当前 Windows 用户的 DPAPI 加密。再次打开站点时自动填充，保存的密码失效时重新提示输入。网页右键「Tray Chrome 选项 → 清除本站保存的登录」可删除记忆。
 - `Ctrl+Shift+B` 切换极简模式，上下工具栏和标签栏一起收起。按 `Ctrl+L` 或 `Ctrl+T` 可恢复工具栏。拖动顶部边缘中间可移动极简窗口。
 - 点击底部百分比打开不透明度滑块。支持 1–100%，滑到 0% 时收起窗口，再唤回则恢复本次调节之前的不透明度。
 - `Ctrl+Alt+L` 切换点击穿透。锁定会置顶并将鼠标输入传给下层窗口，也可从托盘右键菜单解锁。
@@ -25,9 +28,9 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 
 - 底栏星标打开收藏菜单，可收藏当前页或进入独立的书签管理器。也可用 Ctrl+Shift+O。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，兼容浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
 - 底栏时钟或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
-- 点底栏设置或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。变更后刷新网页生效。C# 的原生跨域 GM_xmlhttpRequest 尚未移植。
+- 点底栏设置或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。脚本变更后刷新网页生效。原生跨域请求支持 GM_xmlhttpRequest 回调和 GM.xmlHttpRequest Promise。调用须声明对应的 @grant。设置 @connect 后，每次请求及重定向均按域名校验。默认附带目标站点的 WebView2 Cookie，anonymous: true 时不自动附带。匹配的 iframe 也可发起请求。请求使用 Windows 自带的 curl.exe。
 - 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。保存的配置可以导入、导出、另存，支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
-- Rust 在 %LOCALAPPDATA%\TrayChromeRustPrototype 内保存自己的 Bookmarks.chrome.json、history.json、userscripts 和 app-groups。要带入 C# 数据，可以从管理器导入书签和组 JSON，或者在退出 Rust 后把原版 history.json 和受信任的 .user.js 文件复制到相应 Rust 目录。程序不会自动改写 C# 数据或迁移登录状态。
+- Rust 在 %LOCALAPPDATA%\TrayChromeRustPrototype 内保存自己的 Bookmarks.chrome.json、history.json、userscripts 和 app-groups。要带入 C# 数据，可以从管理器导入书签和组 JSON，或者在退出 Rust 后把原版 history.json 和受信任的 .user.js 文件复制到相应 Rust 目录。Rust 使用独立的主题、广告规则和 Basic Auth 记录。
 
 命令行支持 --url、可重复的 --tab、--hidden、--size WIDTHxHEIGHT、--position X,Y、--clean 和 --unclean。尺寸和位置以物理像素计。
 
@@ -70,6 +73,9 @@ python .\scripts\benchmark.py --rust $rust --cs-framework $csFramework --cs-self
 cargo +stable-x86_64-pc-windows-msvc build --release --locked --features desktop-test --target-dir target/library-test
 python .\scripts\library_check.py .\target\library-test\release\traychrome-rust.exe --output .\target\library-smoke
 python .\scripts\browser_settings_check.py .\target\library-test\release\traychrome-rust.exe --output .\target\browser-settings-smoke
+python .\scripts\ad_theme_check.py .\target\library-test\release\traychrome-rust.exe --output .\target\ad-theme-smoke
+python .\scripts\basic_auth_check.py .\target\library-test\release\traychrome-rust.exe
+python .\scripts\userscript_http_check.py .\target\library-test\release\traychrome-rust.exe
 ~~~
 
 ### 原型实测结果

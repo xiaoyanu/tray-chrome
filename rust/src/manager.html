@@ -5,69 +5,81 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>TrayChrome</title>
 <style>
-:root { color-scheme:dark; font:14px "Segoe UI","Microsoft YaHei UI",sans-serif; background:#2d2d30; color:#f3f3f3 }
+:root {
+  color-scheme:light dark; font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;
+  --page:light-dark(#f5f5f5,#2d2d30); --paper:light-dark(#fff,#252528);
+  --surface:light-dark(#fff,#3c3c40); --hover:light-dark(#e9edf2,#4b4b50);
+  --border:light-dark(#c6c6cc,#55555a); --line:light-dark(#e2e2e7,#3b3b3e);
+  --text:light-dark(#202124,#f3f3f3); --muted:light-dark(#55565c,#c2c2c7);
+  --selected:light-dark(#dae8fa,#344b63); --error:light-dark(#b3261e,#ffb3ad);
+  background:var(--page); color:var(--text);
+}
 * { box-sizing:border-box }
 body { margin:0; min-width:320px }
-nav { display:flex; padding:10px 16px 0; gap:5px; border-bottom:1px solid #505054 }
+nav { display:flex; overflow-x:auto; padding:10px 16px 0; gap:5px; border-bottom:1px solid var(--border) }
+nav button { white-space:nowrap }
 nav button { background:transparent; border-color:transparent; border-radius:4px 4px 0 0 }
-nav .chosen { background:#414145; border-color:#54545a }
-#browser-settings { display:grid; gap:14px; max-width:640px }
-#browser-settings[hidden] { display:none }
-#browser-settings fieldset { border:1px solid #54545a; border-radius:6px; display:grid; gap:10px; padding:12px }
-#browser-settings .choices { display:flex; flex-wrap:wrap; gap:16px }
-#browser-settings label { display:flex; gap:8px; align-items:center }
+nav .chosen { background:var(--hover); border-color:var(--border) }
+.settings-form { display:grid; gap:14px; max-width:640px }
+.settings-form fieldset { border:1px solid var(--border); border-radius:6px; display:grid; gap:10px; padding:12px }
+.settings-form .choices { display:flex; flex-wrap:wrap; gap:16px }
+.settings-form label { display:flex; gap:8px; align-items:center }
+.settings-form textarea { width:100%; min-height:110px; resize:vertical; font-family:Consolas,monospace }
+#ad-rules { min-height:150px }
 #default-zoom { width:72px }
 #proxy-address { flex:1; min-width:100px }
-#proxy-status { color:#c6c6c6; min-height:1.4em }
-#proxy-status.error { color:#ffb3ad }
+.settings-status { color:var(--muted); min-height:1.4em }
+.settings-status.error { color:var(--error) }
 main { display:flex; flex-direction:column; min-height:calc(100vh - 1px); padding:12px 16px; gap:8px }
 nav:not([hidden])+main { min-height:calc(100vh - 44px) }
 h1 { font-size:17px; font-weight:600; margin:0 0 3px }
 h2 { font-size:16px; margin:0 }
 .bar { display:flex; flex-wrap:wrap; gap:7px; align-items:center }
 .bar .grow { flex:1; min-width:120px }
-button, input, select, textarea { font:inherit; min-height:31px; border-radius:4px; border:1px solid #5a5a60; padding:5px 9px; color:inherit; background:#3c3c40 }
+button, input, select, textarea { font:inherit; min-height:31px; border-radius:4px; border:1px solid var(--border); padding:5px 9px; color:inherit; background:var(--surface) }
 button { cursor:pointer }
-button:hover { background:#4b4b50 }
+button:hover { background:var(--hover) }
 :focus-visible { outline:2px solid #7db8f0; outline-offset:1px }
-.primary { background:#286642; border-color:#43845d }
+.primary { background:#286642; border-color:#43845d; color:#fff }
 .primary:hover { background:#337a52 }
 button[disabled] { opacity:.5; cursor:default }
 label { display:grid; gap:3px }
 input[type=checkbox] { width:16px; min-height:0; accent-color:#64aeea }
-#rows { flex:1; min-height:150px; border:1px solid #55555a; background:#252528; border-radius:4px; overflow:auto }
-.row, summary { display:flex; align-items:center; gap:8px; min-height:36px; padding:5px 9px; cursor:default; border-bottom:1px solid #3b3b3e }
-.row:hover, summary:hover { background:#36363b }
-.selected { background:#344b63!important }
+#rows { flex:1; min-height:150px; border:1px solid var(--border); background:var(--paper); border-radius:4px; overflow:auto }
+.row, summary { display:flex; align-items:center; gap:8px; min-height:36px; padding:5px 9px; cursor:default; border-bottom:1px solid var(--line) }
+.row:hover, summary:hover { background:var(--hover) }
+.selected { background:var(--selected)!important }
 .row .grow, .line { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.row small { color:#c2c2c7; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.row small { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .details { min-width:0; flex:1; display:grid; gap:2px }
 details > div { margin-left:19px }
 summary::before { content:"▸" }
 details[open] > summary::before { content:"▾" }
 hgroup { margin:0; display:grid; gap:0 }
-#status { color:#c0c0c8; min-height:18px }
-#status.error { color:#ffb3ad }
-.empty { padding:24px; color:#c1c1c8; text-align:center }
-dialog { background:#2e2e31; color:#f3f3f3; padding:16px; border:1px solid #5c5c61; border-radius:8px; width:min(650px,calc(100% - 25px)) }
+#status { color:var(--muted); min-height:18px }
+#status.error { color:var(--error) }
+.empty { padding:24px; color:var(--muted); text-align:center }
+dialog { background:var(--page); color:var(--text); padding:16px; border:1px solid var(--border); border-radius:8px; width:min(650px,calc(100% - 25px)) }
 dialog::backdrop { background:#0008 }
 dialog form { display:grid; gap:10px }
 dialog textarea { min-height:115px; resize:vertical }
 dialog textarea.code { font-family:Consolas,monospace; min-height:min(44vh,390px); white-space:pre; overflow:auto }
 dialog .actions { display:flex; justify-content:flex-end; gap:6px }
-dialog #dialog-error { color:#ffb3ad; min-height:18px }
-pre { margin:0; color:#ccc; white-space:pre-wrap; max-height:160px; overflow:auto }
-#context { position:fixed; z-index:4; padding:4px; border:1px solid #616167; border-radius:4px; background:#37373c; box-shadow:0 4px 15px #0008 }
+dialog #dialog-error { color:var(--error); min-height:18px }
+pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; overflow:auto }
+#context { position:fixed; z-index:4; padding:4px; border:1px solid var(--border); border-radius:4px; background:var(--surface); box-shadow:0 4px 15px #0008 }
 #context button { display:block; width:100%; text-align:left; border:0; background:transparent }
-#context button:hover, #context button:focus { background:#505058 }
+#context button:hover, #context button:focus { background:var(--hover) }
 [hidden] { display:none!important }
 </style>
 <nav id="nav" hidden aria-label="设置">
- <button data-feature="bookmarks">收藏夹</button>
+ <button id="appearance-tab">外观设置</button>
  <button id="browser-tab">浏览器设置</button>
- <button id="scripts-tab" class="chosen" aria-current="page">脚本</button>
+ <button id="ads-tab">广告拦截</button>
+ <button data-feature="bookmarks">收藏夹</button>
  <button data-feature="groups">App 组</button>
+ <button id="scripts-tab" class="chosen" aria-current="page">脚本</button>
 </nav>
 <main>
  <h1 id="heading"></h1>
@@ -75,7 +87,7 @@ pre { margin:0; color:#ccc; white-space:pre-wrap; max-height:160px; overflow:aut
  <div class="bar" id="tools" hidden></div>
  <div id="rows" tabindex="0"></div>
  <div id="status" role="status"></div>
- <form id="browser-settings" hidden>
+ <form id="browser-settings" class="settings-form" hidden>
   <fieldset>
    <legend>网页显示</legend>
    <div class="choices">
@@ -88,12 +100,39 @@ pre { margin:0; color:#ccc; white-space:pre-wrap; max-height:160px; overflow:aut
    <legend>代理服务器</legend>
    <label><input type="checkbox" id="proxy-enabled">启用代理</label>
    <label>代理地址 <input id="proxy-address" placeholder="127.0.0.1:7890" spellcheck="false"></label>
-   <div id="proxy-status" role="status"></div>
+   <div id="proxy-status" class="settings-status" role="status"></div>
   </fieldset>
   <div class="choices">
    <button type="submit">保存</button>
    <button type="button" id="proxy-restart">重启实例（使代理生效）</button>
   </div>
+ </form>
+ <form id="appearance-settings" class="settings-form" hidden>
+  <fieldset>
+   <legend>主题</legend>
+   <label><input type="checkbox" id="dark-theme">暗色模式</label>
+  </fieldset>
+  <div class="choices"><button type="submit">保存</button></div>
+  <div id="appearance-status" class="settings-status" role="status"></div>
+ </form>
+ <form id="ad-settings" class="settings-form" hidden>
+  <fieldset>
+   <legend>启用</legend>
+   <label><input type="checkbox" id="ad-enabled">启用广告拦截</label>
+  </fieldset>
+  <fieldset>
+   <legend>拦截规则（每行一条）</legend>
+   <textarea id="ad-rules" aria-label="拦截规则" spellcheck="false"></textarea>
+  </fieldset>
+  <fieldset>
+   <legend>允许规则（优先于拦截规则）</legend>
+   <textarea id="ad-allow" aria-label="允许规则" spellcheck="false"></textarea>
+  </fieldset>
+  <div class="choices">
+   <button type="submit">保存</button>
+   <button type="button" id="ad-defaults">加载默认规则</button>
+  </div>
+  <div id="ad-status" class="settings-status" role="status"></div>
  </form>
 </main>
 <div id="context" role="menu" hidden></div>
@@ -118,7 +157,15 @@ chrome.webview.addEventListener('message', ({data}) => {
     return;
   }
   if (data.event === 'settings_tab' && panel === 'scripts') {
-    showSettingsTab(data.browser);
+    showSettingsTab(data.tab);
+    return;
+  }
+  if (data.event === 'theme_changed' && panel === 'scripts') {
+    $('dark-theme').checked = data.dark;
+    return;
+  }
+  if (data.event === 'ad_toggled' && panel === 'scripts') {
+    $('ad-enabled').checked = data.enabled;
     return;
   }
   if (data.event === 'script_install' && panel === 'scripts') {
@@ -464,8 +511,9 @@ async function removeScript(item) { await request('delete',{id:item.id}); await 
 function scriptManager() {
   $('heading').textContent = '用户脚本';
   $('nav').hidden=false;
-  $('browser-tab').onclick = () => showSettingsTab(true);
-  $('scripts-tab').onclick = () => showSettingsTab(false);
+  for (const name of Object.keys(settingsTabs)) {
+    $(name + '-tab').onclick = () => showSettingsTab(name);
+  }
   const form = $('browser-settings');
   form.onsubmit = event => {
     event.preventDefault();
@@ -476,6 +524,22 @@ function scriptManager() {
       try { await request('proxy_restart'); }
       catch (err) { browserStatus(err.message, true); }
     }
+  };
+  $('appearance-settings').onsubmit = event => {
+    event.preventDefault();
+    saveSettings('appearance_save', {dark:$('dark-theme').checked}, 'appearance-status');
+  };
+  $('ad-settings').onsubmit = event => {
+    event.preventDefault();
+    saveSettings('ad_save', {
+      enabled:$('ad-enabled').checked,
+      rules:$('ad-rules').value,
+      allow:$('ad-allow').value,
+    }, 'ad-status');
+  };
+  $('ad-defaults').onclick = async () => {
+    try { $('ad-rules').value = await request('ad_defaults'); }
+    catch (err) { settingsStatus('ad-status', err.message, true); }
   };
   for (const item of $('nav').querySelectorAll('[data-feature]')) {
     item.onclick = () => run(() => request('feature',{name:item.dataset.feature}));
@@ -488,9 +552,12 @@ function scriptManager() {
   };
   return loadScripts();
 }
+function settingsStatus(id, message, error = false) {
+  $(id).textContent = message;
+  $(id).classList.toggle('error', error);
+}
 function browserStatus(message, error = false) {
-  $('proxy-status').textContent = message;
-  $('proxy-status').classList.toggle('error', error);
+  settingsStatus('proxy-status', message, error);
 }
 function applyBrowserSettings(settings, saved = false) {
   $('mobile-mode').checked = settings.mobile;
@@ -500,19 +567,47 @@ function applyBrowserSettings(settings, saved = false) {
   $('proxy-address').value = settings.address;
   browserStatus(settings.pending ? '代理设置已保存，重启后生效。' : saved ? '设置已保存。' : '修改代理后请重启浏览器。');
 }
-async function showSettingsTab(browser) {
-  const form = $('browser-settings');
-  form.hidden = !browser;
-  for (const [id, selected] of [['browser-tab', browser], ['scripts-tab', !browser]]) {
-    $(id).classList.toggle('chosen', selected);
-    if (selected) $(id).setAttribute('aria-current', 'page');
-    else $(id).removeAttribute('aria-current');
+const settingsTabs = {
+  scripts: { title:'用户脚本' },
+  browser: { title:'浏览器设置', form:'browser-settings', status:'proxy-status' },
+  appearance: { title:'外观设置', form:'appearance-settings', status:'appearance-status' },
+  ads: { title:'广告拦截', form:'ad-settings', status:'ad-status' },
+};
+async function showSettingsTab(name) {
+  const current = settingsTabs[name];
+  if (!current) return;
+  for (const [key, tab] of Object.entries(settingsTabs)) {
+    const selected = name === key;
+    const button = $(key + '-tab');
+    button.classList.toggle('chosen', selected);
+    if (selected) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+    if (tab.form) $(tab.form).hidden = !selected;
   }
-  $('heading').textContent = browser ? '浏览器设置' : '用户脚本';
-  for (const id of ['toolbar', 'rows', 'status']) $(id).hidden = browser;
-  if (!browser) return;
-  try { applyBrowserSettings(await request('browser_get')); }
-  catch (err) { browserStatus(err.message, true); }
+  $('heading').textContent = current.title;
+  for (const id of ['toolbar', 'rows', 'status']) $(id).hidden = name !== 'scripts';
+  if (!current.form) return;
+  settingsStatus(current.status, '');
+  try {
+    if (name === 'browser') applyBrowserSettings(await request('browser_get'));
+    if (name === 'appearance') $('dark-theme').checked = (await request('appearance_get')).dark;
+    if (name === 'ads') {
+      const data = await request('ad_get');
+      $('ad-enabled').checked = data.enabled;
+      $('ad-rules').value = data.rules;
+      $('ad-allow').value = data.allow;
+    }
+  } catch (err) {
+    settingsStatus(current.status, err.message, true);
+  }
+}
+async function saveSettings(op, args, statusId) {
+  try {
+    await request(op, args);
+    settingsStatus(statusId, '设置已保存。');
+  } catch (err) {
+    settingsStatus(statusId, err.message, true);
+  }
 }
 async function saveBrowserSettings() {
   try {

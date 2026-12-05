@@ -108,6 +108,19 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOW, w!("显示 / 收起窗口"));
     let _ = AppendMenuW(menu, MF_STRING, LOCK, w!("锁定 / 解锁窗口"));
     let _ = AppendMenuW(menu, MF_STRING, CLEAN, w!("切换极简模式  Ctrl+Shift+B"));
+    let ads_enabled = APP.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|app| app.preferences.adblock.enabled)
+    });
+    let flags = if ads_enabled {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(menu, flags, AD_BLOCK, w!("广告拦截"));
+    let _ = AppendMenuW(menu, MF_STRING, AD_SETTINGS, w!("广告拦截设置"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let urls = if let Ok(child) = CreatePopupMenu() {
         let urls = bookmark_entries(child, &root);

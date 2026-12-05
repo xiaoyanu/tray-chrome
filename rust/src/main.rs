@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod adblock;
+mod basic_auth;
 mod bookmarks;
 mod browser;
 mod data;
@@ -19,7 +21,7 @@ use browser::Tab;
 use manager::Panel;
 use serde_json::{json, Value};
 use state::{State, Store};
-use std::{cell::RefCell, os::windows::ffi::OsStrExt};
+use std::{cell::RefCell, os::windows::ffi::OsStrExt, rc::Rc};
 use std::{fs::File, path::PathBuf};
 use ui::Toolbar;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
@@ -92,6 +94,9 @@ const ZOOM_INPUT: usize = 36;
 const PROXY_TOGGLE: usize = 37;
 const PROXY_RESTART: usize = 38;
 const SCRIPT_SETTINGS: usize = 39;
+const DARK_THEME: usize = 40;
+const AD_BLOCK: usize = 41;
+const AD_SETTINGS: usize = 42;
 const TAB_BUTTON: usize = 100;
 const MIN_WIDTH: i32 = 280;
 const MIN_HEIGHT: i32 = 220;
@@ -111,6 +116,7 @@ struct App {
     next_tab: usize,
     environment: Option<ICoreWebView2Environment>,
     preferences: preferences::Preferences,
+    ad_filter: Rc<RefCell<adblock::Filter>>,
     profile: PathBuf,
     mode_generation: isize,
     zoom_open: bool,
@@ -371,6 +377,8 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     let opacity = saved.opacity;
     let preferences = preferences::Preferences::load(&data_root)
         .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
+    ui::set_theme(preferences.dark_theme);
+    let ad_filter = Rc::new(RefCell::new(adblock::Filter::new(&preferences.adblock)));
     let running_proxy =
         preferences::Proxy::parse(preferences.proxy.enabled, &preferences.proxy.address)
             .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
@@ -460,6 +468,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             next_tab: TAB_BUTTON,
             environment: None,
             preferences,
+            ad_filter,
             profile: profile.clone(),
             mode_generation: 0,
             zoom_open: false,
@@ -660,6 +669,8 @@ unsafe extern "system" fn window_proc(
         }),
         MORE_MENU => more_menu(hwnd),
         BOOKMARK_MENU => library::bookmark_menu(hwnd),
+        basic_auth::PROMPT => basic_auth::dispatch(hwnd),
+        userscripts::XHR_STEP => userscripts::dispatch_http(hwnd),
         MANAGER_REPLY => manager::dispatch_replies(),
         INSTANCE_UPDATE => mutate(|app| instances::apply(app)),
         SCRIPTS_CHANGED => mutate(|app| app.refresh_user_scripts()),
@@ -676,6 +687,7 @@ unsafe extern "system" fn window_proc(
             }
         }
         OPEN_PANEL if wparam.0 == SETTINGS => manager::open_browser_settings(),
+        OPEN_PANEL if wparam.0 == AD_SETTINGS => manager::open_ad_settings(),
         OPEN_PANEL => manager::open(
             match wparam.0 {
                 BOOKMARK_MANAGER => Panel::Bookmarks,
@@ -766,18 +778,21 @@ unsafe fn tray_menu(hwnd: HWND) {
 }
 
 unsafe fn more_menu(hwnd: HWND) {
-    let Some((button, pinned, clean, mobile, proxy_enabled, proxy_pending)) = APP.with(|state| {
-        state.borrow().as_ref().map(|app| {
-            (
-                app.toolbar.more,
-                app.pinned,
-                app.clean,
-                app.preferences.mobile,
-                app.preferences.proxy.enabled,
-                app.proxy_pending(),
-            )
+    let Some((button, pinned, clean, mobile, dark, proxy_enabled, proxy_pending)) =
+        APP.with(|state| {
+            state.borrow().as_ref().map(|app| {
+                (
+                    app.toolbar.more,
+                    app.pinned,
+                    app.clean,
+                    app.preferences.mobile,
+                    app.preferences.dark_theme,
+                    app.preferences.proxy.enabled,
+                    app.proxy_pending(),
+                )
+            })
         })
-    }) else {
+    else {
         return;
     };
     let mut area = RECT::default();
@@ -793,6 +808,7 @@ unsafe fn more_menu(hwnd: HWND) {
         (REOPEN, w!("重新打开关闭的标签页  Ctrl+Shift+T"), false),
         (ZOOM, w!("缩放"), false),
         (MOBILE, w!("手机模式"), mobile),
+        (DARK_THEME, w!("暗色模式"), dark),
     ] {
         let flags = if checked {
             MF_STRING | MF_CHECKED
@@ -859,13 +875,27 @@ impl App {
             BOOKMARKS => {
                 let _ = PostMessageW(Some(self.hwnd), BOOKMARK_MENU, WPARAM(0), LPARAM(0));
             }
-            BOOKMARK_MANAGER | HISTORY | SETTINGS | SCRIPT_SETTINGS | GROUP_MANAGER => {
+            BOOKMARK_MANAGER | HISTORY | SETTINGS | SCRIPT_SETTINGS | GROUP_MANAGER
+            | AD_SETTINGS => {
                 let _ = PostMessageW(Some(self.hwnd), OPEN_PANEL, WPARAM(action), LPARAM(0));
             }
             ADD_BOOKMARK => self.bookmark_current(),
             MOBILE => {
                 let mobile = !self.preferences.mobile;
                 if let Err(error) = self.update_preferences(|prefs| prefs.mobile = mobile) {
+                    show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+                }
+            }
+            DARK_THEME => {
+                let dark = !self.preferences.dark_theme;
+                if let Err(error) = self.update_preferences(|prefs| prefs.dark_theme = dark) {
+                    show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+                }
+            }
+            AD_BLOCK => {
+                let enabled = !self.preferences.adblock.enabled;
+                if let Err(error) = self.update_preferences(|prefs| prefs.adblock.enabled = enabled)
+                {
                     show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
                 }
             }
@@ -1011,6 +1041,7 @@ impl App {
     }
 
     unsafe fn hide(&mut self, boss: bool) {
+        basic_auth::cancel(self.hwnd);
         if self.visible {
             self.address_focus = GetFocus() == self.toolbar.address;
         }
@@ -1152,6 +1183,7 @@ impl App {
     }
 
     unsafe fn shutdown(&mut self) {
+        basic_auth::cancel(self.hwnd);
         instances::remove(&self.data_root);
         let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
         if let Some(icon) = self.custom_icon.take() {
@@ -1160,9 +1192,7 @@ impl App {
         let _ = UnregisterHotKey(Some(self.hwnd), BOSS as i32);
         let _ = UnregisterHotKey(Some(self.hwnd), LOCK as i32);
         for tab in self.tabs.drain(..) {
-            if let Some(controller) = tab.controller {
-                let _ = controller.Close();
-            }
+            tab.close();
         }
     }
 }

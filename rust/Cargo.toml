@@ -10,6 +10,7 @@ desktop-test = []
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 html5ever = "0.40.1"
+regex = "1"
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -17,6 +18,7 @@ webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_UI_Controls",

@@ -55,8 +55,25 @@ struct Window {
     generation: u64,
     controller: Option<ICoreWebView2Controller>,
     install: Option<String>,
-    browser_tab: bool,
+    settings_tab: SettingsTab,
     ready: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SettingsTab {
+    Scripts,
+    Browser,
+    Ads,
+}
+
+impl SettingsTab {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Scripts => "scripts",
+            Self::Browser => "browser",
+            Self::Ads => "ads",
+        }
+    }
 }
 
 thread_local! {
@@ -93,21 +110,25 @@ struct Reply {
 static REPLIES: OnceLock<Mutex<Vec<Reply>>> = OnceLock::new();
 
 pub(super) unsafe fn open(panel: Panel, install: Option<String>) {
-    open_at(panel, install, false);
+    open_at(panel, install, SettingsTab::Scripts);
 }
 
 pub(super) unsafe fn open_browser_settings() {
-    open_at(Panel::Settings, None, true);
+    open_at(Panel::Settings, None, SettingsTab::Browser);
 }
 
-unsafe fn open_at(panel: Panel, install: Option<String>, browser_tab: bool) {
+pub(super) unsafe fn open_ad_settings() {
+    open_at(Panel::Settings, None, SettingsTab::Ads);
+}
+
+unsafe fn open_at(panel: Panel, install: Option<String>, settings_tab: SettingsTab) {
     if let Some((hwnd, ready)) = WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
         let existing = windows.get_mut(&panel)?;
         if install.is_some() {
             existing.install = install.clone();
         }
-        existing.browser_tab = browser_tab;
+        existing.settings_tab = settings_tab;
         Some((existing.hwnd, existing.ready))
     }) {
         let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -128,7 +149,7 @@ unsafe fn open_at(panel: Panel, install: Option<String>, browser_tab: bool) {
     }) else {
         return;
     };
-    let result = unsafe { create(panel, instance, &environment, root, install, browser_tab) };
+    let result = unsafe { create(panel, instance, &environment, root, install, settings_tab) };
     if let Err(err) = result {
         show_error(HWND::default(), &err);
     }
@@ -140,7 +161,7 @@ unsafe fn create(
     environment: &ICoreWebView2Environment,
     root: PathBuf,
     install: Option<String>,
-    browser_tab: bool,
+    settings_tab: SettingsTab,
 ) -> Result<()> {
     let atom = RegisterClassW(&WNDCLASSW {
         lpfnWndProc: Some(proc),
@@ -180,7 +201,7 @@ unsafe fn create(
                 generation,
                 controller: None,
                 install,
-                browser_tab,
+                settings_tab,
                 ready: false,
             },
         );
@@ -219,6 +240,13 @@ unsafe fn initialize(
     controller: ICoreWebView2Controller,
 ) -> Result<()> {
     let view = controller.CoreWebView2()?;
+    let dark = APP.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|app| app.preferences.dark_theme)
+    });
+    page_display::apply_theme(&controller, dark)?;
     let settings = view.Settings()?;
     settings.SetAreHostObjectsAllowed(false)?;
     settings.SetAreDefaultContextMenusEnabled(false)?;
@@ -335,17 +363,43 @@ unsafe fn post(panel: Panel, json: Value) {
 }
 
 unsafe fn show_settings_tab(panel: Panel) {
-    let Some((browser_tab, url)) = WINDOWS.with(|windows| {
+    let Some((settings_tab, url)) = WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
         let window = windows.get_mut(&panel)?;
-        Some((window.browser_tab, window.install.take()))
+        Some((window.settings_tab, window.install.take()))
     }) else {
         return;
     };
-    post(panel, json!({"event":"settings_tab","browser":browser_tab}));
+    post(
+        panel,
+        json!({"event":"settings_tab","tab":settings_tab.id()}),
+    );
     if let Some(url) = url {
         post(panel, json!({"event":"script_install","url":url}));
     }
+}
+
+pub(super) unsafe fn change_theme(dark: bool) {
+    WINDOWS.with(|windows| {
+        for controller in windows
+            .borrow()
+            .values()
+            .filter_map(|window| window.controller.as_ref())
+        {
+            let _ = page_display::apply_theme(controller, dark);
+        }
+    });
+    post(
+        Panel::Settings,
+        json!({"event":"theme_changed","dark":dark}),
+    );
+}
+
+pub(super) unsafe fn ad_toggled(enabled: bool) {
+    post(
+        Panel::Settings,
+        json!({"event":"ad_toggled","enabled":enabled}),
+    );
 }
 
 pub(super) unsafe fn proxy_toggled(enabled: bool, pending: bool) {
@@ -389,6 +443,10 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         (Panel::Settings, "browser_get" | "browser_save") => {
             Some(browser_settings(op.as_str(), &args))
         }
+        (
+            Panel::Settings,
+            "appearance_get" | "appearance_save" | "ad_get" | "ad_save" | "ad_defaults",
+        ) => Some(extra_settings(op.as_str(), &args)),
         (Panel::Settings, "proxy_restart") => {
             let hwnd = APP.with(|state| state.borrow().as_ref().map(|app| app.hwnd));
             Some(
@@ -531,6 +589,65 @@ fn browser_settings(op: &str, args: &Value) -> io::Result<Value> {
             "address": app.preferences.proxy.address,
             "pending": app.proxy_pending()
         }))
+    })
+}
+
+fn extra_settings(op: &str, args: &Value) -> io::Result<Value> {
+    fn update(apply: impl FnOnce(&mut preferences::Preferences)) -> io::Result<()> {
+        let mut result = Err(invalid("浏览器尚未就绪"));
+        mutate(|app| result = app.update_preferences(apply));
+        result
+    }
+
+    match op {
+        "appearance_save" => {
+            let dark = args["dark"]
+                .as_bool()
+                .ok_or_else(|| invalid("请选择外观主题"))?;
+            update(|prefs| prefs.dark_theme = dark)?;
+        }
+        "ad_save" => {
+            let enabled = args["enabled"]
+                .as_bool()
+                .ok_or_else(|| invalid("请选择是否启用广告拦截"))?;
+            let lines = |key: &str| {
+                args[key]
+                    .as_str()
+                    .map(|input| {
+                        input
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .ok_or_else(|| invalid("缺少广告拦截规则"))
+            };
+            let config = adblock::Config {
+                enabled,
+                rules: lines("rules")?,
+                allow: lines("allow")?,
+            };
+            update(|prefs| prefs.adblock = config)?;
+        }
+        "ad_defaults" => return Ok(json!(adblock::Config::default().rules.join("\n"))),
+        _ => {}
+    }
+    APP.with(|state| {
+        let state = state.borrow();
+        let prefs = &state
+            .as_ref()
+            .ok_or_else(|| invalid("浏览器尚未就绪"))?
+            .preferences;
+        if op.starts_with("ad_") {
+            Ok(json!({
+                "enabled": prefs.adblock.enabled,
+                "rules": prefs.adblock.rules.join("\n"),
+                "allow": prefs.adblock.allow.join("\n"),
+            }))
+        } else {
+            Ok(json!({"dark": prefs.dark_theme}))
+        }
     })
 }
 

@@ -2,9 +2,10 @@ use super::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FindStartCompletedHandler,
-    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler, ZoomFactorChangedEventHandler,
+    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
+    ExecuteScriptCompletedHandler, FindStartCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    ZoomFactorChangedEventHandler,
 };
 use windows::{
     core::{Interface, BOOL, PWSTR},
@@ -216,6 +217,9 @@ impl App {
         let desktop_ua = HSTRING::from(CoTaskMemPWSTR::from(desktop_ua).to_string());
         settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsWebMessageEnabled(false)?;
+        page_display::apply_theme(&controller, self.preferences.dark_theme)?;
+        adblock::attach(&view, self.ad_filter.clone())?;
+        basic_auth::attach(&view, self.data_root.clone(), self.hwnd)?;
         if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
             settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
         }
@@ -299,15 +303,20 @@ impl App {
             })),
             &mut 0,
         )?;
+        let auth_root = self.data_root.clone();
         let scripts = userscripts::attach(
             &view,
             self.data_root.clone(),
+            hwnd,
             Box::new(move |url| {
                 SCRIPT_INSTALLS.with(|queue| queue.borrow_mut().push(url));
                 let _ = PostMessageW(Some(hwnd), SCRIPT_INSTALL, WPARAM(0), LPARAM(0));
             }),
             Box::new(move || {
                 let _ = PostMessageW(Some(hwnd), OPEN_PANEL, WPARAM(SCRIPT_SETTINGS), LPARAM(0));
+            }),
+            Box::new(move |view, environment, menu| {
+                auth_menu(view, environment, menu, &auth_root, hwnd)
             }),
         )?;
         self.tabs[index].scripts = Some(scripts);
@@ -376,7 +385,41 @@ impl App {
     pub(super) unsafe fn change_preferences(&mut self, updated: preferences::Preferences) {
         let mode_changed = updated.mobile != self.preferences.mobile;
         let zoom_changed = updated.default_zoom != self.preferences.default_zoom;
+        let theme_changed = updated.dark_theme != self.preferences.dark_theme;
+        let ad_changed = updated.adblock != self.preferences.adblock;
+        let ad_enabled_changed = updated.adblock.enabled != self.preferences.adblock.enabled;
         self.preferences = updated;
+        if theme_changed {
+            let dark = self.preferences.dark_theme;
+            ui::set_theme(dark);
+            for controller in self.tabs.iter().filter_map(|tab| tab.controller.as_ref()) {
+                let _ = page_display::apply_theme(controller, dark);
+            }
+            manager::change_theme(dark);
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
+        if ad_changed {
+            *self.ad_filter.borrow_mut() = adblock::Filter::new(&self.preferences.adblock);
+            if ad_enabled_changed {
+                for view in self
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.controller.as_ref().and_then(core))
+                {
+                    if let Err(error) =
+                        adblock::set_enabled(&view, self.preferences.adblock.enabled)
+                    {
+                        show_error(self.hwnd, &error);
+                    }
+                }
+                manager::ad_toggled(self.preferences.adblock.enabled);
+            }
+        }
         if mode_changed {
             self.mode_generation += 1;
             for index in 0..self.tabs.len() {
@@ -493,10 +536,7 @@ impl App {
 
     pub(super) unsafe fn replace_tabs(&mut self, targets: Vec<String>) {
         for tab in self.tabs.drain(..) {
-            if let Some(controller) = tab.controller {
-                let _ = controller.Close();
-            }
-            let _ = DestroyWindow(tab.button);
+            tab.close();
         }
         for target in targets {
             self.new_tab(target, false);
@@ -525,10 +565,7 @@ impl App {
             }
             self.closed_tabs.push(url);
         }
-        if let Some(controller) = tab.controller {
-            let _ = controller.Close();
-        }
-        let _ = DestroyWindow(tab.button);
+        tab.close();
         if self.tabs.is_empty() {
             self.new_tab("about:blank".into(), true);
         } else {
@@ -760,6 +797,42 @@ impl App {
     }
 }
 
+unsafe fn auth_menu(
+    view: &ICoreWebView2,
+    environment: &ICoreWebView2Environment9,
+    items: &ICoreWebView2ContextMenuItemCollection,
+    root: &std::path::Path,
+    hwnd: HWND,
+) -> Result<()> {
+    let mut source = PWSTR::null();
+    view.Source(&mut source)?;
+    let url = CoTaskMemPWSTR::from(source).to_string();
+    if !basic_auth::has_saved(root, &url) {
+        return Ok(());
+    }
+    let item = environment.CreateContextMenuItem(
+        w!("清除本站保存的登录"),
+        None,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    )?;
+    let root = root.to_owned();
+    item.add_CustomItemSelected(
+        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+            if let Err(error) = basic_auth::forget(&root, &url) {
+                show_error(
+                    hwnd,
+                    &Error::new(E_FAIL, format!("无法清除登录信息：{error}")),
+                );
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    let mut count = 0;
+    items.Count(&mut count)?;
+    items.InsertValueAtIndex(count, &item)
+}
+
 unsafe extern "system" fn tab_subclass(
     hwnd: HWND,
     msg: u32,
@@ -855,6 +928,9 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
 
 impl Tab {
     pub(super) unsafe fn close(self) {
+        if let Some(runtime) = &self.scripts {
+            runtime.cancel_requests();
+        }
         if let Some(controller) = self.controller {
             let _ = controller.Close();
         }
