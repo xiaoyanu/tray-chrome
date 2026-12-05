@@ -2,6 +2,7 @@
 
 mod adblock;
 mod basic_auth;
+mod bookmark_menu_theme;
 mod bookmarks;
 mod browser;
 mod browser_status;
@@ -65,6 +66,7 @@ const ZOOM_FOCUS_CHANGED: u32 = WM_APP + 17;
 const PAGE_STATUS_CHANGED: u32 = WM_APP + 18;
 const TAB_POPUP_READY: u32 = WM_APP + 19;
 const TAB_WEB_CLOSE: u32 = WM_APP + 22;
+const INSTANCE_SNAPSHOT: u32 = WM_APP + 25;
 const LOCK: usize = 1;
 const BOSS: usize = 2;
 const EXIT: usize = 3;
@@ -538,6 +540,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         Some(instance),
         None,
     )?;
+    instances::register(hwnd, &data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     SetLayeredWindowAttributes(hwnd, COLORREF(0), window_alpha(opacity), LWA_ALPHA)?;
     let mut tray = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -849,6 +852,20 @@ unsafe extern "system" fn window_proc(
             ui::draw(&*(lparam.0 as *const DRAWITEMSTRUCT));
             return LRESULT(1);
         }
+        WM_MEASUREITEM if wparam.0 == 0 && lparam.0 != 0 => {
+            let item = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+            if item.CtlType == ODT_MENU && bookmark_menu_theme::measure(hwnd, item) {
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_DRAWITEM if wparam.0 == 0 && lparam.0 != 0 => {
+            let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if item.CtlType == ODT_MENU && bookmark_menu_theme::draw(item) {
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_HSCROLL => mutate(|app| {
             if lparam.0 == app.toolbar.slider.0 as isize {
                 app.preview_opacity((wparam.0 & 0xffff) as u32);
@@ -861,10 +878,24 @@ unsafe extern "system" fn window_proc(
         basic_auth::PROMPT => basic_auth::dispatch(hwnd),
         userscripts::XHR_STEP => userscripts::dispatch_http(hwnd),
         MANAGER_REPLY => manager::dispatch_replies(),
-        INSTANCE_UPDATE => mutate(|app| instances::apply(app)),
+        INSTANCE_SNAPSHOT | INSTANCE_UPDATE => {
+            let mut acknowledged = false;
+            mutate(|app| {
+                acknowledged = if msg == INSTANCE_UPDATE {
+                    instances::apply(app, wparam.0, lparam.0 as usize).is_ok()
+                } else {
+                    // Pending controllers already have the tab's target URL.
+                    !app.group_switch && !app.tabs.is_empty() && instances::publish(app).is_ok()
+                };
+            });
+            return LRESULT(acknowledged as isize);
+        }
         SCRIPTS_CHANGED => mutate(|app| app.refresh_user_scripts()),
         WM_TIMER if instances::timer(hwnd, wparam.0) => {}
-        WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| app.sync_preferences()),
+        WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| {
+            app.sync_preferences();
+            manager::bookmarks_changed(&app.data_root);
+        }),
         PROXY_EXITED | WM_TIMER if msg == PROXY_EXITED || wparam.0 == proxy::RESTART_TIMER => {
             if let Err(error) = proxy::finish_restart(hwnd, msg == PROXY_EXITED) {
                 show_error(hwnd, &error);
@@ -1505,7 +1536,7 @@ impl App {
         let _ = KillTimer(Some(self.hwnd), preferences::TIMER);
         self.reset_find();
         basic_auth::cancel(self.hwnd);
-        instances::remove(&self.data_root);
+        instances::remove(self.hwnd, &self.data_root);
         let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
         if let Some(icon) = self.custom_icon.take() {
             let _ = DestroyIcon(icon);

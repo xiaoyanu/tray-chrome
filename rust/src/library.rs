@@ -112,6 +112,7 @@ pub(super) unsafe fn pick(
 unsafe fn pick_bookmark(
     hwnd: HWND,
     menu: HMENU,
+    themed_menu: HMENU,
     point: POINT,
     flags: TRACK_POPUP_MENU_FLAGS,
     items: &[MenuBookmark],
@@ -133,12 +134,27 @@ unsafe fn pick_bookmark(
         None,
         GetCurrentThreadId(),
     );
-    let command = pick(hwnd, menu, point, flags);
+    let command = pick_themed(hwnd, menu, themed_menu, point, flags);
     if let Ok(hook) = hook {
         let _ = UnhookWindowsHookEx(hook);
     }
     let gesture = BOOKMARK_INPUT.with(|state| state.borrow_mut().take()?.gesture);
     (command, gesture)
+}
+
+unsafe fn pick_themed(
+    hwnd: HWND,
+    menu: HMENU,
+    themed_menu: HMENU,
+    point: POINT,
+    flags: TRACK_POPUP_MENU_FLAGS,
+) -> usize {
+    let theme = bookmark_menu_theme::begin(hwnd, themed_menu);
+    let command = pick(hwnd, menu, point, flags);
+    if theme {
+        bookmark_menu_theme::end();
+    }
+    command
 }
 
 unsafe extern "system" fn bookmark_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -201,7 +217,7 @@ unsafe fn bookmark_gesture(
         if tray {
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("删除"));
         }
-        match pick(hwnd, menu, point, TPM_RIGHTBUTTON) {
+        match pick_themed(hwnd, menu, menu, point, TPM_RIGHTBUTTON) {
             1 => {
                 manager::edit_bookmark(id.clone());
                 return;
@@ -219,7 +235,7 @@ unsafe fn bookmark_gesture(
     ) == IDYES
     {
         match bookmarks::handle(root, "delete", &json!({"id": id})) {
-            Ok(_) => manager::bookmarks_changed(),
+            Ok(_) => manager::bookmarks_changed(root),
             Err(error) => show_error(hwnd, &Error::new(E_FAIL, error.to_string())),
         }
     }
@@ -242,7 +258,7 @@ pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
             y: bounds.top,
         };
     }
-    let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_BOTTOMALIGN, &items);
+    let (command, gesture) = pick_bookmark(hwnd, menu, menu, point, TPM_BOTTOMALIGN, &items);
     if let Some((index, gesture)) = gesture {
         bookmark_gesture(hwnd, &root, &items[index], gesture, false);
     } else if let Some(item) = command
@@ -298,14 +314,16 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置 (&S)"));
-    let items = if let Ok(child) = CreatePopupMenu() {
+    let (items, bookmarks_menu) = if let Ok(child) = CreatePopupMenu() {
         let items = bookmark_entries(child, &root, true);
         if AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("收藏夹")).is_err() {
             let _ = DestroyMenu(child);
+            (Vec::new(), HMENU::default())
+        } else {
+            (items, child)
         }
-        items
     } else {
-        Vec::new()
+        (Vec::new(), HMENU::default())
     };
     let _ = AppendMenuW(menu, MF_STRING, BOOKMARK_MANAGER, w!("书签管理器"));
     let _ = AppendMenuW(menu, MF_STRING, HISTORY, w!("历史记录"));
@@ -352,7 +370,8 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
     let _ = SetForegroundWindow(hwnd);
-    let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_RIGHTBUTTON, &items);
+    let (command, gesture) =
+        pick_bookmark(hwnd, menu, bookmarks_menu, point, TPM_RIGHTBUTTON, &items);
     if let Some((index, gesture)) = gesture {
         bookmark_gesture(hwnd, &root, &items[index], gesture, true);
     } else if let Some(id) = command
@@ -441,9 +460,21 @@ impl App {
         } else {
             &title
         };
-        if let Err(err) = bookmarks::handle(&self.data_root, "add", &json!({"url":url,"name":name}))
-        {
-            show_error(self.hwnd, &Error::new(E_FAIL, err.to_string()));
+        match bookmarks::handle(
+            &self.data_root,
+            "quick_add",
+            &json!({"url":url,"name":name}),
+        ) {
+            Ok(_) => manager::bookmarks_changed(&self.data_root),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                MessageBoxW(
+                    Some(self.hwnd),
+                    &HSTRING::from(error.to_string()),
+                    w!("提示"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            Err(error) => show_error(self.hwnd, &Error::new(E_FAIL, error.to_string())),
         }
     }
 
@@ -481,69 +512,69 @@ impl App {
             "clean":self.clean,"icon":self.icon_path.as_ref(),"hotkey":self.boss_key.map(Hotkey::label).unwrap_or_default()})
     }
 
-    pub(super) unsafe fn apply_group_entry(&mut self, entry: &Value, urls: Vec<String>) {
-        if self.group_switch {
-            return;
-        }
-        let icon_path = entry["icon"]
-            .as_str()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from);
-        let icon = match icon_path.as_deref().map(groups::load_icon).transpose() {
-            Ok(icon) => icon,
-            Err(err) => {
-                show_error(self.hwnd, &Error::new(E_FAIL, err.to_string()));
-                return;
-            }
-        };
+    pub(super) unsafe fn apply_group_icon(&mut self, icon: Option<&str>) -> std::io::Result<()> {
+        let path = group_icon_path(icon);
+        let icon = groups::load_icon(&path)?;
+        self.replace_icon(path, icon);
+        self.icon_override = true;
+        Ok(())
+    }
+
+    pub(super) unsafe fn apply_group_entry(
+        &mut self,
+        entry: &Value,
+        urls: Vec<String>,
+    ) -> std::io::Result<()> {
+        let icon_path = group_icon_path(entry["icon"].as_str());
+        let new_icon = (self.icon_path.as_ref() != Some(&icon_path))
+            .then(|| groups::load_icon(&icon_path))
+            .transpose()?;
         let desired = entry["hotkey"].as_str().and_then(Hotkey::parse);
+        let previous = self.boss_key;
         if let Err(error) = self.apply_hotkeys(desired, self.lock_key) {
-            if let Some(icon) = icon {
+            if let Some(icon) = new_icon {
                 let _ = DestroyIcon(icon);
             }
-            show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
-            return;
+            return Err(error);
+        }
+        let current = self.group_entry();
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        let size = |key, min, max, fallback| {
+            entry[key]
+                .as_f64()
+                .unwrap_or(fallback)
+                .round()
+                .clamp(min, max) as i32
+        };
+        let width = size("width", f64::from(MIN_WIDTH), 3840.0, 360.0);
+        let height = size("height", f64::from(MIN_HEIGHT), 2160.0, 640.0);
+        let resize = if current["width"] != width || current["height"] != height {
+            self.resize_window(None, (width * dpi / 96, height * dpi / 96))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = resize {
+            let _ = self.apply_hotkeys(previous, self.lock_key);
+            if let Some(icon) = new_icon {
+                let _ = DestroyIcon(icon);
+            }
+            return Err(std::io::Error::other(error));
         }
         self.boss_override = Some(desired);
         self.pending_hotkeys[0] = false;
         manager::hotkeys_changed(self);
-        if let Some(icon) = icon {
-            self.replace_icon(icon_path.expect("loaded icon has a path"), icon);
-        } else {
-            let path = PathBuf::from(preferences::DEFAULT_ICON);
-            if let Ok(icon) = groups::load_icon(&path) {
-                self.replace_icon(path, icon);
-            }
+        if let Some(icon) = new_icon {
+            self.replace_icon(icon_path, icon);
+            self.icon_override = true;
         }
-        self.icon_override = true;
         self.clean = entry["clean"].as_bool().unwrap_or(false);
         self.sync_mouse_hook();
-        self.replace_tabs(urls);
-        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
-        let width = entry["width"]
-            .as_i64()
-            .unwrap_or(360)
-            .clamp(i64::from(MIN_WIDTH), 3840) as i32
-            * dpi
-            / 96;
-        let height = entry["height"]
-            .as_i64()
-            .unwrap_or(640)
-            .clamp(i64::from(MIN_HEIGHT), 3840) as i32
-            * dpi
-            / 96;
-        let _ = SetWindowPos(
-            self.hwnd,
-            None,
-            0,
-            0,
-            width,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        self.remember_bounds();
+        if current["url"] != urls[0] || current["tabs"] != json!(urls[1..]) {
+            self.replace_tabs(urls);
+        }
         self.layout();
         instances::schedule(self.hwnd);
+        Ok(())
     }
 
     pub(super) fn startup_ready(&mut self) {
@@ -565,4 +596,11 @@ impl App {
             let _ = std::fs::write(path.with_extension("error"), error.to_string());
         }
     }
+}
+
+fn group_icon_path(icon: Option<&str>) -> PathBuf {
+    PathBuf::from(
+        icon.filter(|path| !path.is_empty())
+            .unwrap_or(preferences::DEFAULT_ICON),
+    )
 }

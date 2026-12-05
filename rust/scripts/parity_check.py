@@ -174,7 +174,7 @@ def check(exe, output):
             click_label(settings, "外观设置")
             wait_for(lambda: eval_js(settings, "document.getElementById('toolbar-back').checked"), "default toolbar")
             click_label(settings, "隐藏底部栏（清空选择）")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             more = element(hwnd, "更多")
             back = element(hwnd, "后退")
             wait_for(
@@ -183,25 +183,25 @@ def check(exe, output):
                 "More moved to top",
             )
             click_label(settings, "全部勾选")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             wait_for(lambda: visible(back) and not visible(more), "all toolbar buttons remove More")
             click_label(settings, "恢复默认底栏")
             eval_js(settings, """document.getElementById('rounded-corners').checked=false;
                   document.querySelector('input[name="icon"][value="feishu"]').checked=true;""")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             wait_for(lambda: ask(settings, "appearance_get")["icon"] == "feishu", "built-in icon applied")
             region = signature(GDI, "CreateRectRgn", W.HANDLE, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, 1, 1)
             get_region = signature(USER, "GetWindowRgn", C.c_int, W.HWND, W.HANDLE)
             assert get_region(hwnd, region) == 0, "disabling corners should remove the window region"
             eval_js(settings, """document.getElementById('rounded-corners').checked=true;
                   document.getElementById('corner-radius').value = '18';""")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             wait_for(lambda: get_region(hwnd, region) > 0, "rounded region restored")
             signature(GDI, "DeleteObject", W.BOOL, W.HANDLE)(region)
             data_uri = "data:image/png;base64," + base64.b64encode(png_image()).decode()
             eval_js(settings, f"cropIcon({json.dumps({'path': str(temp / 'fixture.png'), 'image': data_uri})})")
             click_label(settings, "使用裁剪图标")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             icon = wait_for(lambda: (app := ask(settings, "appearance_get"))["icon"] == "custom" and app["customIcon"], "cropped icon saved")
             dimensions = struct.unpack(">II", Path(icon).read_bytes()[16:24])
             assert dimensions == (256, 256), dimensions
@@ -234,7 +234,7 @@ def check(exe, output):
                 document.getElementById('home-choice').onchange();
                 document.getElementById('home-url').value={json.dumps(base + '/home')};
                 document.getElementById('desktop-mode').checked=true;""")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             wait_for(lambda: ask(settings, "browser_get")["home"] == base + "/home", "saved custom homepage")
             assert not ask(settings, "browser_get")["mobile"]
             ask(settings, "close_settings")

@@ -11,7 +11,7 @@ import tempfile
 import threading
 
 from desktop_check import bounds, element, find_main, foreground, lift, rgb, send_message, stop, wait_for
-from library_check import ACTION, capture, click_label, devtools, eval_js, panel
+from library_check import ACTION, capture, click_label, devtools, eval_js, find_owned, panel
 
 THEME, ADS, AD_SETTINGS = 40, 41, 42
 PAGE = b"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -130,7 +130,7 @@ def check(exe, output):
             block_rule = json.dumps(f"|{base}/sponsored-pixel^")
             eval_js(settings, f"""document.getElementById('ad-rules').value += String.fromCharCode(10) + {block_rule};
                 document.getElementById('ad-allow').value = '/ads/approved';""")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             wait_for(lambda: request(page, "/sponsored-pixel") == (204, False), "custom blocking rule active")
             assert request(page, "/ads/approved") == (200, True)
             assert request(page, "/ads/blocked") == (204, False)
@@ -146,6 +146,11 @@ def check(exe, output):
                     && !document.getElementById('ad-rules').value.includes('/sponsored-pixel')"""),
                 "default list restored to editor",
             )
+            assert request(page, "/sponsored-pixel") == (204, False), "reset rules are still a draft"
+            click_label(settings, "关闭")
+            wait_for(lambda: not find_owned(proc.pid, "设置"), "discard default rules draft")
+            action(hwnd, AD_SETTINGS)
+            settings = wait_for(lambda: panel(port, "scripts"), "settings reopened")
             click_label(settings, "外观设置")
             wait_for(
                 lambda: eval_js(settings, """!document.getElementById('appearance-settings').hidden
@@ -153,7 +158,7 @@ def check(exe, output):
                 "appearance settings shows dark theme",
             )
             eval_js(settings, "document.getElementById('dark-theme').checked=false")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             wait_for(lambda: not dark_mode(settings), "settings uses light theme")
             capture(output, settings, "appearance-light")
             wait_theme(hwnd, page, False)

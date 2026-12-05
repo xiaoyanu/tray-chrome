@@ -159,7 +159,7 @@ def check(exe, output):
             eval_js(settings, f"""document.getElementById('default-zoom').value='90';
                 document.getElementById('proxy-enabled').checked=true;
                 document.getElementById('proxy-address').value='127.0.0.1:{server.server_port}';""")
-            click_label(settings, "保存")
+            click_label(settings, "应用")
             wait_for(lambda: ask(settings, "browser_get")["pending"], "proxy settings saved")
             browser_id = desktop["id"]
             click_label(settings, "重启实例（使代理生效）")

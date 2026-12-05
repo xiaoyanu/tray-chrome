@@ -93,6 +93,14 @@ impl Entry {
         }
     }
 
+    fn has_url(&self, lower_url: &str) -> bool {
+        if let Some(url) = self.url() {
+            return url.to_lowercase() == lower_url;
+        }
+        self.children()
+            .is_some_and(|children| children.iter().any(|child| child.has_url(lower_url)))
+    }
+
     fn find_mut(&mut self, id: &str) -> Option<&mut Self> {
         if self.id == id {
             Some(self)
@@ -298,19 +306,33 @@ pub(crate) fn handle(root: &Path, op: &str, args: &Value) -> io::Result<Value> {
             }
             Ok(json!({"imported":count,"skipped":skipped}))
         }
-        "add" | "edit" | "delete" | "move" => update_json(&path, |doc: &mut Document| {
-            doc.next_id = doc.validate()?;
-            let result = change(doc, op, args)?;
-            doc.validate()?;
-            Ok(result)
-        }),
+        "quick_add" | "add" | "edit" | "delete" | "move" => {
+            update_json(&path, |doc: &mut Document| {
+                doc.next_id = doc.validate()?;
+                let result = change(doc, op, args)?;
+                doc.validate()?;
+                Ok(result)
+            })
+        }
         _ => Err(invalid("未知书签操作。")),
     }
 }
 
 fn change(doc: &mut Document, op: &str, args: &Value) -> io::Result<Value> {
-    if op == "add" {
+    if matches!(op, "add" | "quick_add") {
         let url = read_url(args)?;
+        if op == "quick_add" {
+            let lower_url = url
+                .as_ref()
+                .ok_or_else(|| invalid("请填写书签网址。"))?
+                .to_lowercase();
+            if doc.roots.values().any(|root| root.has_url(&lower_url)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "该页面已经在收藏夹中了！",
+                ));
+            }
+        }
         let name = name(args)?;
         let target = parent(args)?;
         let mut entry = Entry::new(name, url);

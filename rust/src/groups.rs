@@ -801,7 +801,7 @@ const fn dword(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-const fn find_ico_frame(bytes: &[u8]) -> Option<(usize, usize)> {
+const fn find_ico_frame(bytes: &[u8]) -> Option<(usize, usize, usize)> {
     if bytes.len() < 6 || word(bytes, 0) != 0 || word(bytes, 2) != 1 {
         return None;
     }
@@ -836,7 +836,7 @@ const fn find_ico_frame(bytes: &[u8]) -> Option<(usize, usize)> {
             && length <= bytes.len() - offset
             && (distance < best_distance || (distance == best_distance && depth > best_depth))
         {
-            best = Some((offset, length));
+            best = Some((offset, length, at));
             best_distance = distance;
             best_depth = depth;
         }
@@ -845,26 +845,36 @@ const fn find_ico_frame(bytes: &[u8]) -> Option<(usize, usize)> {
     best
 }
 
-const fn copy_frame<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
-    let mut frame = [0; N];
+const fn single_frame_ico<const N: usize>(bytes: &[u8], frame: (usize, usize, usize)) -> [u8; N] {
+    let (offset, _, directory) = frame;
+    let mut icon = [0; N];
+    icon[2] = 1;
+    icon[4] = 1;
     let mut index = 0;
-    while index < N {
-        frame[index] = bytes[offset + index];
+    while index < 12 {
+        icon[6 + index] = bytes[directory + index];
         index += 1;
     }
-    frame
+    icon[18] = 22;
+    index = 22;
+    while index < N {
+        icon[index] = bytes[offset + index - 22];
+        index += 1;
+    }
+    icon
 }
 
 macro_rules! bundled_icon {
     ($path:literal) => {{
         const FILE: &[u8] = include_bytes!($path);
-        const FRAME: (usize, usize) = find_ico_frame(FILE).expect("bundled ICO has a usable image");
-        static IMAGE: [u8; FRAME.1] = copy_frame::<{ FRAME.1 }>(FILE, FRAME.0);
+        const FRAME: (usize, usize, usize) =
+            find_ico_frame(FILE).expect("bundled ICO has a usable image");
+        static IMAGE: [u8; 22 + FRAME.1] = single_frame_ico::<{ 22 + FRAME.1 }>(FILE, FRAME);
         &IMAGE
     }};
 }
 
-pub(crate) fn load_icon(path: &Path) -> io::Result<HICON> {
+fn icon_bytes(path: &Path) -> io::Result<(bool, std::borrow::Cow<'static, [u8]>)> {
     if let Some(name) = path
         .to_str()
         .and_then(|text| text.strip_prefix(ICON_PACK_PREFIX))
@@ -887,9 +897,13 @@ pub(crate) fn load_icon(path: &Path) -> io::Result<HICON> {
             }
             _ => return Err(invalid("找不到指定的内置图标。")),
         };
-        return icon_from_frame(image);
+        return Ok((true, std::borrow::Cow::Borrowed(image)));
     }
-
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let ico = extension.eq_ignore_ascii_case("ico");
+    if !ico && !extension.eq_ignore_ascii_case("png") {
+        return Err(invalid("图标仅支持 PNG 或 ICO 文件。"));
+    }
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() || metadata.len() > MAX_ICON_BYTES {
         return Err(invalid("图标必须为小于 5 MiB 的 PNG 或 ICO 文件。"));
@@ -901,16 +915,29 @@ pub(crate) fn load_icon(path: &Path) -> io::Result<HICON> {
     if bytes.len() as u64 > MAX_ICON_BYTES {
         return Err(invalid("图标文件必须小于 5 MiB。"));
     }
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    if extension.eq_ignore_ascii_case("ico") {
-        let (offset, length) =
+    Ok((ico, std::borrow::Cow::Owned(bytes)))
+}
+
+pub(crate) fn load_icon(path: &Path) -> io::Result<HICON> {
+    let (ico, bytes) = icon_bytes(path)?;
+    if ico {
+        let (offset, length, _) =
             find_ico_frame(&bytes).ok_or_else(|| invalid("ICO 图标格式不正确。"))?;
         icon_from_frame(&bytes[offset..offset + length])
-    } else if extension.eq_ignore_ascii_case("png") {
-        png_icon(&bytes)
     } else {
-        Err(invalid("图标仅支持 PNG 或 ICO 文件。"))
+        png_icon(&bytes)
     }
+}
+
+pub(super) fn icon_preview(path: Option<&str>) -> io::Result<Value> {
+    let (ico, bytes) = icon_bytes(Path::new(
+        path.filter(|p| !p.is_empty()).unwrap_or(DEFAULT_ICON),
+    ))?;
+    let mime = if ico { "image/x-icon" } else { "image/png" };
+    Ok(json!(format!(
+        "data:{mime};base64,{}",
+        crate::userscripts::base64(&bytes)
+    )))
 }
 
 fn icon_from_frame(bytes: &[u8]) -> io::Result<HICON> {

@@ -10,6 +10,13 @@ pub(super) struct OpacityPreview {
     edited: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WindowOptions {
+    size: (i32, i32),
+    pinned: bool,
+    clean: bool,
+}
+
 impl OpacityPreview {
     pub(super) fn new(value: u8) -> Self {
         Self {
@@ -88,45 +95,32 @@ impl App {
         }
     }
 
-    pub(super) unsafe fn save_hotkeys(&mut self, args: &Value) -> io::Result<()> {
+    pub(super) unsafe fn save_settings(
+        &mut self,
+        window: Option<&Value>,
+        hotkeys: Option<&Value>,
+        update: impl FnOnce(&mut preferences::Preferences) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.group_switch {
             return Err(preferences::invalid("App 组正在切换，请稍后重试"));
         }
+        let previous_window = self.window_options();
+        let new_window = window.map(|args| self.read_window_options(previous_window, args));
+        let mut touched_window = false;
+        let mut saved_window = false;
         let current = [self.boss_key, self.lock_key];
         let mut requested = None;
         let root = self.data_root.clone();
         let updated = preferences::Preferences::update(&root, |prefs| {
-            let enabled = args["enabled"].as_bool().unwrap_or(prefs.boss_enabled);
-            let boss = requested_hotkey(
-                args["boss"].as_str().unwrap_or(&prefs.boss_hotkey),
-                !enabled,
-            )?;
-            let lock = requested_hotkey(args["lock"].as_str().unwrap_or(&prefs.lock_hotkey), true)?;
-            let configured_boss = enabled.then_some(boss).flatten();
-            if configured_boss.is_some() && configured_boss == lock {
-                return Err(preferences::invalid("两个快捷键不能使用同一组合键"));
+            update(prefs)?;
+            if let Some(args) = hotkeys {
+                requested = Some(self.prepare_hotkeys(args, prefs, current)?);
             }
-            let [old_boss, old_lock] = configured_hotkeys(prefs);
-            let new_boss = if self.boss_override.is_none() && configured_boss != old_boss {
-                configured_boss
-            } else {
-                current[0]
-            };
-            let new_lock = if self.lock_override.is_none() && lock != old_lock {
-                lock
-            } else {
-                current[1]
-            };
-            let desired = [new_boss, new_lock];
-            self.register_new_hotkeys(current, desired)?;
-            requested = Some(desired);
-            prefs.boss_enabled = enabled;
-            prefs.boss_hotkey = boss
-                .map(Hotkey::label)
-                .unwrap_or_else(|| HOTKEY_DEFAULTS[0].into());
-            prefs.lock_hotkey = lock.map(Hotkey::label).unwrap_or_default();
-            if let Some(pause) = args["pause"].as_bool() {
-                prefs.pause_on_boss = pause;
+            if let Some(options) = new_window {
+                touched_window = true;
+                self.apply_window_options(options)?;
+                self.save_session()?;
+                saved_window = true;
             }
             Ok(())
         });
@@ -143,9 +137,61 @@ impl App {
                 if let Some(desired) = requested {
                     self.release_removed_hotkeys(desired, current);
                 }
+                if touched_window {
+                    let rollback = self.apply_window_options(previous_window).and_then(|()| {
+                        if saved_window {
+                            self.save_session()
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    if let Err(rollback) = rollback {
+                        return Err(io::Error::other(format!(
+                            "{error}\n恢复窗口设置失败：{rollback}"
+                        )));
+                    }
+                }
                 Err(error)
             }
         }
+    }
+
+    unsafe fn prepare_hotkeys(
+        &self,
+        args: &Value,
+        prefs: &mut preferences::Preferences,
+        current: [Option<Hotkey>; 2],
+    ) -> io::Result<[Option<Hotkey>; 2]> {
+        let enabled = args["enabled"].as_bool().unwrap_or(prefs.boss_enabled);
+        let boss = requested_hotkey(
+            args["boss"].as_str().unwrap_or(&prefs.boss_hotkey),
+            !enabled,
+        )?;
+        let lock = requested_hotkey(args["lock"].as_str().unwrap_or(&prefs.lock_hotkey), true)?;
+        let configured_boss = enabled.then_some(boss).flatten();
+        if configured_boss.is_some() && configured_boss == lock {
+            return Err(preferences::invalid("两个快捷键不能使用同一组合键"));
+        }
+        let old = configured_hotkeys(prefs);
+        let configured = [configured_boss, lock];
+        let overrides = [self.boss_override.is_some(), self.lock_override.is_some()];
+        let desired = std::array::from_fn(|index| {
+            if !overrides[index] && configured[index] != old[index] {
+                configured[index]
+            } else {
+                current[index]
+            }
+        });
+        self.register_new_hotkeys(current, desired)?;
+        prefs.boss_enabled = enabled;
+        prefs.boss_hotkey = boss
+            .map(Hotkey::label)
+            .unwrap_or_else(|| HOTKEY_DEFAULTS[0].into());
+        prefs.lock_hotkey = lock.map(Hotkey::label).unwrap_or_default();
+        if let Some(pause) = args["pause"].as_bool() {
+            prefs.pause_on_boss = pause;
+        }
+        Ok(desired)
     }
 
     pub(super) unsafe fn sync_preferences(&mut self) {
@@ -390,30 +436,52 @@ impl App {
         }
     }
 
-    pub(super) unsafe fn save_window(&mut self, args: &Value) -> io::Result<()> {
-        let dimension = |key, min, fallback| {
-            args[key]
-                .as_str()
-                .and_then(|s: &str| s.trim().parse::<i32>().ok())
-                .filter(|value| (min..=3840).contains(value))
-                .unwrap_or(fallback)
+    fn window_options(&self) -> WindowOptions {
+        let [left, top, right, bottom] = self.normal_bounds.unwrap_or([0, 0, 360, 640]);
+        WindowOptions {
+            size: (right - left, bottom - top),
+            pinned: self.pinned,
+            clean: self.clean,
+        }
+    }
+
+    unsafe fn read_window_options(&self, current: WindowOptions, args: &Value) -> WindowOptions {
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        let dimension = |key, existing, min, max, fallback| {
+            args[key].as_str().map_or(existing, |value| {
+                value
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|value| (min..=max).contains(value))
+                    .unwrap_or(fallback)
+                    * dpi
+                    / 96
+            })
         };
-        let width = dimension("width", MIN_WIDTH, 360);
-        let height = dimension("height", MIN_HEIGHT, 640);
-        let animation = args["animation"]
-            .as_bool()
-            .unwrap_or(self.preferences.animation);
-        self.update_preferences(|prefs| prefs.animation = animation)?;
-        self.pinned = args["pinned"].as_bool().unwrap_or(self.pinned);
-        self.clean = args["clean"].as_bool().unwrap_or(self.clean);
+        WindowOptions {
+            size: (
+                dimension("width", current.size.0, MIN_WIDTH, 3840, 360),
+                dimension("height", current.size.1, MIN_HEIGHT, 3840, 640),
+            ),
+            pinned: args["pinned"].as_bool().unwrap_or(current.pinned),
+            clean: args["clean"].as_bool().unwrap_or(current.clean),
+        }
+    }
+
+    unsafe fn apply_window_options(&mut self, options: WindowOptions) -> io::Result<()> {
+        if options.size != self.window_options().size {
+            self.resize_window(None, options.size)
+                .map_err(io::Error::other)?;
+        }
+        self.pinned = options.pinned;
+        self.clean = options.clean;
         self.sync_mouse_hook();
         self.cancel_opacity_preview();
         self.zoom_open = false;
         self.sync_topmost();
-        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
-        self.resize_window(None, (width * dpi / 96, height * dpi / 96))
-            .map_err(io::Error::other)?;
-        self.save_session()
+        self.layout();
+        Ok(())
     }
 
     pub(super) unsafe fn reset_window(&mut self) -> io::Result<()> {
@@ -426,7 +494,7 @@ impl App {
         self.save_session()
     }
 
-    unsafe fn resize_window(
+    pub(super) unsafe fn resize_window(
         &mut self,
         position: Option<(i32, i32)>,
         size: (i32, i32),

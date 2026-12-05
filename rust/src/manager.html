@@ -34,6 +34,13 @@ nav .chosen { background:var(--hover); border-color:var(--border) }
 .settings-status.error { color:var(--error) }
 main { display:flex; flex-direction:column; min-height:calc(100vh - 1px); padding:12px 16px; gap:8px }
 nav:not([hidden])+main { min-height:calc(100vh - 44px) }
+html[data-panel="scripts"] body { height:100vh; display:flex; flex-direction:column }
+html[data-panel="scripts"] main { flex:1; min-height:0; overflow:auto }
+html[data-panel="scripts"] nav, #settings-actions { flex:none }
+#settings-actions {
+  justify-content:flex-end; padding:10px 16px; border-top:1px solid var(--border); background:var(--page)
+}
+#settings-status { margin-right:auto }
 h1 { font-size:17px; font-weight:600; margin:0 0 3px }
 h2 { font-size:16px; margin:0 }
 .bar { display:flex; flex-wrap:wrap; gap:7px; align-items:center }
@@ -53,6 +60,7 @@ input[type=checkbox] { width:16px; min-height:0; accent-color:#64aeea }
 .selected { background:var(--selected)!important }
 .row .grow, .line { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .row small { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.group-icon { width:24px; height:24px; flex:none; object-fit:contain }
 .title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .details { min-width:0; flex:1; display:grid; gap:2px }
 details > div { margin-left:19px }
@@ -106,8 +114,6 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
    <label><input type="checkbox" id="window-clean">极简模式（隐藏工具栏）</label>
    <label><input type="checkbox" id="window-animation">启用窗口动画</label>
   </fieldset>
-  <div class="choices"><button type="submit">应用</button><button type="button" id="window-save-close">保存并关闭</button></div>
-  <div id="window-status" class="settings-status" role="status"></div>
  </form>
  <form id="browser-settings" class="settings-form" hidden>
   <fieldset>
@@ -140,7 +146,6 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
    <div id="proxy-status" class="settings-status" role="status"></div>
   </fieldset>
   <div class="choices">
-   <button type="submit">保存</button>
    <button type="button" id="proxy-restart">重启实例（使代理生效）</button>
   </div>
  </form>
@@ -184,8 +189,6 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
    <div class="choices"><button type="button" id="pick-custom-icon">选择自定义图标...</button>
     <output id="custom-icon-name"></output></div>
   </fieldset>
-  <div class="choices"><button type="submit">保存</button></div>
-  <div id="appearance-status" class="settings-status" role="status"></div>
  </form>
  <form id="ad-settings" class="settings-form" hidden>
   <fieldset>
@@ -201,10 +204,8 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
    <textarea id="ad-allow" aria-label="允许规则" spellcheck="false"></textarea>
   </fieldset>
   <div class="choices">
-   <button type="submit">保存</button>
    <button type="button" id="ad-defaults">加载默认规则</button>
   </div>
-  <div id="ad-status" class="settings-status" role="status"></div>
  </form>
  <form id="hotkeys-settings" class="settings-form" hidden>
   <fieldset>
@@ -222,8 +223,6 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
    <div>Ctrl+Shift+B 极简模式 · Ctrl+Shift+, 设置</div>
    <div>极简模式下按住 Alt 左键拖动网页可移动窗口。</div>
   </fieldset>
-  <button type="submit">应用</button>
-  <div id="hotkeys-status" class="settings-status" role="status"></div>
  </form>
  <section id="about-settings" class="settings-form" hidden>
   <fieldset>
@@ -245,6 +244,12 @@ traychrome-rust.exe --help</pre>
   </fieldset>
  </section>
 </main>
+<footer id="settings-actions" class="bar" hidden>
+ <div id="settings-status" class="settings-status" role="status"></div>
+ <button type="button" id="settings-save-close" class="primary">保存并关闭</button>
+ <button type="button" id="settings-apply">应用</button>
+ <button type="button" id="settings-close">关闭</button>
+</footer>
 <div id="context" role="menu" hidden></div>
 <dialog id="dialog"><form id="edit"></form></dialog>
 <script>
@@ -253,7 +258,6 @@ const $ = id => document.getElementById(id);
 const rows = $('rows'), toolbar = $('toolbar'), tools = $('tools');
 const pending = new Map();
 let serial = 0, selected = '', generation = 0, actions = {}, saveEditor;
-let savedAppearanceOpacity = null, savedHotkeys = null;
 function request(op, args = {}) {
   const id = ++serial;
   return new Promise((resolve, reject) => {
@@ -262,11 +266,6 @@ function request(op, args = {}) {
   });
 }
 chrome.webview.addEventListener('message', ({data}) => {
-  if (data.event === 'proxy_toggled' && panel === 'scripts') {
-    $('proxy-enabled').checked = data.enabled;
-    browserStatus(data.pending ? '代理设置已保存，重启后生效。' : '代理设置已保存。');
-    return;
-  }
   if (data.event === 'settings_tab' && panel === 'scripts') {
     showSettingsTab(data.tab, data.icon);
     return;
@@ -275,21 +274,12 @@ chrome.webview.addEventListener('message', ({data}) => {
     $('icon-settings').scrollIntoView({block:'center'});
     return;
   }
-  if (data.event === 'theme_changed' && panel === 'scripts') {
-    $('dark-theme').checked = data.dark;
-    return;
-  }
-  if (data.event === 'ad_toggled' && panel === 'scripts') {
-    $('ad-enabled').checked = data.enabled;
-    return;
-  }
-  if (data.event === 'opacity_changed' && panel === 'scripts') {
-    applyAppearanceOpacity(data.value);
-    return;
-  }
-  if (data.event === 'hotkeys_changed' && panel === 'scripts') {
-    applyHotkeys(data.settings, true);
-    return;
+  if (data.event && panel === 'scripts') {
+    if (data.event === 'theme_changed') updateSettingPage('appearance', {dark:data.dark});
+    if (data.event === 'ad_toggled') updateSettingPage('ads', {enabled:data.enabled});
+    if (data.event === 'proxy_toggled') updateSettingPage('browser', {enabled:data.enabled, pending:data.pending});
+    if (data.event === 'opacity_changed') updateSettingPage('appearance', {opacity:data.value});
+    if (data.event === 'hotkeys_changed') updateSettingPage('hotkeys', data.settings);
   }
   if (data.event === 'script_install' && panel === 'scripts') {
     run(() => installScript(data.url));
@@ -301,6 +291,10 @@ chrome.webview.addEventListener('message', ({data}) => {
   }
   if (data.event === 'bookmarks_changed' && panel === 'bookmarks') {
     run(actions.reloadBookmarks);
+    return;
+  }
+  if (data.event === 'groups_activated' && panel === 'groups') {
+    run(actions.refreshRunning);
     return;
   }
   const call = pending.get(data.id);
@@ -660,13 +654,17 @@ function scriptManager() {
   for (const name of Object.keys(settingsTabs)) {
     $(name + '-tab').onclick = () => showSettingsTab(name);
   }
-  const form = $('browser-settings');
-  form.onsubmit = event => {
-    event.preventDefault();
-    saveBrowserSettings();
-  };
+  for (const tab of Object.keys(settingsFields)) {
+    $(settingsTabs[tab].form).onsubmit = event => {
+      event.preventDefault();
+      saveAllSettings();
+    };
+  }
+  $('settings-save-close').onclick = () => saveAllSettings(true);
+  $('settings-apply').onclick = () => saveAllSettings();
+  $('settings-close').onclick = () => run(() => request('close_settings'));
   $('proxy-restart').onclick = async () => {
-    if (await saveBrowserSettings()) {
+    if (await saveAllSettings()) {
       try { await request('proxy_restart'); }
       catch (err) { browserStatus(err.message, true); }
     }
@@ -687,7 +685,7 @@ function scriptManager() {
     $('toolbar-choices').append(label);
   }
   $('toolbar-all').onclick = () => selectToolbar(toolbarOptions.map(([id]) => id));
-  $('toolbar-default').onclick = () => selectToolbar(defaultToolbar);
+  $('toolbar-default').onclick = () => selectToolbar(savedSettings.appearance?.defaults || []);
   $('toolbar-none').onclick = () => selectToolbar([]);
   $('appearance-opacity').oninput = () => {
     $('opacity-percent').value = $('appearance-opacity').value + '%';
@@ -698,39 +696,13 @@ function scriptManager() {
       if (!file) return;
       if (typeof file === 'string') setIcon('custom', file);
       else await cropIcon(file);
-    } catch (err) { settingsStatus('appearance-status', err.message, true); }
-  };
-  $('appearance-settings').onsubmit = async event => {
-    event.preventDefault();
-    try {
-      applyAppearance(await request('appearance_save', {
-        dark:$('dark-theme').checked, rounded:$('rounded-corners').checked,
-        radius:$('corner-radius').valueAsNumber,
-        opacity:$('appearance-opacity').valueAsNumber === savedAppearanceOpacity ? undefined : $('appearance-opacity').valueAsNumber,
-        toolbar:[...$('toolbar-choices').querySelectorAll('input:checked')].map(input => input.value),
-        icon:document.querySelector('input[name="icon"]:checked').value, customIcon, croppedIcon,
-      }));
-      settingsStatus('appearance-status', '设置已保存。');
-    } catch (err) { settingsStatus('appearance-status', err.message, true); }
-  };
-  $('window-settings').onsubmit = event => { event.preventDefault(); saveWindow(); };
-  $('window-save-close').onclick = () => saveWindow(true);
-  $('hotkeys-settings').onsubmit = async event => {
-    event.preventDefault();
-    try {
-      const current = {
-        enabled:$('boss-enabled').checked, boss:$('boss-hotkey').value,
-        lock:$('lock-hotkey').value, pause:$('hotkey-media').checked,
-      };
-      const changes = Object.fromEntries(Object.entries(current).filter(([key,value]) => value !== savedHotkeys?.[key]));
-      applyHotkeys(await request('hotkeys_save', changes));
-      settingsStatus('hotkeys-status', '设置已保存。');
-    } catch (err) { settingsStatus('hotkeys-status', err.message, true); }
+    } catch (err) { settingsStatus('settings-status', err.message, true); }
   };
   $('home-choice').onchange = () => { $('home-url-row').hidden = $('home-choice').value !== 'custom'; };
   $('apply-current-zoom').onclick = async () => {
     try {
-      $('current-zoom').value = await request('current_zoom', {zoom:$('current-zoom').value});
+      const currentZoom = await request('current_zoom', {zoom:$('current-zoom').value});
+      updateSettingPage('browser', {currentZoom}, false);
       browserStatus('已应用当前网站缩放。');
     } catch (err) { browserStatus(err.message, true); }
   };
@@ -746,17 +718,9 @@ function scriptManager() {
     } catch (err) { settingsStatus('about-status', '检查更新失败，' + err.message, true); }
     finally { $('check-update').disabled = false; }
   };
-  $('ad-settings').onsubmit = event => {
-    event.preventDefault();
-    saveSettings('ad_save', {
-      enabled:$('ad-enabled').checked,
-      rules:$('ad-rules').value,
-      allow:$('ad-allow').value,
-    }, 'ad-status');
-  };
   $('ad-defaults').onclick = async () => {
     try { $('ad-rules').value = await request('ad_defaults'); }
-    catch (err) { settingsStatus('ad-status', err.message, true); }
+    catch (err) { settingsStatus('settings-status', err.message, true); }
   };
   for (const item of $('nav').querySelectorAll('[data-feature]')) {
     item.onclick = () => run(() => request('feature',{name:item.dataset.feature}));
@@ -767,7 +731,8 @@ function scriptManager() {
     const found = scriptItems.find(item => item.id === selected);
     if (found) return removeScript(found);
   };
-  return loadScripts();
+  $('settings-actions').hidden = false;
+  return Promise.all([loadScripts(), loadSettings()]);
 }
 function settingsStatus(id, message, error = false) {
   $(id).textContent = message;
@@ -776,21 +741,19 @@ function settingsStatus(id, message, error = false) {
 function browserStatus(message, error = false) {
   settingsStatus('proxy-status', message, error);
 }
-function applyBrowserSettings(settings, saved = false) {
-  $('mobile-mode').checked = settings.mobile;
-  $('desktop-mode').checked = !settings.mobile;
-  $('default-zoom').value = settings.zoom;
-  $('current-zoom').value = settings.currentZoom;
-  const home = settings.home;
+function readHome() {
+  const choice = $('home-choice').value;
+  if (choice === 'start') return 'https://traychrome.invalid/';
+  if (choice === 'blank') return 'traychrome:blank';
+  return $('home-url').value;
+}
+function showHome(home) {
   const choice = home === 'https://traychrome.invalid/' ? 'start' : home === 'traychrome:blank' ? 'blank' : 'custom';
   $('home-choice').value = choice;
   $('home-url').value = choice === 'custom' ? home : '';
   $('home-choice').onchange();
-  $('proxy-enabled').checked = settings.enabled;
-  $('proxy-address').value = settings.address;
-  browserStatus(settings.pending ? '代理设置已保存，重启后生效。' : saved ? '设置已保存。' : '修改代理后请重启浏览器。');
 }
-let defaultToolbar = [], customIcon = '', croppedIcon = null;
+let customIcon = '', croppedIcon = null;
 function selectToolbar(ids) {
   for (const input of $('toolbar-choices').querySelectorAll('input')) input.checked = ids.includes(input.value);
 }
@@ -870,57 +833,127 @@ async function cropIcon(file) {
     setIcon('custom', file.path, uri.slice(caption.length));
   }, '使用裁剪图标');
 }
-function applyAppearance(settings) {
-  defaultToolbar = settings.defaults;
-  selectToolbar(settings.toolbar);
-  $('dark-theme').checked = settings.dark;
-  $('rounded-corners').checked = settings.rounded;
-  $('corner-radius').value = settings.radius;
-  applyAppearanceOpacity(settings.opacity, false);
-  setIcon(settings.icon, settings.customIcon);
+function settingControl(id, property = 'value', normalize = value => value) {
+  return {read: () => $(id)[property], write: value => { $(id)[property] = value; }, normalize};
 }
-function applyAppearanceOpacity(value, keepEdit = true) {
-  const slider = $('appearance-opacity');
-  if (!keepEdit || savedAppearanceOpacity === null || slider.valueAsNumber === savedAppearanceOpacity) {
-    slider.value = value;
-    slider.oninput();
+const checkbox = id => settingControl(id, 'checked');
+const settingsFields = {
+  window: {
+    width:settingControl('window-width','value',String), height:settingControl('window-height','value',String),
+    pinned:checkbox('window-pinned'), clean:checkbox('window-clean'), animation:checkbox('window-animation'),
+  },
+  hotkeys: {
+    enabled:checkbox('boss-enabled'), boss:settingControl('boss-hotkey'),
+    lock:settingControl('lock-hotkey'), pause:checkbox('hotkey-media'),
+  },
+  browser: {
+    mobile:{read:() => $('mobile-mode').checked, write: value => {
+      $(value ? 'mobile-mode' : 'desktop-mode').checked = true;
+    }},
+    zoom:settingControl('default-zoom'), home:{read:readHome, write:showHome},
+    enabled:checkbox('proxy-enabled'), address:settingControl('proxy-address'),
+  },
+  appearance: {
+    dark:checkbox('dark-theme'), rounded:checkbox('rounded-corners'),
+    radius:settingControl('corner-radius','valueAsNumber'),
+    opacity:{read:() => $('appearance-opacity').valueAsNumber, write: value => {
+      $('appearance-opacity').value = value;
+      $('appearance-opacity').oninput();
+    }},
+    toolbar:{read:() => [...$('toolbar-choices').querySelectorAll('input:checked')].map(input => input.value),
+      write:selectToolbar},
+    icon:{read:() => ({name:document.querySelector('input[name="icon"]:checked')?.value,
+      path:customIcon, crop:croppedIcon}), write: value => setIcon(value.name, value.path, value.crop)},
+  },
+  ads: {
+    enabled:checkbox('ad-enabled'), rules:settingControl('ad-rules'), allow:settingControl('ad-allow'),
+  },
+};
+const savedSettings = {};
+let applyingSettings = false;
+function sameSetting(current, saved) {
+  return JSON.stringify(current) === JSON.stringify(saved);
+}
+function updateSettingPage(tab, values, keepEdits = true) {
+  const previous = savedSettings[tab];
+  if (keepEdits && !previous) return;
+  const next = {...previous, ...values};
+  for (const [key, control] of Object.entries(settingsFields[tab])) {
+    if (!(key in values)) continue;
+    const value = control.normalize ? control.normalize(values[key]) : values[key];
+    if (!keepEdits || sameSetting(control.read(), previous[key])) control.write(value);
+    next[key] = value;
   }
-  savedAppearanceOpacity = value;
+  savedSettings[tab] = next;
+  if (tab === 'hotkeys') {
+    const override = next.bossOverride || next.lockOverride ? '（含实例专用键）' : '';
+    $('active-hotkeys').textContent = '本实例显示 / 隐藏 ' + next.actualBoss + '，锁定 / 解锁 ' + next.actualLock + override;
+  }
+  if (tab === 'browser') {
+    if (values.currentZoom !== undefined &&
+        (!keepEdits || $('current-zoom').value === previous.currentZoom)) {
+      $('current-zoom').value = values.currentZoom;
+    }
+    browserStatus(next.pending ? '代理设置已保存，重启后生效。' : '修改代理后请重启浏览器。');
+  }
 }
-function applyWindow(settings) {
-  $('window-width').value = settings.width;
-  $('window-height').value = settings.height;
-  $('window-pinned').checked = settings.pinned;
-  $('window-clean').checked = settings.clean;
-  $('window-animation').checked = settings.animation;
+function showSavedSettings(snapshot) {
+  for (const tab of Object.keys(settingsFields)) {
+    const values = snapshot[tab];
+    if (tab === 'appearance') {
+      values.icon = {name:values.icon, path:values.customIcon, crop:null};
+    }
+    updateSettingPage(tab, values, false);
+  }
 }
-async function saveWindow(close = false) {
+async function loadSettings() {
+  setSettingsBusy(true);
+  try { showSavedSettings(await request('settings_get')); }
+  catch (error) { settingsStatus('settings-status', error.message, true); }
+  finally { setSettingsBusy(false); }
+}
+function setSettingsBusy(busy) {
+  applyingSettings = busy;
+  $('settings-close').disabled = busy;
+  $('settings-save-close').disabled = $('settings-apply').disabled = busy || !savedSettings.window;
+  for (const tab of Object.keys(settingsFields)) {
+    $(settingsTabs[tab].form).inert = busy || !savedSettings.window;
+  }
+}
+async function saveAllSettings(close = false) {
+  if (applyingSettings || !savedSettings.window) return false;
+  const changes = {};
+  for (const [tab, fields] of Object.entries(settingsFields)) {
+    const draft = {};
+    for (const [key, control] of Object.entries(fields)) {
+      const value = control.read();
+      if (!sameSetting(value, savedSettings[tab][key])) draft[key] = value;
+    }
+    if (Object.hasOwn(draft, 'icon')) {
+      const {name, path, crop} = draft.icon;
+      Object.assign(draft, {icon:name, customIcon:path, croppedIcon:crop});
+    }
+    if (Object.keys(draft).length) changes[tab] = draft;
+  }
+  setSettingsBusy(true);
   try {
-    applyWindow(await request('window_save', {
-      width:$('window-width').value, height:$('window-height').value, pinned:$('window-pinned').checked,
-      clean:$('window-clean').checked, animation:$('window-animation').checked,
-    }));
-    settingsStatus('window-status', '设置已保存。');
+    if (Object.keys(changes).length) showSavedSettings(await request('settings_save', changes));
+    settingsStatus('settings-status', '设置已保存。');
     if (close) await request('close_settings');
-  } catch (err) { settingsStatus('window-status', err.message, true); }
-}
-function applyHotkeys(settings, keepEdits = false) {
-  for (const [key, id, prop] of [['enabled','boss-enabled','checked'], ['boss','boss-hotkey','value'],
-      ['lock','lock-hotkey','value'], ['pause','hotkey-media','checked']]) {
-    if (!keepEdits || !savedHotkeys || $(id)[prop] === savedHotkeys[key]) $(id)[prop] = settings[key];
-  }
-  savedHotkeys = settings;
-  const override = settings.bossOverride || settings.lockOverride ? '（含实例专用键）' : '';
-  $('active-hotkeys').textContent = '本实例显示 / 隐藏 ' + settings.actualBoss + '，锁定 / 解锁 ' + settings.actualLock + override;
+    return true;
+  } catch (err) {
+    settingsStatus('settings-status', err.message, true);
+    return false;
+  } finally { setSettingsBusy(false); }
 }
 const settingsTabs = {
-  window: { title:'窗口设置', form:'window-settings', status:'window-status' },
-  hotkeys: { title:'快捷键', form:'hotkeys-settings', status:'hotkeys-status' },
+  window: { title:'窗口设置', form:'window-settings' },
+  hotkeys: { title:'快捷键', form:'hotkeys-settings' },
   about: { title:'关于', form:'about-settings', status:'about-status' },
   scripts: { title:'用户脚本' },
-  browser: { title:'浏览器设置', form:'browser-settings', status:'proxy-status' },
-  appearance: { title:'外观设置', form:'appearance-settings', status:'appearance-status' },
-  ads: { title:'广告拦截', form:'ad-settings', status:'ad-status' },
+  browser: { title:'浏览器设置', form:'browser-settings' },
+  appearance: { title:'外观设置', form:'appearance-settings' },
+  ads: { title:'广告拦截', form:'ad-settings' },
 };
 async function showSettingsTab(name, focusIcon = false) {
   const current = settingsTabs[name];
@@ -935,74 +968,64 @@ async function showSettingsTab(name, focusIcon = false) {
   }
   $('heading').textContent = current.title;
   for (const id of ['toolbar', 'rows', 'status']) $(id).hidden = name !== 'scripts';
-  if (!current.form) return;
-  settingsStatus(current.status, '');
-  try {
-    if (name === 'browser') applyBrowserSettings(await request('browser_get'));
-    if (name === 'appearance') {
-      applyAppearance(await request('appearance_get'));
-      if (focusIcon) $('icon-settings').scrollIntoView({block:'center'});
-    }
-    if (name === 'window') applyWindow(await request('window_get'));
-    if (name === 'hotkeys') applyHotkeys(await request('hotkeys_get'));
-    if (name === 'about') $('about-version').textContent = (await request('about')).version;
-    if (name === 'ads') {
-      const data = await request('ad_get');
-      $('ad-enabled').checked = data.enabled;
-      $('ad-rules').value = data.rules;
-      $('ad-allow').value = data.allow;
-    }
-  } catch (err) {
-    settingsStatus(current.status, err.message, true);
-  }
-}
-async function saveSettings(op, args, statusId) {
-  try {
-    await request(op, args);
-    settingsStatus(statusId, '设置已保存。');
-  } catch (err) {
-    settingsStatus(statusId, err.message, true);
-  }
-}
-async function saveBrowserSettings() {
-  try {
-    applyBrowserSettings(await request('browser_save', {
-      mobile:$('mobile-mode').checked, zoom:$('default-zoom').value,
-      home:$('home-choice').value === 'start' ? 'https://traychrome.invalid/' :
-        $('home-choice').value === 'blank' ? 'traychrome:blank' : $('home-url').value,
-      enabled:$('proxy-enabled').checked, address:$('proxy-address').value,
-    }), true);
-    return true;
-  } catch (err) {
-    browserStatus(err.message, true);
-    return false;
+  document.querySelector('main').scrollTop = 0;
+  if (name === 'appearance' && focusIcon) $('icon-settings').scrollIntoView({block:'center'});
+  if (name === 'about' && !$('about-version').textContent) {
+    try { $('about-version').textContent = (await request('about')).version; }
+    catch (err) { settingsStatus('about-status', err.message, true); }
   }
 }
 function groupManager() {
   $('heading').textContent = 'App 组管理';
   const choices = select('选择 App 组', []); choices.className='grow';
-  let group = '', entries = [], running = [], local = 0;
+  let group = '', entries = [], running = [], unavailable = [], local = 0, loading = false;
+  const icons = new Map();
+  function showIcon(img, icon) {
+    const path = icon || '';
+    if (icons.size >= 32) icons.clear();
+    if (!icons.has(path)) {
+      icons.set(path, request('icon_preview', {icon:path}).catch(() =>
+        path ? request('icon_preview').catch(() => '') : ''));
+    }
+    icons.get(path).then(src => {
+      if (img.dataset.icon === path && src) img.src = src;
+    });
+    img.dataset.icon = path;
+  }
+  function previewIcon(icon) {
+    const img = node('img', undefined, 'group-icon');
+    img.alt = '';
+    showIcon(img, icon);
+    return img;
+  }
   async function load(selectedGroup = group) {
     const ticket = ++generation;
-    const list = await request('list');
-    if (ticket !== generation) return;
-    group = list.some(item => item.id === selectedGroup) ? selectedGroup : '';
-    choices.replaceChildren(new Option('● 当前运行中',''),
-      ...list.map(item => new Option(item.name,item.id)),new Option('＋ 新建组…','@create'));
-    choices.value = group;
-    const selection = group;
-    loadButton.disabled = !selection;
-    if (selection) {
-      const data = await request('get',{id:selection});
+    loading = loadButton.disabled = captureButton.disabled = true;
+    try {
+      const list = await request('list');
       if (ticket !== generation) return;
-      entries = data;
-    } else {
-      const data = await request('current');
+      const selection = list.some(item => item.id === selectedGroup) ? selectedGroup : '';
+      const data = selection ? await request('get',{id:selection}) : await request('current');
       if (ticket !== generation) return;
-      running=data.rows; local=data.local;
+      if (group !== selection) selected = '';
+      group = selection;
+      choices.replaceChildren(new Option('● 当前运行中',''),
+        ...list.map(item => new Option(item.name,item.id)),new Option('＋ 新建组…','@create'));
+      choices.value = group;
+      if (group) entries = data;
+      else ({rows:running, local, unavailable} = data);
+      render();
+    } finally {
+      if (ticket === generation) {
+        choices.value = group;
+        loading = captureButton.disabled = false;
+        loadButton.disabled = !group;
+      }
     }
-    render();
   }
+  actions.refreshRunning = () => {
+    if (!group && !loading && !$('dialog').open && $('context').hidden) return load('');
+  };
   function newGroup() {
     const name = input('text','组名'); name.required=true;
     editDialog('新建 App 组',[field('组名',name)],async () => {
@@ -1023,9 +1046,14 @@ function groupManager() {
       hotkey.value = [event.ctrlKey && 'Ctrl',event.altKey && 'Alt',event.shiftKey && 'Shift',event.metaKey && 'Win',event.key.toUpperCase()].filter(Boolean).join('+');
     };
     const icon = input('text','图标文件',original.icon || '');
+    const preview = previewIcon(icon.value);
+    icon.onchange = () => showIcon(preview, icon.value.trim());
     const picker = node('div',undefined,'bar'); icon.className='grow';
-    picker.append(icon,button('选择图标…',async () => {
-      const file=await request('pick_icon'); if(file) icon.value=file;
+    picker.append(preview,icon,button('更换图标…',async () => {
+      try {
+        const file=await request('pick_icon');
+        if (file) { icon.value=file; icon.onchange(); }
+      } catch (err) { $('dialog-error').textContent = err.message; }
     }));
     const clean=input('checkbox','极简模式'); clean.checked=!!original.clean;
     editDialog(pid ? '编辑运行中的 App' : (index >= 0 ? '编辑 App' : '添加 App'),[
@@ -1037,7 +1065,7 @@ function groupManager() {
       if (!url) throw new Error('请至少填写一个网址');
       const entry={...original,url,tabs,name:name.value.trim(),width:Number(width.value),height:Number(height.value),
         hotkey:hotkey.value.trim(),icon:icon.value.trim(),clean:clean.checked};
-      if (pid) { await request('apply_instance',{pid,entry}); setTimeout(() => run(() => load()),450); }
+      if (pid) { await request('apply_instance',{pid,entry}); await load(); }
       else if (!group) { await request('launch_new',{entry}); await load(); }
       else {
         const next = entries.slice();
@@ -1045,6 +1073,16 @@ function groupManager() {
         await changeGroup(next);
       }
     }, pid ? '应用' : '保存');
+  }
+  async function changeIcon(entry, index, pid) {
+    const file = await request('pick_icon');
+    if (!file) return;
+    if (pid) {
+      await request('change_instance_icon',{pid,icon:file});
+      await load();
+    } else {
+      await changeGroup(entries.map((item,i) => i === index ? {...entry,icon:file} : item));
+    }
   }
   function remove(index) { return changeGroup(entries.filter((_,i) => i !== index)); }
   function render() {
@@ -1054,16 +1092,16 @@ function groupManager() {
       const entry=group ? data : data.entry, row=node('div',undefined,'row');
       const urls=[entry.url,...(entry.tabs || [])].filter(Boolean);
       const name=entry.name || urls[0] || '起始页';
-      row.append(wrap(name,urls.join('；')),node('small',entry.hotkey || ''));
+      row.append(previewIcon(entry.icon),wrap(name,urls.join('；')),node('small',entry.hotkey || ''));
       row.title=urls.join('\n');
       let commands;
       if (group) {
-        commands=[['编辑',() => entryEditor(entry,index)],
+        commands=[['编辑',() => entryEditor(entry,index)], ['更换图标…',() => changeIcon(entry,index)],
           ['启动',() => request('launch_entry',{id:group,index}).then(() => status('App 已启动到托盘'))],
           ['删除',() => remove(index)]];
       } else {
         row.append(node('small', data.pid === local ? '本实例' : 'PID '+data.pid));
-        commands=[['编辑',() => entryEditor(entry,index,data.pid)],
+        commands=[['编辑',() => entryEditor(entry,index,data.pid)], ['更换图标…',() => changeIcon(entry,index,data.pid)],
           ['显示窗口',() => request('show_instance',{pid:data.pid})],
           ['关闭实例',async () => { await request('close_instance',{pid:data.pid}); setTimeout(() => run(() => load()),450); }]];
       }
@@ -1071,9 +1109,14 @@ function groupManager() {
       rows.append(row);
     });
     if (!source.length) empty(group ? '组内没有 App，点击「添加 App」开始' : '没有可读取的实例');
-    status(source.length + ' 个 App');
+    captureButton.textContent = group ? '把所有已开 App 保存成组' : '保存全部为新组…';
+    status(source.length + ' 个 App' + (!group && unavailable.length ?
+      ' · 无法读取实例 ' + unavailable.join('、') : ''));
   }
-  choices.onchange=() => choices.value === '@create' ? newGroup() : run(() => load(choices.value));
+  choices.onchange=() => {
+    if (choices.value === '@create') { choices.value = group; newGroup(); }
+    else run(() => load(choices.value));
+  };
   const loadButton=button('加载组',async () => {
     loadButton.disabled=true;
     status('正在启动 App 组…');
@@ -1089,22 +1132,23 @@ function groupManager() {
   rows.oncontextmenu=event => { event.preventDefault(); context(event,[['添加 App',() => entryEditor()]]); };
   toolbar.append(choices,loadButton);
   tools.hidden=false;
-  tools.append(button('添加 App', () => entryEditor()),button('刷新', () => load()),
-  button('保存全部为新组…', () => {
+  const captureButton = button('保存全部为新组…', () => {
+    if (group) {
+      const id = group, expected = entries;
+      editDialog('保存 App 组',[node('p','用当前所有运行实例覆盖所选组？包括隐藏到托盘的实例。')],async () => {
+        await request('capture',{id,expected});
+        await load(id);
+      },'覆盖');
+      return;
+    }
     const name=input('text','新组名称'); name.required=true;
     editDialog('保存当前全部 App',[field('组名',name)],async () => {
-      const snapshot=await request('current');
-      const hotkeys=new Set();
-      const copies=snapshot.rows.map(({entry}) => {
-        const shortcut=(entry.hotkey || '').replace(/\s/g,'').toUpperCase();
-        const duplicate=shortcut && hotkeys.has(shortcut);
-        if (shortcut) hotkeys.add(shortcut);
-        return {...entry,hotkey:duplicate ? '' : entry.hotkey};
-      });
-      const groupResult=await request('create',{name:name.value,entries:copies});
-      await load(groupResult.id || groupResult);
+      const result=await request('capture',{name:name.value});
+      await load(result.id);
     });
-  }),button('更多', () => {}));
+  });
+  tools.append(button('添加 App', () => entryEditor()),button('刷新', () => load()),
+    captureButton, button('更多', () => {}));
   tools.lastChild.onclick=event => context({clientX:event.currentTarget.getBoundingClientRect().left,clientY:event.currentTarget.getBoundingClientRect().bottom},[
     ['导入组文件',async () => {
       const source=await request('read_group_file');
