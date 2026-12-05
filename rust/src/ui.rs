@@ -47,6 +47,9 @@ pub(super) struct Toolbar {
     pub slider: HWND,
     pub slider_label: HWND,
     pub more: HWND,
+    pub bookmarks: HWND,
+    history: HWND,
+    settings: HWND,
     drag: HWND,
     find: HWND,
     hide: HWND,
@@ -95,6 +98,9 @@ impl Toolbar {
             )?,
             add: button(w!("新建标签页"), NEW)?,
             more: button(w!("更多"), MORE)?,
+            bookmarks: button(w!("收藏夹"), BOOKMARKS)?,
+            history: button(w!("历史记录"), HISTORY)?,
+            settings: button(w!("设置"), SETTINGS)?,
             drag: button(w!("拖动窗口"), DRAG)?,
             find: button(w!("页内查找"), FIND)?,
             hide: button(w!("收起到托盘"), HIDE)?,
@@ -164,6 +170,9 @@ impl Toolbar {
             (self.pin, w!("窗口置顶")),
             (self.opacity, w!("窗口不透明度")),
             (self.more, w!("更多")),
+            (self.bookmarks, w!("收藏夹")),
+            (self.history, w!("历史记录 (Ctrl+H)")),
+            (self.settings, w!("设置 (Ctrl+Shift+,)")),
             (self.bottom_drag, w!("拖动窗口")),
         ] {
             let tool = TTTOOLINFOW {
@@ -226,19 +235,54 @@ impl Toolbar {
             (self.back, edge, bands.bottom_top, row, row),
             (self.forward, edge + row, bands.bottom_top, row, row),
             (self.reload, edge + 2 * row, bands.bottom_top, row, row),
-            (self.pin, edge + 3 * row, bands.bottom_top, row, row),
-            (
-                self.opacity,
-                edge + 4 * row,
-                bands.bottom_top,
-                row * 3 / 2,
-                row,
-            ),
-            (self.more, edge + row * 11 / 2, bands.bottom_top, row, row),
-            (self.bottom_drag, right - row, bands.bottom_top, row, row),
+            (self.bookmarks, edge + 3 * row, bands.bottom_top, row, row),
+            (self.history, edge + 4 * row, bands.bottom_top, row, row),
         ] {
             place(button, !clean, x, y, w, h);
         }
+        let full = width >= 2 * edge + row * 19 / 2;
+        let drag = width >= 2 * edge + row * 21 / 2;
+        place(
+            self.pin,
+            !clean && full,
+            edge + 5 * row,
+            bands.bottom_top,
+            row,
+            row,
+        );
+        place(
+            self.opacity,
+            !clean && full,
+            edge + 6 * row,
+            bands.bottom_top,
+            row * 3 / 2,
+            row,
+        );
+        let settings_x = edge + if full { row * 15 / 2 } else { row * 5 };
+        place(
+            self.settings,
+            !clean,
+            settings_x,
+            bands.bottom_top,
+            row,
+            row,
+        );
+        place(
+            self.more,
+            !clean,
+            settings_x + row,
+            bands.bottom_top,
+            row,
+            row,
+        );
+        place(
+            self.bottom_drag,
+            !clean && drag,
+            right - row,
+            bands.bottom_top,
+            row,
+            row,
+        );
         let label_width = 3 * row;
         place(
             self.slider_label,
@@ -487,6 +531,9 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
         RELOAD => (0xe72c, "⟳"),
         PIN => (0xe718, "↑"),
         MORE => (0xe712, "…"),
+        BOOKMARKS => (0xe734, "★"),
+        HISTORY => (0xe81c, "◷"),
+        SETTINGS => (0xe713, "⚙"),
         _ => (0, ""),
     };
     let mut buffer = [0u16; 128];

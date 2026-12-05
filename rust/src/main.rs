@@ -1,10 +1,20 @@
 #![windows_subsystem = "windows"]
 
+mod bookmarks;
 mod browser;
+mod data;
+mod groups;
+mod history;
+mod instances;
+mod library;
+mod manager;
 mod state;
 mod ui;
+mod userscripts;
 
 use browser::Tab;
+use manager::Panel;
+use serde_json::{json, Value};
 use state::{State, Store};
 use std::{cell::RefCell, os::windows::ffi::OsStrExt};
 use std::{fs::File, path::PathBuf};
@@ -29,6 +39,12 @@ const TAB_DETAILS: u32 = WM_APP + 3;
 const TAB_POPUP: u32 = WM_APP + 4;
 const MORE_MENU: u32 = WM_APP + 5;
 const TAB_MENU: u32 = WM_APP + 6;
+const OPEN_PANEL: u32 = WM_APP + 7;
+const BOOKMARK_MENU: u32 = WM_APP + 8;
+const MANAGER_REPLY: u32 = WM_APP + 9;
+const INSTANCE_UPDATE: u32 = WM_APP + 10;
+const SCRIPT_INSTALL: u32 = WM_APP + 11;
+const SCRIPTS_CHANGED: u32 = WM_APP + 12;
 const LOCK: usize = 1;
 const BOSS: usize = 2;
 const EXIT: usize = 3;
@@ -52,12 +68,20 @@ const DRAG: usize = 20;
 const PIN: usize = 21;
 const SLIDER: usize = 22;
 const END_PREVIEW: usize = 23;
+const BOOKMARKS: usize = 24;
+const HISTORY: usize = 25;
+const SETTINGS: usize = 26;
+const BOOKMARK_MANAGER: usize = 27;
+const GROUP_MANAGER: usize = 28;
+const ADD_BOOKMARK: usize = 29;
+const SHOW_INSTANCE: usize = 30;
 const TAB_BUTTON: usize = 100;
 const MIN_WIDTH: i32 = 280;
 const MIN_HEIGHT: i32 = 220;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static SCRIPT_INSTALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static POPUPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -84,6 +108,15 @@ struct App {
     normal_bounds: Option<[i32; 4]>,
     closed_tabs: Vec<String>,
     tab_drag: Option<(usize, i32)>,
+    data_root: PathBuf,
+    boss_key: Option<Hotkey>,
+    lock_key: Option<Hotkey>,
+    group_switch: bool,
+    group_ready: Option<PathBuf>,
+    startup_tabs: usize,
+    icon_path: Option<PathBuf>,
+    custom_icon: Option<HICON>,
+    _script_watch: Option<userscripts::Watch>,
 }
 
 struct Launch {
@@ -99,9 +132,13 @@ struct Launch {
     session_lock: Option<File>,
     boss_key: Option<Hotkey>,
     lock_key: Option<Hotkey>,
+    data_root: PathBuf,
+    disable_boss: bool,
+    group_ready: Option<PathBuf>,
+    icon_path: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Hotkey(HOT_KEY_MODIFIERS, u32);
 
 fn main() {
@@ -117,6 +154,13 @@ unsafe fn run() -> Result<()> {
     let mut clean = None;
     let mut boss_key = None;
     let mut lock_key = None;
+    let mut disable_boss = false;
+    let mut group_ready = None;
+    let mut launch_group = None;
+    let mut directory_override = None;
+    let mut icon_path = None;
+    let mut group_size = None;
+    let mut group_position = None;
     let mut position = None;
     let mut size = None;
     let mut args = std::env::args().skip(1);
@@ -145,6 +189,15 @@ unsafe fn run() -> Result<()> {
             "--open" => visible = true,
             "--clean" => clean = Some(true),
             "--unclean" => clean = Some(false),
+            "--no-instance-hotkey" => disable_boss = true,
+            "--group-ready" => group_ready = args.next().map(PathBuf::from),
+            "--data-directory" => directory_override = args.next().map(PathBuf::from),
+            "--launch-app-group" => launch_group = args.next(),
+            "--icon" => icon_path = args.next().map(PathBuf::from),
+            "--group-size" => group_size = args.next().and_then(|value| parse_pair(&value, 'x')),
+            "--group-position" => {
+                group_position = args.next().and_then(|value| parse_pair(&value, ','))
+            }
             "--instance-hotkey" | "--lock-hotkey" => {
                 let hotkey = args
                     .next()
@@ -172,9 +225,15 @@ unsafe fn run() -> Result<()> {
         .or_else(|| std::env::var_os("TEMP"))
         .ok_or_else(|| Error::new(E_FAIL, "No local directory for TrayChrome"))?;
     let directory = PathBuf::from(local).join("TrayChromeRustPrototype");
-    let store = Store::new(
-        std::env::var_os("TRAYCHROME_STATE_DIR").map_or_else(|| directory.clone(), PathBuf::from),
-    );
+    let data_root = directory_override
+        .or_else(|| std::env::var_os("TRAYCHROME_STATE_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| directory.clone());
+    if let Some(id) = launch_group {
+        return std::env::current_exe()
+            .and_then(|exe| groups::launch(&data_root, &id, &exe))
+            .map_err(|err| Error::new(E_FAIL, err.to_string()));
+    }
+    let store = Store::new(data_root.clone());
     let restore = url.is_none() && extra_tabs.is_empty();
     let session_lock = if restore {
         match store.lock() {
@@ -199,12 +258,36 @@ unsafe fn run() -> Result<()> {
         targets.extend(extra_tabs);
         (targets, 0)
     };
-    let saved_rect = saved.bounds.and_then(on_screen_bounds);
+    let saved_rect = if group_ready.is_some() {
+        None
+    } else {
+        saved.bounds.and_then(on_screen_bounds)
+    };
     let position = position.or_else(|| saved_rect.map(|rect| (rect.left, rect.top)));
-    let (work, dpi) = startup_screen(position);
+    let (work, dpi) = startup_screen(position.or(group_position));
     let size = size
+        .or_else(|| {
+            group_size.map(|(width, height)| {
+                (
+                    width.clamp(MIN_WIDTH, 3840) * dpi / 96,
+                    height.clamp(MIN_HEIGHT, 3840) * dpi / 96,
+                )
+            })
+        })
         .or_else(|| saved_rect.map(|rect| (rect.right - rect.left, rect.bottom - rect.top)))
         .unwrap_or((360 * dpi / 96, 640 * dpi / 96));
+    let position = position.or_else(|| {
+        let (left, top) = group_position?;
+        let left = left.saturating_mul(dpi) / 96;
+        let top = top.saturating_mul(dpi) / 96;
+        on_screen_bounds([
+            left,
+            top,
+            left.saturating_add(size.0),
+            top.saturating_add(size.1),
+        ])
+        .map(|rect| (rect.left, rect.top))
+    });
     let margin = 20 * dpi / 96;
     let position = position.unwrap_or_else(|| {
         (
@@ -228,9 +311,17 @@ unsafe fn run() -> Result<()> {
             session_lock,
             boss_key,
             lock_key,
+            data_root,
+            disable_boss,
+            group_ready: group_ready.clone(),
+            icon_path,
         },
     );
+    manager::close_all();
     APP.with(|state| state.borrow_mut().take());
+    if let (Some(marker), Err(error)) = (group_ready, &outcome) {
+        let _ = std::fs::write(marker.with_extension("error"), error.to_string());
+    }
     CoUninitialize();
     outcome
 }
@@ -249,9 +340,21 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         session_lock,
         boss_key,
         lock_key,
+        data_root,
+        disable_boss,
+        group_ready,
+        icon_path,
     } = launch;
     let opacity = saved.opacity;
-    let icon = LoadIconW(None, IDI_APPLICATION)?;
+    let custom_icon = icon_path
+        .as_deref()
+        .map(groups::load_icon)
+        .transpose()
+        .map_err(|err| Error::new(E_FAIL, err.to_string()))?;
+    let icon = match custom_icon {
+        Some(icon) => icon,
+        None => LoadIconW(None, IDI_APPLICATION)?,
+    };
     if RegisterClassW(&WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
@@ -290,28 +393,35 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     let toolbar = Toolbar::create(hwnd, instance)?;
     SetWindowTextW(toolbar.opacity, &HSTRING::from(format!("{opacity}%")))?;
     let fallback = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
-    let boss_registered = register_hotkey(
-        hwnd,
-        BOSS,
-        boss_key,
-        Hotkey(MOD_ALT, u32::from(b'X')),
-        Hotkey(fallback, u32::from(b'B')),
-    );
-    let lock_registered = register_hotkey(
+    let boss_key = if disable_boss {
+        None
+    } else {
+        register_hotkey(
+            hwnd,
+            BOSS,
+            boss_key,
+            Hotkey(MOD_ALT, u32::from(b'X')),
+            Hotkey(fallback, u32::from(b'B')),
+        )
+    };
+    let lock_key = register_hotkey(
         hwnd,
         LOCK,
         lock_key,
         Hotkey(MOD_CONTROL | MOD_ALT, u32::from(b'L')),
         Hotkey(fallback, u32::from(b'L')),
     );
-    let tip = if boss_registered && lock_registered {
+    let tip = if (disable_boss || boss_key.is_some()) && lock_key.is_some() {
         "TrayChrome"
     } else {
         "TrayChrome · 有快捷键被占用，请用托盘菜单"
     };
     let title: Vec<_> = tip.encode_utf16().collect();
     tray.szTip[..title.len()].copy_from_slice(&title);
-    let _ = Shell_NotifyIconW(NIM_ADD, &tray);
+    if !Shell_NotifyIconW(NIM_ADD, &tray).as_bool() && group_ready.is_some() {
+        return Err(Error::new(E_FAIL, "无法创建托盘图标"));
+    }
+    let script_watch = userscripts::watch(&data_root, hwnd, SCRIPTS_CHANGED).ok();
     APP.with(|state| {
         *state.borrow_mut() = Some(App {
             hwnd,
@@ -336,6 +446,15 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             normal_bounds: None,
             closed_tabs: Vec::new(),
             tab_drag: None,
+            data_root,
+            boss_key,
+            lock_key,
+            group_switch: false,
+            group_ready,
+            startup_tabs: targets.len(),
+            icon_path,
+            custom_icon,
+            _script_watch: script_watch,
         });
     });
     if visible {
@@ -348,6 +467,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     });
     let profile: Vec<u16> = profile.as_os_str().encode_wide().chain(Some(0)).collect();
     browser::begin(hwnd, PCWSTR(profile.as_ptr()), targets, active)?;
+    instances::schedule(hwnd);
 
     let mut message = MSG::default();
     loop {
@@ -431,20 +551,23 @@ impl Hotkey {
     }
 }
 
+unsafe fn bind_hotkey(hwnd: HWND, action: usize, Hotkey(mods, key): Hotkey) -> bool {
+    RegisterHotKey(Some(hwnd), action as i32, mods | MOD_NOREPEAT, key).is_ok()
+}
+
 unsafe fn register_hotkey(
     hwnd: HWND,
     action: usize,
     requested: Option<Hotkey>,
     primary: Hotkey,
     fallback: Hotkey,
-) -> bool {
-    let register = |Hotkey(mods, key)| {
-        RegisterHotKey(Some(hwnd), action as i32, mods | MOD_NOREPEAT, key).is_ok()
-    };
+) -> Option<Hotkey> {
     if let Some(shortcut) = requested {
-        register(shortcut)
+        bind_hotkey(hwnd, action, shortcut).then_some(shortcut)
     } else {
-        register(primary) || register(fallback)
+        [primary, fallback]
+            .into_iter()
+            .find(|key| bind_hotkey(hwnd, action, *key))
     }
 }
 
@@ -485,6 +608,26 @@ unsafe extern "system" fn window_proc(
             }
         }),
         MORE_MENU => more_menu(hwnd),
+        BOOKMARK_MENU => library::bookmark_menu(hwnd),
+        MANAGER_REPLY => manager::dispatch_replies(),
+        INSTANCE_UPDATE => mutate(|app| instances::apply(app)),
+        SCRIPTS_CHANGED => mutate(|app| app.refresh_user_scripts()),
+        WM_TIMER if instances::timer(hwnd, wparam.0) => {}
+        SCRIPT_INSTALL => {
+            let url = SCRIPT_INSTALLS.with(|queue| queue.borrow_mut().pop());
+            if let Some(url) = url {
+                manager::open(Panel::Settings, Some(url));
+            }
+        }
+        OPEN_PANEL => manager::open(
+            match wparam.0 {
+                BOOKMARK_MANAGER => Panel::Bookmarks,
+                HISTORY => Panel::History,
+                GROUP_MANAGER => Panel::Groups,
+                _ => Panel::Settings,
+            },
+            None,
+        ),
         TAB_MENU => browser::tab_menu(hwnd, wparam.0),
         WM_COMMAND => {
             if wparam.0 >> 16 == 0 {
@@ -492,7 +635,10 @@ unsafe extern "system" fn window_proc(
             }
         }
         ACTION | WM_HOTKEY => mutate(|app| app.action(wparam.0)),
-        TAB_DETAILS => mutate(|app| app.refresh_tab(wparam.0, false)),
+        TAB_DETAILS => mutate(|app| {
+            app.refresh_tab(wparam.0, false);
+            instances::schedule(app.hwnd);
+        }),
         TAB_POPUP => {
             let urls = POPUPS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
             mutate(|app| {
@@ -505,10 +651,12 @@ unsafe extern "system" fn window_proc(
             ui::shape(app.hwnd);
             app.layout();
             app.remember_bounds();
+            instances::schedule(app.hwnd);
         }),
         WM_MOVE => mutate(|app| {
             app.on_move();
             app.remember_bounds();
+            instances::schedule(app.hwnd);
         }),
         WM_DPICHANGED => {
             let area = &*(lparam.0 as *const RECT);
@@ -543,29 +691,7 @@ unsafe extern "system" fn window_proc(
 }
 
 unsafe fn tray_menu(hwnd: HWND) {
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOW, w!("显示 / 收起窗口"));
-    let _ = AppendMenuW(menu, MF_STRING, LOCK, w!("锁定 / 解锁窗口"));
-    let _ = AppendMenuW(menu, MF_STRING, CLEAN, w!("切换极简模式  Ctrl+Shift+B"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("退出"));
-    let mut point = POINT::default();
-    let _ = GetCursorPos(&mut point);
-    let _ = SetForegroundWindow(hwnd);
-    let picked = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-        point.x,
-        point.y,
-        Some(0),
-        hwnd,
-        None,
-    );
-    let _ = DestroyMenu(menu);
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-    if picked.0 > 0 {
-        mutate(|app| app.action(picked.0 as usize));
-    }
+    library::tray_menu(hwnd);
 }
 
 unsafe fn more_menu(hwnd: HWND) {
@@ -581,6 +707,10 @@ unsafe fn more_menu(hwnd: HWND) {
     let _ = GetWindowRect(button, &mut area);
     let Ok(menu) = CreatePopupMenu() else { return };
     for (command, label, checked) in [
+        (BOOKMARKS, w!("收藏夹"), false),
+        (HISTORY, w!("历史记录"), false),
+        (SETTINGS, w!("设置  Ctrl+Shift+,"), false),
+        (GROUP_MANAGER, w!("App 组管理"), false),
         (PIN, w!("窗口置顶"), pinned),
         (CLEAN, w!("极简模式  Ctrl+Shift+B"), clean),
         (OPACITY, w!("窗口不透明度"), false),
@@ -622,6 +752,14 @@ impl App {
                 let _ = DestroyWindow(self.hwnd);
             }
             LOCK => self.toggle_lock(),
+            SHOW_INSTANCE => self.show(),
+            BOOKMARKS => {
+                let _ = PostMessageW(Some(self.hwnd), BOOKMARK_MENU, WPARAM(0), LPARAM(0));
+            }
+            BOOKMARK_MANAGER | HISTORY | SETTINGS | GROUP_MANAGER => {
+                let _ = PostMessageW(Some(self.hwnd), OPEN_PANEL, WPARAM(action), LPARAM(0));
+            }
+            ADD_BOOKMARK => self.bookmark_current(),
             BOSS | TRAY_SHOW => {
                 if self.visible && !IsIconic(self.hwnd).as_bool() {
                     self.hide(action == BOSS);
@@ -676,6 +814,7 @@ impl App {
         let _ = ReleaseCapture();
         self.opacity_preview = None;
         self.visible = false;
+        instances::schedule(self.hwnd);
         self.boss_hidden = boss;
         if boss {
             self.mute_tabs(true);
@@ -686,6 +825,7 @@ impl App {
 
     unsafe fn show(&mut self) {
         self.visible = true;
+        instances::schedule(self.hwnd);
         self.boss_hidden = false;
         let _ = ShowWindow(
             self.hwnd,
@@ -805,7 +945,11 @@ impl App {
     }
 
     unsafe fn shutdown(&mut self) {
+        instances::remove(&self.data_root);
         let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray);
+        if let Some(icon) = self.custom_icon.take() {
+            let _ = DestroyIcon(icon);
+        }
         let _ = UnregisterHotKey(Some(self.hwnd), BOSS as i32);
         let _ = UnregisterHotKey(Some(self.hwnd), LOCK as i32);
         for tab in self.tabs.drain(..) {
@@ -892,6 +1036,10 @@ unsafe fn shortcut(key: u32) -> Option<usize> {
         (true, false, _, 0x4c) => Some(ADDRESS),
         (true, false, true, 0x42) => Some(CLEAN),
         (true, false, false, 0x46) => Some(FIND),
+        (true, false, true, 0x4f) => Some(BOOKMARK_MANAGER),
+        (true, false, true, 0xbc) => Some(SETTINGS),
+        (true, false, false, 0x48) => Some(HISTORY),
+        (true, false, false, 0x44) => Some(ADD_BOOKMARK),
         (true, false, false, 0x54) => Some(NEW),
         (true, false, true, 0x54) => Some(REOPEN),
         (true, false, false, 0x57) => Some(CLOSE),

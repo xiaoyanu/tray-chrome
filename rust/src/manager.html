@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="zh-CN" data-panel="__TRAYCHROME_PANEL__">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>TrayChrome</title>
+<style>
+:root { color-scheme:dark; font:14px "Segoe UI","Microsoft YaHei UI",sans-serif; background:#2d2d30; color:#f3f3f3 }
+* { box-sizing:border-box }
+body { margin:0; min-width:320px }
+nav { display:flex; padding:10px 16px 0; gap:5px; border-bottom:1px solid #505054 }
+nav button { background:transparent; border-color:transparent; border-radius:4px 4px 0 0 }
+nav .chosen { background:#414145; border-color:#54545a }
+main { display:flex; flex-direction:column; min-height:calc(100vh - 1px); padding:12px 16px; gap:8px }
+nav:not([hidden])+main { min-height:calc(100vh - 44px) }
+h1 { font-size:17px; font-weight:600; margin:0 0 3px }
+h2 { font-size:16px; margin:0 }
+.bar { display:flex; flex-wrap:wrap; gap:7px; align-items:center }
+.bar .grow { flex:1; min-width:120px }
+button, input, select, textarea { font:inherit; min-height:31px; border-radius:4px; border:1px solid #5a5a60; padding:5px 9px; color:inherit; background:#3c3c40 }
+button { cursor:pointer }
+button:hover { background:#4b4b50 }
+:focus-visible { outline:2px solid #7db8f0; outline-offset:1px }
+.primary { background:#286642; border-color:#43845d }
+.primary:hover { background:#337a52 }
+button[disabled] { opacity:.5; cursor:default }
+label { display:grid; gap:3px }
+input[type=checkbox] { width:16px; min-height:0; accent-color:#64aeea }
+#rows { flex:1; min-height:150px; border:1px solid #55555a; background:#252528; border-radius:4px; overflow:auto }
+.row, summary { display:flex; align-items:center; gap:8px; min-height:36px; padding:5px 9px; cursor:default; border-bottom:1px solid #3b3b3e }
+.row:hover, summary:hover { background:#36363b }
+.selected { background:#344b63!important }
+.row .grow, .line { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.row small { color:#c2c2c7; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.details { min-width:0; flex:1; display:grid; gap:2px }
+details > div { margin-left:19px }
+summary::before { content:"▸" }
+details[open] > summary::before { content:"▾" }
+hgroup { margin:0; display:grid; gap:0 }
+#status { color:#c0c0c8; min-height:18px }
+#status.error { color:#ffb3ad }
+.empty { padding:24px; color:#c1c1c8; text-align:center }
+dialog { background:#2e2e31; color:#f3f3f3; padding:16px; border:1px solid #5c5c61; border-radius:8px; width:min(650px,calc(100% - 25px)) }
+dialog::backdrop { background:#0008 }
+dialog form { display:grid; gap:10px }
+dialog textarea { min-height:115px; resize:vertical }
+dialog textarea.code { font-family:Consolas,monospace; min-height:min(44vh,390px); white-space:pre; overflow:auto }
+dialog .actions { display:flex; justify-content:flex-end; gap:6px }
+dialog #dialog-error { color:#ffb3ad; min-height:18px }
+pre { margin:0; color:#ccc; white-space:pre-wrap; max-height:160px; overflow:auto }
+#context { position:fixed; z-index:4; padding:4px; border:1px solid #616167; border-radius:4px; background:#37373c; box-shadow:0 4px 15px #0008 }
+#context button { display:block; width:100%; text-align:left; border:0; background:transparent }
+#context button:hover, #context button:focus { background:#505058 }
+[hidden] { display:none!important }
+</style>
+<nav id="nav" hidden aria-label="设置">
+ <button data-feature="bookmarks">收藏夹</button>
+ <button class="chosen" aria-current="page">脚本</button>
+ <button data-feature="groups">App 组</button>
+</nav>
+<main>
+ <h1 id="heading"></h1>
+ <div class="bar" id="toolbar"></div>
+ <div class="bar" id="tools" hidden></div>
+ <div id="rows" tabindex="0"></div>
+ <div id="status" role="status"></div>
+</main>
+<div id="context" role="menu" hidden></div>
+<dialog id="dialog"><form id="edit"></form></dialog>
+<script>
+const panel = document.documentElement.dataset.panel;
+const $ = id => document.getElementById(id);
+const rows = $('rows'), toolbar = $('toolbar'), tools = $('tools');
+const pending = new Map();
+let serial = 0, selected = '', generation = 0, actions = {}, saveEditor;
+function request(op, args = {}) {
+  const id = ++serial;
+  return new Promise((resolve, reject) => {
+    pending.set(id, {resolve, reject});
+    chrome.webview.postMessage({id, op, args});
+  });
+}
+chrome.webview.addEventListener('message', ({data}) => {
+  if (data.event === 'script_install' && panel === 'scripts') {
+    run(() => installScript(data.url));
+    return;
+  }
+  const call = pending.get(data.id);
+  if (!call) return;
+  pending.delete(data.id);
+  if (data.error) call.reject(new Error(data.error)); else call.resolve(data.data);
+});
+function status(message, error = false) {
+  $('status').textContent = message;
+  $('status').className = error ? 'error' : '';
+}
+function run(task) { Promise.resolve().then(task).catch(err => status(err.message, true)); }
+function node(tag, content, className) {
+  const result = document.createElement(tag);
+  if (content !== undefined) result.textContent = content;
+  if (className) result.className = className;
+  return result;
+}
+function button(label, task, primary = false) {
+  const b = node('button', label, primary ? 'primary' : '');
+  b.type = 'button';
+  b.onclick = () => run(task);
+  return b;
+}
+function input(type, name, value = '') {
+  const el = node('input'); el.type = type; el.setAttribute('aria-label', name);
+  el.value = value;
+  return el;
+}
+function field(label, control) {
+  const el = node('label', label);
+  el.append(control);
+  return el;
+}
+function select(label, choices) {
+  const el = node('select'); el.setAttribute('aria-label', label);
+  choices.forEach(([value, name]) => el.add(new Option(name, value)));
+  return el;
+}
+function readFile(accept, task) {
+  const file = input('file', '选择导入文件');
+  file.accept = accept;
+  file.addEventListener('change', () => file.files.length && run(async () => {
+    const item = file.files[0];
+    if (item.size > 15 * 1024 * 1024) throw new Error('请选择小于 15 MB 的文件');
+    await task(await item.text(), item.name);
+  }));
+  file.click();
+}
+function download(name, value, type) {
+  const url = URL.createObjectURL(new Blob([value], {type}));
+  const link = node('a'); link.href = url; link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function editDialog(title, controls, submit, label = '保存') {
+  const dialog = $('dialog'), form = $('edit');
+  if (dialog.open) dialog.close();
+  const error = node('div'); error.id = 'dialog-error'; error.setAttribute('role','alert');
+  const footer = node('div', undefined, 'actions');
+  const ok = node('button', label, 'primary'); ok.type = 'submit';
+  footer.append(button('取消', () => dialog.close()), ok);
+  form.replaceChildren(node('h2', title), ...controls, error, footer);
+  saveEditor = () => form.requestSubmit();
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (ok.disabled) return;
+    ok.disabled = true; error.textContent = '';
+    Promise.resolve().then(submit).then(() => dialog.close()).catch(err => {
+      error.textContent = err.message;
+      ok.disabled = false;
+    });
+  };
+  dialog.onclose = () => { saveEditor = undefined; };
+  dialog.showModal();
+}
+function searchBox(label, lookup) {
+  const el = input('search', label); el.placeholder = label; el.className = 'grow';
+  el.onkeydown = event => { if (event.key === 'Enter') run(() => lookup(el.value)); };
+  return [el, button('搜索', () => lookup(el.value))];
+}
+function choose(key) {
+  selected = String(key);
+  for (const row of rows.querySelectorAll('[data-key]')) row.classList.toggle('selected', row.dataset.key === selected);
+}
+function bindRow(el, key, commands) {
+  const id = String(key);
+  el.tabIndex = 0; el.dataset.key = id;
+  if (selected === id) el.classList.add('selected');
+  el.addEventListener('click', () => choose(id));
+  el.addEventListener('focus', () => choose(id));
+  el.ondblclick = () => commands[0] && run(commands[0][1]);
+  el.onkeydown = event => {
+    if (event.key === 'Enter' && event.target === el && commands[0]) {
+      event.preventDefault(); run(commands[0][1]);
+    }
+  };
+  el.oncontextmenu = event => {
+    event.preventDefault(); event.stopPropagation(); choose(id);
+    context(event, commands);
+  };
+}
+function context(event, commands) {
+  const menu = $('context');
+  menu.replaceChildren(...commands.map(([label, action]) => button(label, () => {
+    menu.hidden = true;
+    return action();
+  })));
+  menu.hidden = false;
+  menu.style.left = Math.max(0, Math.min(event.clientX, innerWidth - menu.offsetWidth - 4)) + 'px';
+  menu.style.top = Math.max(0, Math.min(event.clientY, innerHeight - menu.offsetHeight - 4)) + 'px';
+  menu.firstChild?.focus();
+}
+document.addEventListener('pointerdown', event => {
+  if (!$('context').contains(event.target)) $('context').hidden = true;
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') $('context').hidden = true;
+  if (panel === 'scripts' && event.ctrlKey && event.key.toLowerCase() === 's' && saveEditor) {
+    event.preventDefault(); saveEditor();
+  }
+  if (event.key === 'Delete' && !$('dialog').open && rows.contains(document.activeElement) && actions.remove) {
+    event.preventDefault(); run(actions.remove);
+  }
+});
+function empty(label) {
+  rows.replaceChildren(node('div', label, 'empty'));
+}
+function wrap(title, detail) {
+  const el = node('div', undefined, 'details');
+  el.append(node('div', title, 'title'), node('small', detail || ''));
+  return el;
+}
+
+function bookmarkManager() {
+  $('heading').textContent = '书签管理器';
+  let full = [], query = '', byId = new Map(), expanded = new Set();
+  const cursor = select('书签目录', []);
+  const searchable = searchBox('搜索名称或网址', q => { query = q.trim().toLowerCase(); render(); });
+  function scan(items, parent = '', path = '') {
+    for (const item of items) {
+      const name = path ? path + ' / ' + item.name : item.name;
+      byId.set(item.id, {item, parent, name});
+      scan(item.children || [], item.id, name);
+    }
+  }
+  function target() {
+    const item = byId.get(selected);
+    return item?.item.type === 'folder' ? selected : (item?.parent || cursor.value);
+  }
+  function open(item) {
+    if (item.type === 'folder') {
+      const folder = [...rows.querySelectorAll('details')].find(el => el.dataset.folder === item.id);
+      if (folder) folder.open = true;
+      return;
+    }
+    return request('open_url', {url:item.url});
+  }
+  function editor(item, kind, parent = target()) {
+    const name = input('text', '名称', item?.name || ''); name.required = true;
+    const controls = [field('名称', name)];
+    const url = input('text', '网址', item?.url || '');
+    if (kind === 'url') { url.required = true; controls.push(field('网址', url)); }
+    editDialog(item ? '编辑书签' : (kind === 'url' ? '添加收藏' : '新建文件夹'), controls, async () => {
+      const saved = await request(item ? 'edit' : 'add', {
+        id:item?.id, parent:parent || null, name:name.value, url:kind === 'url' ? url.value.trim() : undefined
+      });
+      if (saved?.id) selected = saved.id;
+      if (parent) expanded.add(parent);
+      await reload();
+    });
+  }
+  function remove(item) { return request('delete', {id:item.id}).then(reload); }
+  function move(item, parent) {
+    const isDescendant = id => {
+      for (let own = id; own; own = byId.get(own)?.parent) if (own === item.id) return true;
+      return false;
+    };
+    const choices = [['', '全部书签'], ...[...byId.values()]
+      .filter(entry => entry.item.type === 'folder' && !isDescendant(entry.item.id))
+      .map(entry => [entry.item.id, entry.name])];
+    const dest = select('目标目录', choices);
+    editDialog('移动书签', [field('目标目录', dest)], async () => {
+      await request('move', {id:item.id, parent:dest.value || null});
+      if (dest.value) expanded.add(dest.value);
+      await reload();
+    }, '移动');
+  }
+  function render() {
+    rows.replaceChildren();
+    const filter = items => items.flatMap(item => {
+      const children = filter(item.children || []);
+      const match = !query || (item.name + ' ' + (item.url || '')).toLowerCase().includes(query);
+      return match || children.length ? [{...item, children}] : [];
+    });
+    const folderRows = (items, host) => {
+      for (const item of items) {
+        const commands = [['打开', () => open(item)], ['编辑', () => editor(item, item.type)],
+          ['移动到…', () => move(item)], ['删除', () => remove(item)]];
+        const entry = item.type === 'folder' ? node('summary', item.name) : node('div', undefined, 'row');
+        if (item.type !== 'folder') entry.append(wrap(item.name, item.url));
+        bindRow(entry, item.id, commands);
+        entry.draggable = true;
+        entry.ondragstart = event => event.dataTransfer.setData('text/plain', item.id);
+        entry.ondragover = event => event.preventDefault();
+        entry.ondrop = event => {
+          event.preventDefault(); event.stopPropagation();
+          const id = event.dataTransfer.getData('text/plain');
+          if (id !== item.id && byId.has(id)) {
+            run(async () => {
+              const parent = item.type === 'folder' ? item.id : byId.get(item.id).parent;
+              await request('move', {id, parent:parent || null});
+              if (parent) expanded.add(parent);
+              await reload();
+            });
+          }
+        };
+        if (item.type === 'folder') {
+          const group = node('details'), children = node('div');
+          group.dataset.folder = item.id; group.open = !!query || expanded.has(item.id);
+          group.ontoggle = () => { if (!query) group.open ? expanded.add(item.id) : expanded.delete(item.id); };
+          folderRows(item.children, children); group.append(entry, children); host.append(group);
+        } else host.append(entry);
+      }
+    };
+    folderRows(filter(full), rows);
+    if (!rows.firstChild) empty(query ? '没有匹配的书签' : '收藏夹为空');
+  }
+  async function reload() {
+    const current = cursor.value;
+    full = await request('list'); byId = new Map(); scan(full);
+    cursor.replaceChildren(new Option('全部书签',''));
+    for (const entry of byId.values()) if (entry.item.type === 'folder') cursor.add(new Option(entry.name, entry.item.id));
+    cursor.value = byId.has(current) ? current : '';
+    render();
+  }
+  cursor.onchange = () => {
+    const id = cursor.value; query = ''; searchable[0].value = '';
+    for (let ancestor = id; ancestor; ancestor = byId.get(ancestor)?.parent) expanded.add(ancestor);
+    choose(id); render();
+    const item = [...rows.querySelectorAll('[data-key]')].find(el => el.dataset.key === id);
+    if (item) item.scrollIntoView({block:'nearest'}); else rows.scrollTop = 0;
+  };
+  rows.ondragover = event => event.preventDefault();
+  rows.ondrop = event => {
+    event.preventDefault();
+    const id = event.dataTransfer.getData('text/plain');
+    if (byId.has(id)) run(() => request('move', {id,parent:null}).then(reload));
+  };
+  actions.remove = () => byId.has(selected) && remove(byId.get(selected).item);
+  toolbar.append(...searchable, cursor, button('全部折叠', () => { expanded.clear(); query=''; searchable[0].value=''; render(); }));
+  tools.hidden=false;
+  tools.append(button('添加收藏', () => editor(null,'url')), button('新建文件夹', () => editor(null,'folder')),
+    button('导入 / 导出', () => {}, false));
+  tools.lastChild.onclick = event => context({clientX:event.currentTarget.getBoundingClientRect().left,clientY:event.currentTarget.getBoundingClientRect().bottom},
+    [['导入浏览器书签', () => readFile('.html,.htm,.json', async (text,name) => {
+      const parent = target() || null;
+      const result = name.toLowerCase().endsWith('.json')
+        ? await request('import_chrome', {document:JSON.parse(text),parent})
+        : await request('import_html', {html:text,parent});
+      await reload(); status('导入 '+result.imported+' 项，跳过 '+result.skipped+' 项');
+    })], ['导出 HTML', async () => download('bookmarks.html',await request('export_html'),'text/html;charset=utf-8')]]);
+  return reload();
+}
+function historyManager() {
+  $('heading').textContent = '历史记录';
+  let query = '', visits = [];
+  function open(visit) { return request('open_url', {url:visit.Url}); }
+  function render() {
+    const current = visits.filter(visit => (visit.Title + ' ' + visit.Url).toLowerCase().includes(query));
+    rows.replaceChildren();
+    for (const [index, visit] of current.entries()) {
+      const entry = node('div', undefined, 'row');
+      entry.append(wrap(visit.Title, visit.Url), node('small', new Date(visit.VisitedAt).toLocaleString()));
+      bindRow(entry, index, [['打开', () => open(visit)]]);
+      rows.append(entry);
+    }
+    if (!current.length) empty(query ? '没有匹配的历史记录' : '没有最近的访问记录');
+    status(current.length + ' 条最近 7 天的记录');
+  }
+  async function load() { visits = await request('list'); render(); }
+  toolbar.append(...searchBox('搜索标题或网址', q => { query=q.trim().toLowerCase(); render(); }),
+    button('刷新',load), button('清空历史', () => editDialog('清空历史记录',
+      [node('p','将清空所有 Rust TrayChrome 实例共享的访问记录。')], async () => { await request('clear'); await load(); }, '确认清空')));
+  window.addEventListener('focus', () => run(load));
+  return load();
+}
+async function installScript(url) {
+  const ask = input('url', '脚本 URL', url || ''); ask.required = true;
+  const preview = async () => {
+    const script = await request('preview',{url:ask.value.trim()});
+    setTimeout(() => {
+      const summary = node('pre', [script.name, script.description, '匹配：' + ([...(script.matches || []), ...(script.includes || [])].join('、') || '所有网站'),
+        '权限：' + ((script.grants || []).join('、') || '无'), script.source || ''].join('\n'));
+      editDialog('确认安装用户脚本', [summary], async () => {
+        const result = await request('save',{text:script.text, source:script.source});
+        await loadScripts(); status((result.warnings || []).join('；') || '脚本已保存，刷新网页后生效');
+      }, '安装');
+    }, 0);
+  };
+  if (url) {
+    status('正在读取脚本…');
+    await preview();
+  } else editDialog('从 URL 安装', [field('脚本 URL', ask)], preview, '查看脚本');
+}
+let scriptItems = [];
+async function loadScripts() {
+  scriptItems = await request('list'); rows.replaceChildren();
+  for (const item of scriptItems) {
+    const row = node('div',undefined,'row');
+    const enabled = input('checkbox','启用 '+item.name); enabled.checked = item.enabled;
+    enabled.onchange = () => run(async () => {
+      try { await request('toggle', {id:item.id,enabled:enabled.checked}); }
+      catch(err) { enabled.checked=!enabled.checked; throw err; }
+      status('刷新网页后生效');
+    });
+    row.append(enabled, wrap(item.name, [item.version,item.description].filter(Boolean).join(' · ')));
+    bindRow(row,item.id,[['编辑', () => editScript(item)], ['删除', () => removeScript(item)]]);
+    rows.append(row);
+  }
+  if (!scriptItems.length) empty('还没有用户脚本');
+}
+async function editScript(item) {
+  const record = await request(item ? 'get' : 'template',{id:item?.id});
+  const code = node('textarea',undefined,'code');
+  code.value = record.text; code.spellcheck=false;
+  code.addEventListener('keydown', event => {
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      code.setRangeText('    ',code.selectionStart,code.selectionEnd,'end');
+    }
+  });
+  editDialog(item ? '编辑脚本' : '新建脚本', [field('用户脚本 (Ctrl+S)', code)], async () => {
+    const result = await request('save',{id:item?.id,text:code.value});
+    await loadScripts(); status((result.warnings || []).join('；') || '脚本已保存，刷新网页后生效');
+  });
+}
+async function removeScript(item) { await request('delete',{id:item.id}); await loadScripts(); }
+function scriptManager() {
+  $('heading').textContent = '用户脚本';
+  $('nav').hidden=false;
+  for (const item of $('nav').querySelectorAll('[data-feature]')) {
+    item.onclick = () => run(() => request('feature',{name:item.dataset.feature}));
+  }
+  toolbar.append(button('新建', () => editScript(null)), button('从 URL 安装', () => installScript()),
+    button('打开文件夹', () => request('open_folder')), button('刷新', loadScripts));
+  actions.remove = () => {
+    const found = scriptItems.find(item => item.id === selected);
+    if (found) return removeScript(found);
+  };
+  return loadScripts();
+}
+function groupManager() {
+  $('heading').textContent = 'App 组管理';
+  const choices = select('选择 App 组', []); choices.className='grow';
+  let group = '', entries = [], running = [], local = 0;
+  async function load(selectedGroup = group) {
+    const ticket = ++generation;
+    const list = await request('list');
+    if (ticket !== generation) return;
+    group = list.some(item => item.id === selectedGroup) ? selectedGroup : '';
+    choices.replaceChildren(new Option('● 当前运行中',''),
+      ...list.map(item => new Option(item.name,item.id)),new Option('＋ 新建组…','@create'));
+    choices.value = group;
+    const selection = group;
+    loadButton.disabled = !selection;
+    if (selection) {
+      const data = await request('get',{id:selection});
+      if (ticket !== generation) return;
+      entries = data;
+    } else {
+      const data = await request('current');
+      if (ticket !== generation) return;
+      running=data.rows; local=data.local;
+    }
+    render();
+  }
+  function newGroup() {
+    const name = input('text','组名'); name.required=true;
+    editDialog('新建 App 组',[field('组名',name)],async () => {
+      const added = await request('create',{name:name.value});
+      await load(added.id || added);
+    });
+  }
+  async function changeGroup(newEntries) { await request('save',{id:group,entries:newEntries,expected:entries}); await load(); }
+  function entryEditor(original = {}, index = -1, pid = undefined) {
+    const lines = node('textarea'); lines.value=[original.url,...(original.tabs || [])].filter(Boolean).join('\n'); lines.required=true;
+    const name = input('text','备注',original.name || '');
+    const width=input('number','宽度',original.width || 360), height=input('number','高度',original.height || 640);
+    const hotkey=input('text','快捷键',original.hotkey || '');
+    hotkey.onkeydown = event => {
+      if (!(event.ctrlKey || event.altKey || event.shiftKey || event.metaKey)
+        || !(/^([A-Za-z0-9]|F([1-9]|1\d|2[0-4]))$/).test(event.key)) return;
+      event.preventDefault();
+      hotkey.value = [event.ctrlKey && 'Ctrl',event.altKey && 'Alt',event.shiftKey && 'Shift',event.metaKey && 'Win',event.key.toUpperCase()].filter(Boolean).join('+');
+    };
+    const icon = input('text','图标文件',original.icon || '');
+    const picker = node('div',undefined,'bar'); icon.className='grow';
+    picker.append(icon,button('选择图标…',async () => {
+      const file=await request('pick_icon'); if(file) icon.value=file;
+    }));
+    const clean=input('checkbox','极简模式'); clean.checked=!!original.clean;
+    editDialog(pid ? '编辑运行中的 App' : (index >= 0 ? '编辑 App' : '添加 App'),[
+      field('网页地址（每行一个，第一行为当前标签）',lines),field('备注',name),
+      field('宽度',width),field('高度',height),field('全局快捷键（按组合键，留空关闭）',hotkey),
+      field('图标文件',picker),field('极简模式',clean)
+    ],async () => {
+      const [url,...tabs]=lines.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean).map(v => v.includes('://') ? v : 'https://' + v);
+      if (!url) throw new Error('请至少填写一个网址');
+      const entry={...original,url,tabs,name:name.value.trim(),width:Number(width.value),height:Number(height.value),
+        hotkey:hotkey.value.trim(),icon:icon.value.trim(),clean:clean.checked};
+      if (pid) { await request('apply_instance',{pid,entry}); setTimeout(() => run(() => load()),450); }
+      else if (!group) { await request('launch_new',{entry}); await load(); }
+      else {
+        const next = entries.slice();
+        if (index >= 0) next[index]=entry; else next.push(entry);
+        await changeGroup(next);
+      }
+    }, pid ? '应用' : '保存');
+  }
+  function remove(index) { return changeGroup(entries.filter((_,i) => i !== index)); }
+  function render() {
+    rows.replaceChildren();
+    const source=group ? entries : running;
+    source.forEach((data,index) => {
+      const entry=group ? data : data.entry, row=node('div',undefined,'row');
+      const urls=[entry.url,...(entry.tabs || [])].filter(Boolean);
+      const name=entry.name || urls[0] || '起始页';
+      row.append(wrap(name,urls.join('；')),node('small',entry.hotkey || ''));
+      row.title=urls.join('\n');
+      let commands;
+      if (group) {
+        commands=[['编辑',() => entryEditor(entry,index)],
+          ['启动',() => request('launch_entry',{id:group,index}).then(() => status('App 已启动到托盘'))],
+          ['删除',() => remove(index)]];
+      } else {
+        row.append(node('small', data.pid === local ? '本实例' : 'PID '+data.pid));
+        commands=[['编辑',() => entryEditor(entry,index,data.pid)],
+          ['显示窗口',() => request('show_instance',{pid:data.pid})],
+          ['关闭实例',async () => { await request('close_instance',{pid:data.pid}); setTimeout(() => run(() => load()),450); }]];
+      }
+      bindRow(row,group ? index : data.pid,commands);
+      rows.append(row);
+    });
+    if (!source.length) empty(group ? '组内没有 App，点击「添加 App」开始' : '没有可读取的实例');
+    status(source.length + ' 个 App');
+  }
+  choices.onchange=() => choices.value === '@create' ? newGroup() : run(() => load(choices.value));
+  const loadButton=button('加载组',async () => {
+    loadButton.disabled=true;
+    status('正在启动 App 组…');
+    try { await request('launch',{id:group}); }
+    finally { loadButton.disabled=false; }
+  },true);
+  actions.remove = () => {
+    if (group) { const index=Number(selected); if (selected !== '' && entries[index]) return remove(index); }
+    else if (running.some(item => String(item.pid) === selected)) {
+      return request('close_instance',{pid:Number(selected)}).then(() => setTimeout(() => run(() => load()),450));
+    }
+  };
+  rows.oncontextmenu=event => { event.preventDefault(); context(event,[['添加 App',() => entryEditor()]]); };
+  toolbar.append(choices,loadButton);
+  tools.hidden=false;
+  tools.append(button('添加 App', () => entryEditor()),button('刷新', () => load()),
+  button('保存全部为新组…', () => {
+    const name=input('text','新组名称'); name.required=true;
+    editDialog('保存当前全部 App',[field('组名',name)],async () => {
+      const snapshot=await request('current');
+      const hotkeys=new Set();
+      const copies=snapshot.rows.map(({entry}) => {
+        const shortcut=(entry.hotkey || '').replace(/\s/g,'').toUpperCase();
+        const duplicate=shortcut && hotkeys.has(shortcut);
+        if (shortcut) hotkeys.add(shortcut);
+        return {...entry,hotkey:duplicate ? '' : entry.hotkey};
+      });
+      const groupResult=await request('create',{name:name.value,entries:copies});
+      await load(groupResult.id || groupResult);
+    });
+  }),button('更多', () => {}));
+  tools.lastChild.onclick=event => context({clientX:event.currentTarget.getBoundingClientRect().left,clientY:event.currentTarget.getBoundingClientRect().bottom},[
+    ['导入组文件',async () => {
+      const source=await request('read_group_file');
+      if (source) { const added=await request('import',source); await load(added.id); }
+    }],
+    ['在资源管理器中打开', () => request('open_folder')],
+    ...(group ? [['导出当前组',async () => download('apps.json',JSON.stringify(await request('export',{id:group}),null,2),'application/json')],
+      ['创建桌面快捷方式',async () => { const path=await request('shortcut',{id:group}); status('已创建 '+path); }],
+      ['另存为…',() => {
+        const name=input('text','新组名称'); name.required=true;
+        editDialog('另存 App 组',[field('组名',name)],async () => {
+          const copy=await request('create',{name:name.value,entries});
+          await load(copy.id);
+        });
+      }],
+      ['移除配置',() => editDialog('移除组配置',[node('p','将移除选中的组文件。运行中的 App 会继续运行。')],async () => {
+        await request('delete',{id:group}); await load('');
+      },'移除')]] : [])
+  ]);
+  return load('');
+}
+
+run(async () => {
+  await request('ready');
+  await ({bookmarks:bookmarkManager,history:historyManager,scripts:scriptManager,groups:groupManager}[panel])();
+});
+</script>
+</html>

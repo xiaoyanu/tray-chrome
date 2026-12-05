@@ -1,0 +1,665 @@
+use super::*;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
+use webview2_com::{
+    CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
+    Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_2,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    },
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler,
+};
+use windows::core::{Interface, PWSTR};
+const UI_URL: &str = "https://library.traychrome.invalid/";
+
+const FILE_DIALOG: u32 = WM_APP + 41;
+const CLASS: PCWSTR = w!("TrayChromeRustManager");
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Panel {
+    Bookmarks,
+    History,
+    Settings,
+    Groups,
+}
+
+impl Panel {
+    fn page(self) -> &'static str {
+        match self {
+            Self::Bookmarks => "bookmarks",
+            Self::History => "history",
+            Self::Settings => "scripts",
+            Self::Groups => "groups",
+        }
+    }
+
+    fn title(self) -> PCWSTR {
+        match self {
+            Self::Bookmarks => w!("书签管理器"),
+            Self::History => w!("历史记录"),
+            Self::Settings => w!("设置"),
+            Self::Groups => w!("App 组管理"),
+        }
+    }
+}
+
+struct Window {
+    hwnd: HWND,
+    generation: u64,
+    controller: Option<ICoreWebView2Controller>,
+    install: Option<String>,
+}
+
+thread_local! {
+    static WINDOWS: RefCell<HashMap<Panel, Window>> = RefCell::default();
+    static FILE_REQUESTS: RefCell<Vec<FileRequest>> = const { RefCell::new(Vec::new()) };
+    static NEXT_WINDOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Deserialize)]
+struct Request {
+    id: u32,
+    op: String,
+    #[serde(default)]
+    args: Value,
+}
+
+struct FileRequest {
+    panel: Panel,
+    generation: u64,
+    hwnd: HWND,
+    id: u32,
+    op: String,
+}
+
+struct Reply {
+    panel: Panel,
+    generation: u64,
+    id: u32,
+    result: io::Result<Value>,
+    refresh_scripts: bool,
+    finish_group: bool,
+}
+
+static REPLIES: OnceLock<Mutex<Vec<Reply>>> = OnceLock::new();
+
+pub(super) unsafe fn open(panel: Panel, install: Option<String>) {
+    if let Some((hwnd, ready)) = WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        let existing = windows.get_mut(&panel)?;
+        if install.is_some() {
+            existing.install = install.clone();
+        }
+        Some((existing.hwnd, existing.controller.is_some()))
+    }) {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        if install.is_some() && ready {
+            show_install(panel);
+        }
+        return;
+    }
+    let Some((root, instance, environment)) = APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref()?;
+        Some((
+            app.data_root.clone(),
+            app.instance,
+            app.environment.clone()?,
+        ))
+    }) else {
+        return;
+    };
+    let result = unsafe { create(panel, instance, &environment, root, install) };
+    if let Err(err) = result {
+        show_error(HWND::default(), &err);
+    }
+}
+
+unsafe fn create(
+    panel: Panel,
+    instance: HINSTANCE,
+    environment: &ICoreWebView2Environment,
+    root: PathBuf,
+    install: Option<String>,
+) -> Result<()> {
+    let atom = RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: instance,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        hbrBackground: HBRUSH((COLOR_BTNFACE.0 as usize + 1) as *mut _),
+        lpszClassName: CLASS,
+        ..Default::default()
+    });
+    if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return Err(Error::from_thread());
+    }
+    let hwnd = CreateWindowExW(
+        WS_EX_APPWINDOW,
+        CLASS,
+        panel.title(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        950,
+        670,
+        None,
+        None,
+        Some(instance),
+        None,
+    )?;
+    let generation = NEXT_WINDOW.with(|value| {
+        let next = value.get() + 1;
+        value.set(next);
+        next
+    });
+    WINDOWS.with(|windows| {
+        windows.borrow_mut().insert(
+            panel,
+            Window {
+                hwnd,
+                generation,
+                controller: None,
+                install,
+            },
+        );
+    });
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |result, controller| unsafe {
+            if !current(panel, generation) {
+                if let Some(controller) = controller {
+                    let _ = controller.Close();
+                }
+                return Ok(());
+            }
+            let result = result
+                .and_then(|_| controller.ok_or_else(|| Error::from(E_POINTER)))
+                .and_then(|controller| initialize(panel, hwnd, generation, &root, controller));
+            if let Err(err) = result {
+                show_error(hwnd, &err);
+                let _ = DestroyWindow(hwnd);
+            }
+            Ok(())
+        },
+    ));
+    if let Err(err) = environment.CreateCoreWebView2Controller(hwnd, &handler) {
+        let _ = DestroyWindow(hwnd);
+        return Err(err);
+    }
+    Ok(())
+}
+
+unsafe fn initialize(
+    panel: Panel,
+    hwnd: HWND,
+    generation: u64,
+    root: &Path,
+    controller: ICoreWebView2Controller,
+) -> Result<()> {
+    let view = controller.CoreWebView2()?;
+    let settings = view.Settings()?;
+    settings.SetAreHostObjectsAllowed(false)?;
+    settings.SetAreDefaultContextMenusEnabled(false)?;
+    settings.SetAreDevToolsEnabled(false)?;
+    let html = include_str!("manager.html").replace("__TRAYCHROME_PANEL__", panel.page());
+    let environment = view.cast::<ICoreWebView2_2>()?.Environment()?;
+    view.AddWebResourceRequestedFilter(
+        w!("https://library.traychrome.invalid/*"),
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    )?;
+    view.add_WebResourceRequested(
+        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut uri = PWSTR::null();
+                args.Request()?.Uri(&mut uri)?;
+                let exact = CoTaskMemPWSTR::from(uri).to_string() == UI_URL;
+                let content = if exact { html.as_bytes() } else { &[] };
+                let stream =
+                    SHCreateMemStream(Some(content)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+                let response = environment.CreateWebResourceResponse(
+                    &stream,
+                    if exact { 200 } else { 404 },
+                    if exact { w!("OK") } else { w!("Not Found") },
+                    w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store"),
+                )?;
+                args.SetResponse(&response)?;
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    view.add_NavigationStarting(
+        &NavigationStartingEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                if CoTaskMemPWSTR::from(uri).to_string() != UI_URL {
+                    args.SetCancel(true)?;
+                }
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    view.add_NewWindowRequested(
+        &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                args.SetHandled(true)?;
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    let root = root.to_owned();
+    let address = hwnd.0 as usize;
+    view.add_WebMessageReceived(
+        &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut origin = PWSTR::null();
+                args.Source(&mut origin)?;
+                if CoTaskMemPWSTR::from(origin).to_string() != UI_URL || !current(panel, generation)
+                {
+                    return Ok(());
+                }
+                let mut message = PWSTR::null();
+                args.WebMessageAsJson(&mut message)?;
+                let message = CoTaskMemPWSTR::from(message).to_string();
+                if message.len() <= 32 * 1024 * 1024 {
+                    if let Ok(request) = serde_json::from_str(&message) {
+                        dispatch(panel, generation, address, root.clone(), request);
+                    }
+                }
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    WINDOWS.with(|windows| {
+        if let Some(window) = windows.borrow_mut().get_mut(&panel) {
+            window.controller = Some(controller.clone());
+        }
+    });
+    resize(hwnd, &controller);
+    controller.SetIsVisible(true)?;
+    view.Navigate(&HSTRING::from(UI_URL))?;
+    Ok(())
+}
+
+fn current(panel: Panel, generation: u64) -> bool {
+    WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .get(&panel)
+            .is_some_and(|window| window.generation == generation)
+    })
+}
+
+unsafe fn try_view(panel: Panel) -> Option<ICoreWebView2> {
+    WINDOWS.with(|windows| {
+        let windows = windows.borrow();
+        windows
+            .get(&panel)?
+            .controller
+            .as_ref()?
+            .CoreWebView2()
+            .ok()
+    })
+}
+
+unsafe fn post(panel: Panel, json: Value) {
+    if let Some(view) = try_view(panel) {
+        let _ = view.PostWebMessageAsJson(&HSTRING::from(json.to_string()));
+    }
+}
+
+unsafe fn show_install(panel: Panel) {
+    let url = WINDOWS.with(|windows| windows.borrow_mut().get_mut(&panel)?.install.take());
+    if let Some(url) = url {
+        post(panel, json!({"event":"script_install","url":url}));
+    }
+}
+
+unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, request: Request) {
+    let Request { id, op, args } = request;
+    if panel == Panel::Groups && matches!(op.as_str(), "pick_icon" | "read_group_file") {
+        let hwnd = HWND(window as *mut _);
+        FILE_REQUESTS.with(|queue| {
+            queue.borrow_mut().push(FileRequest {
+                panel,
+                generation,
+                hwnd,
+                id,
+                op,
+            })
+        });
+        let _ = PostMessageW(Some(hwnd), FILE_DIALOG, WPARAM(0), LPARAM(0));
+        return;
+    }
+    let finish_group = panel == Panel::Groups && op == "launch";
+    let refresh_scripts =
+        panel == Panel::Settings && matches!(op.as_str(), "save" | "toggle" | "delete");
+    let local = match (panel, op.as_str()) {
+        (_, "ready") => {
+            show_install(panel);
+            Some(Ok(Value::Null))
+        }
+        (Panel::Bookmarks | Panel::History, "open_url") => {
+            let result = args["url"]
+                .as_str()
+                .filter(|url| data::is_http_url(url))
+                .map_or_else(
+                    || Err(invalid("仅支持 HTTP / HTTPS 网址")),
+                    |url| {
+                        mutate(|app| app.open_library_url(url.to_owned()));
+                        Ok(Value::Null)
+                    },
+                );
+            Some(result)
+        }
+        (Panel::Settings, "feature") => {
+            match args["name"].as_str() {
+                Some("groups") => open(Panel::Groups, None),
+                Some("bookmarks") => open(Panel::Bookmarks, None),
+                _ => {}
+            }
+            Some(Ok(Value::Null))
+        }
+        (Panel::Settings, "open_folder") => Some(open_folder(&root.join("userscripts"))),
+        (Panel::Groups, "open_folder") => Some(open_folder(&root.join("app-groups"))),
+        (Panel::Groups, "current") => Some(Ok(instances::current(&root))),
+        (Panel::Groups, "show_instance" | "close_instance" | "apply_instance") => {
+            Some(instances::command(&root, op.as_str(), &args))
+        }
+        _ => None,
+    };
+    if let Some(result) = local {
+        send_reply(panel, id, result);
+        return;
+    }
+    if finish_group && !library::begin_group_switch() {
+        send_reply(panel, id, Err(invalid("正在加载 App 组")));
+        return;
+    }
+    let owner = APP
+        .with(|state| state.borrow().as_ref().map(|app| app.hwnd.0 as usize))
+        .unwrap_or(0);
+    let worker = std::thread::Builder::new()
+        .name("library-operation".into())
+        .spawn(move || {
+            let result = match (panel, op.as_str()) {
+                (Panel::Bookmarks, _) => bookmarks::handle(&root, &op, &args),
+                (Panel::History, _) => history::handle(&root, &op, &args),
+                (Panel::Settings, _) => userscripts::handle(&root, &op, &args),
+                (Panel::Groups, "launch") => group_id(&args)
+                    .and_then(|group| groups::launch(&root, group, &std::env::current_exe()?))
+                    .map(|_| Value::Null),
+                (Panel::Groups, "shortcut") => {
+                    group_id(&args).and_then(|id| groups::desktop_shortcut(&root, id))
+                }
+                (Panel::Groups, "launch_new") => std::env::current_exe()
+                    .and_then(|exe| groups::launch_new(&root, args["entry"].clone(), &exe))
+                    .map(|_| Value::Null),
+                (Panel::Groups, "launch_entry") => group_id(&args)
+                    .and_then(|group| {
+                        let index = args["index"]
+                            .as_u64()
+                            .ok_or_else(|| invalid("缺少 App 序号"))?
+                            as usize;
+                        groups::launch_entry(&root, group, index, &std::env::current_exe()?)
+                    })
+                    .map(|_| Value::Null),
+                (Panel::Groups, _) => groups::handle(&root, &op, &args),
+            };
+            let queue = REPLIES.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut queue) = queue.lock() {
+                queue.push(Reply {
+                    panel,
+                    generation,
+                    id,
+                    result,
+                    refresh_scripts,
+                    finish_group,
+                });
+            }
+            // Send to the browser thread even if the manager closed while a request was running.
+            unsafe {
+                let target = if owner == 0 { window } else { owner };
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    MANAGER_REPLY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    if let Err(err) = worker {
+        if finish_group {
+            library::end_group_switch(false);
+        }
+        send_reply(panel, id, Err(err));
+    }
+}
+
+fn open_folder(path: &Path) -> io::Result<Value> {
+    std::fs::create_dir_all(path)?;
+    let exe = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("无法打开资源管理器"))?
+        .join("explorer.exe");
+    std::process::Command::new(exe)
+        .arg(path)
+        .spawn()
+        .map(|_| Value::Null)
+}
+
+unsafe fn open_file_dialog(hwnd: HWND) {
+    let request = FILE_REQUESTS.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        let index = queue.iter().position(|request| request.hwnd == hwnd)?;
+        Some(queue.remove(index))
+    });
+    let Some(request) = request else {
+        return;
+    };
+    if !current(request.panel, request.generation) {
+        return;
+    }
+    let icon = request.op == "pick_icon";
+    let result = choose_file(hwnd, icon)
+        .map_err(io::Error::other)
+        .and_then(|path| {
+            let Some(path) = path else {
+                return Ok(Value::Null);
+            };
+            if icon {
+                return Ok(json!(path));
+            }
+            use std::io::Read;
+            let mut file = std::fs::File::open(&path)?.take(15 * 1024 * 1024 + 1);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            if bytes.len() > 15 * 1024 * 1024 {
+                return Err(invalid("请选择小于 15 MB 的组文件"));
+            }
+            let document: Value =
+                serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
+            Ok(json!({"document":document, "source_dir":path.parent()}))
+        });
+    if current(request.panel, request.generation) {
+        send_reply(request.panel, request.id, result);
+    }
+}
+
+unsafe fn choose_file(hwnd: HWND, icon: bool) -> Result<Option<PathBuf>> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+    dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM)?;
+    let filter = if icon {
+        COMDLG_FILTERSPEC {
+            pszName: w!("图标 (PNG / ICO)"),
+            pszSpec: w!("*.png;*.ico"),
+        }
+    } else {
+        COMDLG_FILTERSPEC {
+            pszName: w!("App 组 JSON"),
+            pszSpec: w!("*.json"),
+        }
+    };
+    dialog.SetFileTypes(&[filter])?;
+    if let Err(error) = dialog.Show(Some(hwnd)) {
+        if error.code().0 == 0x800704c7_u32 as i32 {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+    Ok(Some(PathBuf::from(CoTaskMemPWSTR::from(path).to_string())))
+}
+
+fn group_id(args: &Value) -> io::Result<&str> {
+    args["id"]
+        .as_str()
+        .ok_or_else(|| invalid("请选择一个 App 组"))
+}
+
+pub(super) fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+unsafe fn send_reply(panel: Panel, id: u32, result: io::Result<Value>) {
+    post(
+        panel,
+        match result {
+            Ok(data) => json!({"id":id,"data":data}),
+            Err(err) => json!({"id":id,"error":err.to_string()}),
+        },
+    );
+}
+
+pub(super) unsafe fn dispatch_replies() {
+    let Some(queue) = REPLIES.get() else { return };
+    let Ok(mut queue) = queue.lock() else { return };
+    let replies = std::mem::take(&mut *queue);
+    drop(queue);
+    for reply in replies {
+        let success = reply.result.is_ok();
+        if reply.refresh_scripts && success {
+            mutate(|app| app.refresh_user_scripts());
+        }
+        if reply.generation == 0 {
+            if let Err(error) = reply.result {
+                let hwnd = APP
+                    .with(|state| state.borrow().as_ref().map(|app| app.hwnd))
+                    .unwrap_or_default();
+                show_error(hwnd, &Error::new(E_FAIL, error.to_string()));
+            }
+        } else if current(reply.panel, reply.generation) {
+            send_reply(reply.panel, reply.id, reply.result);
+        }
+        if reply.finish_group {
+            library::end_group_switch(success);
+        }
+    }
+}
+
+unsafe fn resize(hwnd: HWND, controller: &ICoreWebView2Controller) {
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect).is_ok() {
+        let _ = controller.SetBounds(rect);
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_SIZE | WM_MOVE => WINDOWS.with(|windows| {
+            if let Some(controller) = windows
+                .borrow()
+                .values()
+                .find(|window| window.hwnd == hwnd)
+                .and_then(|window| window.controller.clone())
+            {
+                if msg == WM_SIZE {
+                    resize(hwnd, &controller);
+                } else {
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                }
+            }
+        }),
+        FILE_DIALOG => open_file_dialog(hwnd),
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+        }
+        WM_DESTROY => {
+            let removed = WINDOWS.with(|windows| {
+                let mut windows = windows.borrow_mut();
+                let key = windows
+                    .iter()
+                    .find(|(_, window)| window.hwnd == hwnd)
+                    .map(|(key, _)| *key)?;
+                windows.remove(&key)
+            });
+            if let Some(controller) = removed.and_then(|window| window.controller) {
+                let _ = controller.Close();
+            }
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+pub(super) unsafe fn close_all() {
+    let open = WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .values()
+            .map(|window| window.hwnd)
+            .collect::<Vec<_>>()
+    });
+    for window in open {
+        let _ = DestroyWindow(window);
+    }
+}
+
+pub(super) unsafe fn launch_from_tray(hwnd: HWND, root: PathBuf, id: String) {
+    if !library::begin_group_switch() {
+        return;
+    }
+    let owner = hwnd.0 as usize;
+    if let Err(error) = std::thread::Builder::new()
+        .name("app-group-launch".into())
+        .spawn(move || {
+            let result = std::env::current_exe()
+                .and_then(|exe| groups::launch(&root, &id, &exe))
+                .map(|_| Value::Null);
+            if let Ok(mut queue) = REPLIES.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                queue.push(Reply {
+                    panel: Panel::Groups,
+                    generation: 0,
+                    id: 0,
+                    result,
+                    refresh_scripts: false,
+                    finish_group: true,
+                });
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(owner as *mut _)),
+                    MANAGER_REPLY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        })
+    {
+        library::end_group_switch(false);
+        show_error(hwnd, &Error::new(E_FAIL, error.to_string()));
+    }
+}

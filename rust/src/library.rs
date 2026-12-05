@@ -1,0 +1,378 @@
+use super::*;
+use std::path::Path;
+
+const DYNAMIC: usize = 0x7100;
+const HOME: &str = "https://traychrome.invalid/";
+
+fn snapshot() -> Option<(PathBuf, HWND)> {
+    APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref()?;
+        Some((app.data_root.clone(), app.toolbar.bookmarks))
+    })
+}
+
+unsafe fn append_bookmarks(menu: HMENU, nodes: &Value, urls: &mut Vec<String>, depth: usize) {
+    if depth >= 36 {
+        return;
+    }
+    if let Some(nodes) = nodes.as_array() {
+        for node in nodes {
+            if urls.len() >= 4096 {
+                break;
+            }
+            let name = HSTRING::from(node["name"].as_str().unwrap_or_default().replace('&', "&&"));
+            if node["type"] == "folder" {
+                if let Ok(child) = CreatePopupMenu() {
+                    append_bookmarks(child, &node["children"], urls, depth + 1);
+                    if GetMenuItemCount(Some(child)) == 0 {
+                        let _ = AppendMenuW(child, MF_STRING | MF_GRAYED, 0, w!("空文件夹"));
+                    }
+                    if AppendMenuW(menu, MF_POPUP, child.0 as usize, &name).is_err() {
+                        let _ = DestroyMenu(child);
+                    }
+                }
+            } else if let Some(url) = node["url"].as_str().filter(|url| data::is_http_url(url)) {
+                let id = DYNAMIC + urls.len();
+                if AppendMenuW(menu, MF_STRING, id, &name).is_ok() {
+                    urls.push(url.to_owned());
+                }
+            }
+        }
+    }
+}
+
+unsafe fn bookmark_entries(menu: HMENU, root: &Path) -> Vec<String> {
+    let mut items = Vec::new();
+    let _ = AppendMenuW(menu, MF_STRING, ADD_BOOKMARK, w!("添加到收藏夹"));
+    let _ = AppendMenuW(menu, MF_STRING, BOOKMARK_MANAGER, w!("书签管理器"));
+    if let Ok(tree) = bookmarks::handle(root, "list", &Value::Null) {
+        if tree.as_array().is_some_and(|nodes| !nodes.is_empty()) {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            append_bookmarks(menu, &tree, &mut items, 0);
+        }
+    }
+    items
+}
+
+unsafe fn pick(hwnd: HWND, menu: HMENU, point: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> usize {
+    let selected = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | flags,
+        point.x,
+        point.y,
+        Some(0),
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    selected.0.max(0) as usize
+}
+
+pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
+    let Some((root, button)) = snapshot() else {
+        return;
+    };
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let urls = bookmark_entries(menu, &root);
+    let mut point = POINT::default();
+    let _ = GetCursorPos(&mut point);
+    let mut bounds = RECT::default();
+    if IsWindowVisible(button).as_bool() && GetWindowRect(button, &mut bounds).is_ok() {
+        point = POINT {
+            x: bounds.left,
+            y: bounds.top,
+        };
+    }
+    let command = pick(hwnd, menu, point, TPM_BOTTOMALIGN);
+    if let Some(url) = command
+        .checked_sub(DYNAMIC)
+        .and_then(|index| urls.get(index))
+    {
+        mutate(|app| app.open_library_url(url.clone()));
+    } else if command != 0 {
+        mutate(|app| app.action(command));
+    }
+}
+
+pub(super) unsafe fn tray_menu(hwnd: HWND) {
+    let Some((root, _)) = snapshot() else {
+        return;
+    };
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOW, w!("显示 / 收起窗口"));
+    let _ = AppendMenuW(menu, MF_STRING, LOCK, w!("锁定 / 解锁窗口"));
+    let _ = AppendMenuW(menu, MF_STRING, CLEAN, w!("切换极简模式  Ctrl+Shift+B"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let urls = if let Ok(child) = CreatePopupMenu() {
+        let urls = bookmark_entries(child, &root);
+        if AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("收藏夹")).is_err() {
+            let _ = DestroyMenu(child);
+        }
+        urls
+    } else {
+        Vec::new()
+    };
+    let _ = AppendMenuW(menu, MF_STRING, BOOKMARK_MANAGER, w!("书签管理器"));
+    let _ = AppendMenuW(menu, MF_STRING, HISTORY, w!("历史记录"));
+    let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置"));
+    let _ = AppendMenuW(menu, MF_STRING, GROUP_MANAGER, w!("App 组管理 (G)"));
+    let mut group_ids = Vec::new();
+    let group_start = DYNAMIC + 4096;
+    if let (Ok(groups), Ok(child)) = (
+        groups::handle(&root, "list", &Value::Null),
+        CreatePopupMenu(),
+    ) {
+        for group in groups.as_array().into_iter().flatten() {
+            if group.get("error").is_some_and(Value::is_string) {
+                continue;
+            }
+            if let Some((id, name)) = group["id"].as_str().zip(group["name"].as_str()) {
+                if AppendMenuW(
+                    child,
+                    MF_STRING,
+                    group_start + group_ids.len(),
+                    &HSTRING::from(name.replace('&', "&&")),
+                )
+                .is_ok()
+                {
+                    group_ids.push(id.to_owned());
+                }
+            }
+        }
+        if group_ids.is_empty() {
+            let _ = AppendMenuW(child, MF_GRAYED | MF_STRING, 0, w!("暂无 App 组"));
+        }
+        if AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("加载 App 组")).is_err() {
+            let _ = DestroyMenu(child);
+        }
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("退出"));
+    let mut point = POINT::default();
+    let _ = GetCursorPos(&mut point);
+    let _ = SetForegroundWindow(hwnd);
+    let command = pick(hwnd, menu, point, TPM_RIGHTBUTTON);
+    if let Some(id) = command
+        .checked_sub(group_start)
+        .and_then(|index| group_ids.get(index))
+    {
+        manager::launch_from_tray(hwnd, root, id.clone());
+    } else if let Some(url) = command
+        .checked_sub(DYNAMIC)
+        .and_then(|index| urls.get(index))
+    {
+        mutate(|app| app.open_library_url(url.clone()));
+    } else if command != 0 {
+        mutate(|app| app.action(command));
+    }
+}
+
+pub(super) unsafe fn begin_group_switch() -> bool {
+    let mut started = false;
+    mutate(|app| {
+        if !app.group_switch {
+            app.group_switch = true;
+            let _ = UnregisterHotKey(Some(app.hwnd), BOSS as i32);
+            let _ = UnregisterHotKey(Some(app.hwnd), LOCK as i32);
+            started = true;
+        }
+    });
+    started
+}
+
+pub(super) unsafe fn end_group_switch(success: bool) {
+    mutate(|app| {
+        if !app.group_switch {
+            return;
+        }
+        app.group_switch = false;
+        if success {
+            app.action(EXIT);
+        } else {
+            if let Some(key) = app.boss_key {
+                let _ = bind_hotkey(app.hwnd, BOSS, key);
+            }
+            if let Some(key) = app.lock_key {
+                let _ = bind_hotkey(app.hwnd, LOCK, key);
+            }
+        }
+    });
+}
+
+impl Hotkey {
+    fn label(self) -> String {
+        let mut parts = Vec::new();
+        for (modifier, name) in [
+            (MOD_CONTROL, "Ctrl"),
+            (MOD_ALT, "Alt"),
+            (MOD_SHIFT, "Shift"),
+            (MOD_WIN, "Win"),
+        ] {
+            if self.0 .0 & modifier.0 != 0 {
+                parts.push(name.to_owned());
+            }
+        }
+        let key = if (u32::from(VK_F1.0)..=u32::from(VK_F24.0)).contains(&self.1) {
+            format!("F{}", self.1 - u32::from(VK_F1.0) + 1)
+        } else {
+            char::from_u32(self.1).unwrap_or_default().to_string()
+        };
+        parts.push(key);
+        parts.join("+")
+    }
+}
+
+impl App {
+    pub(super) unsafe fn bookmark_current(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (url, title) = tab.page_details();
+        if !data::is_http_url(&url) {
+            show_error(
+                self.hwnd,
+                &Error::new(E_INVALIDARG, "这里只能收藏 HTTP / HTTPS 网页"),
+            );
+            return;
+        }
+        let name = if title.trim().is_empty() {
+            &url
+        } else {
+            &title
+        };
+        if let Err(err) = bookmarks::handle(&self.data_root, "add", &json!({"url":url,"name":name}))
+        {
+            show_error(self.hwnd, &Error::new(E_FAIL, err.to_string()));
+        }
+    }
+
+    pub(super) fn group_entry(&self) -> Value {
+        // A starting page uses the same portable placeholder as C# TrayChrome.
+        let mut urls: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let url = tab.session_url();
+                if data::is_http_url(&url) {
+                    url
+                } else {
+                    HOME.to_owned()
+                }
+            })
+            .collect();
+        let url = if self.active < urls.len() {
+            urls.remove(self.active)
+        } else {
+            HOME.to_owned()
+        };
+        let (left, top, width, height) =
+            self.normal_bounds
+                .map_or((None, None, 360, 640), |[left, top, right, bottom]| {
+                    let dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) } as i32;
+                    (
+                        Some(left * 96 / dpi),
+                        Some(top * 96 / dpi),
+                        (right - left) * 96 / dpi,
+                        (bottom - top) * 96 / dpi,
+                    )
+                });
+        json!({"name":"","url":url,"tabs":urls,"width":width,"height":height,"left":left,"top":top,
+            "clean":self.clean,"icon":self.icon_path.as_ref(),"hotkey":self.boss_key.map(Hotkey::label).unwrap_or_default()})
+    }
+
+    pub(super) unsafe fn apply_group_entry(&mut self, entry: &Value, urls: Vec<String>) {
+        if self.group_switch {
+            return;
+        }
+        let icon_path = entry["icon"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        let icon = match icon_path.as_deref().map(groups::load_icon).transpose() {
+            Ok(icon) => icon,
+            Err(err) => {
+                show_error(self.hwnd, &Error::new(E_FAIL, err.to_string()));
+                return;
+            }
+        };
+        let desired = entry["hotkey"].as_str().and_then(Hotkey::parse);
+        if desired != self.boss_key {
+            let _ = UnregisterHotKey(Some(self.hwnd), BOSS as i32);
+            if desired.is_some_and(|key| !bind_hotkey(self.hwnd, BOSS, key)) {
+                if let Some(key) = self.boss_key {
+                    let _ = bind_hotkey(self.hwnd, BOSS, key);
+                }
+                if let Some(icon) = icon {
+                    let _ = DestroyIcon(icon);
+                }
+                show_error(
+                    self.hwnd,
+                    &Error::new(E_FAIL, "快捷键已被占用，已保留原快捷键"),
+                );
+                return;
+            }
+            self.boss_key = desired;
+        }
+        if let Some(replacement) = icon.or_else(|| LoadIconW(None, IDI_APPLICATION).ok()) {
+            self.tray.hIcon = replacement;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+            if let Some(previous) = std::mem::replace(&mut self.custom_icon, icon) {
+                let _ = DestroyIcon(previous);
+            }
+            self.icon_path = icon_path;
+        }
+        self.clean = entry["clean"].as_bool().unwrap_or(false);
+        self.replace_tabs(urls);
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        let width = entry["width"]
+            .as_i64()
+            .unwrap_or(360)
+            .clamp(i64::from(MIN_WIDTH), 3840) as i32
+            * dpi
+            / 96;
+        let height = entry["height"]
+            .as_i64()
+            .unwrap_or(640)
+            .clamp(i64::from(MIN_HEIGHT), 3840) as i32
+            * dpi
+            / 96;
+        let _ = SetWindowPos(
+            self.hwnd,
+            None,
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        self.remember_bounds();
+        self.layout();
+        instances::schedule(self.hwnd);
+    }
+
+    pub(super) fn startup_ready(&mut self) {
+        if let Some(path) = &self.group_ready {
+            if self.tabs.len() == self.startup_tabs
+                && self.tabs.iter().all(|tab| tab.controller.is_some())
+            {
+                let _ = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(path);
+                self.group_ready = None;
+            }
+        }
+    }
+
+    pub(super) fn startup_error(&self, error: &Error) {
+        if let Some(path) = &self.group_ready {
+            let _ = std::fs::write(path.with_extension("error"), error.to_string());
+        }
+    }
+}

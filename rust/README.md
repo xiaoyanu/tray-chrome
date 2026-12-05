@@ -18,7 +18,13 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 
 网页数据保存在 %LOCALAPPDATA%\TrayChromeRustPrototype\WebView2。通过托盘菜单选择「退出」时，浏览器将窗口位置、尺寸、不透明度、极简模式、HTTP(S) 标签顺序和选中项存到同级 session.json，下次启动时恢复。关闭窗口的 × 会收起到托盘。通过 --url 或 --tab 启动临时会话时，临时实例只读取设置，退出时保留普通会话的文件。并行运行的普通实例中，只有最先打开会话文件锁的实例可以保存。最近关闭列表保留本次运行内最多 20 个网页标签。
 
-目前 C# 版的书签、历史、脚本和 App 组尚待移植。
+## 书签、历史、脚本和 App 组
+
+- 底栏星标打开收藏菜单，可收藏当前页或进入独立的书签管理器。也可用 Ctrl+Shift+O。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，兼容浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
+- 底栏时钟或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
+- 底栏设置或 Ctrl+Shift+, 打开「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。变更后刷新网页生效。C# 的原生跨域 GM_xmlhttpRequest 尚未移植。
+- 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。保存的配置可以导入、导出、另存，支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
+- Rust 在 %LOCALAPPDATA%\TrayChromeRustPrototype 内保存自己的 Bookmarks.chrome.json、history.json、userscripts 和 app-groups。要带入 C# 数据，可以从管理器导入书签和组 JSON，或者在退出 Rust 后把原版 history.json 和受信任的 .user.js 文件复制到相应 Rust 目录。程序不会自动改写 C# 数据或迁移登录状态。
 
 命令行支持 --url、可重复的 --tab、--hidden、--size WIDTHxHEIGHT、--position X,Y、--clean 和 --unclean。尺寸和位置以物理像素计。
 
@@ -52,6 +58,15 @@ python .\scripts\benchmark.py --rust $rust --cs-framework $csFramework --cs-self
 每轮交替运行各发行版。窗口外部尺寸约为 900×650 物理像素，网页来自本机 HTTP 服务。首屏时间从启动进程算到页面加载并执行两次动画帧回调。三标签另外等待两个后台页面报告加载完成。显示和老板键隐藏后的内存各取三次采样的中位数。主进程和其 WebView2 子进程的私有内存分别记录，进程树数据为两者之和。脚本也记录工作集，工作集合计可能重复计入共享页。
 
 这是新进程与新网页配置的启动测试。操作系统缓存和 C# 独立版的解包缓存沿用正常机器状态。网页为轻量本地测试页，结果适用于本次机器、版本和测试负载。
+
+### 移植功能验收
+
+使用单独的 desktop-test 构建和隔离配置目录验证四个管理器及其实际浏览器操作。该测试需要 Node.js 24 和 Python 3.11。调试端口只在测试构建且显式设置测试变量时启用。
+
+~~~powershell
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --features desktop-test --target-dir target/library-test
+python .\scripts\library_check.py .\target\library-test\release\traychrome-rust.exe --output .\target\library-smoke
+~~~
 
 ### 原型实测结果
 

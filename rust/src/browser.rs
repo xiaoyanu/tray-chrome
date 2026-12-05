@@ -3,7 +3,8 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FindStartCompletedHandler,
-    Microsoft::Web::WebView2::Win32::*, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler,
 };
 use windows::{
     core::{Interface, BOOL, PWSTR},
@@ -16,6 +17,7 @@ pub(super) struct Tab {
     target: String,
     pub controller: Option<ICoreWebView2Controller>,
     muted_before_boss: Option<bool>,
+    scripts: Option<userscripts::Runtime>,
 }
 
 pub(super) unsafe fn begin(
@@ -38,10 +40,25 @@ pub(super) unsafe fn begin(
                         app.switch_tab(active.min(app.tabs.len() - 1), focus_address);
                     }
                 }),
-                Err(error) => show_error(hwnd, &error),
+                Err(error) => {
+                    mutate(|app| app.startup_error(&error));
+                    show_error(hwnd, &error);
+                }
             }
             Ok(())
         }));
+    #[cfg(feature = "desktop-test")]
+    if let Some(port) = std::env::var("TRAYCHROME_DESKTOP_TEST_PORT")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+    {
+        let options: ICoreWebView2EnvironmentOptions =
+            webview2_com::CoreWebView2EnvironmentOptions::default().into();
+        options.SetAdditionalBrowserArguments(&HSTRING::from(format!(
+            "--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"
+        )))?;
+        return CreateCoreWebView2EnvironmentWithOptions(None, profile, &options, &handler);
+    }
     CreateCoreWebView2EnvironmentWithOptions(None, profile, None, &handler)
 }
 
@@ -70,29 +87,24 @@ impl App {
                 let mut input = vec![0; GetWindowTextLengthW(self.toolbar.address) as usize + 1];
                 let length = GetWindowTextW(self.toolbar.address, &mut input) as usize;
                 let value = String::from_utf16_lossy(&input[..length]);
-                let target = address_target(value.trim());
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    if let Some(view) = tab.controller.as_ref().and_then(core) {
-                        if let Err(error) = navigate(&view, &target) {
-                            show_error(self.hwnd, &error);
-                            return;
-                        }
-                    }
-                    tab.target = target;
-                    self.address_focus = false;
-                    self.restore_focus();
-                }
+                self.navigate_active(address_target(value.trim()));
             }
             BACK | FORWARD | RELOAD => {
-                if let Some(view) = self.active_core() {
-                    let _ = match action {
-                        BACK => view.GoBack(),
-                        FORWARD => view.GoForward(),
-                        _ => view.Reload(),
-                    };
-                    self.address_focus = false;
-                    self.restore_focus();
+                if let Some(tab) = self.tabs.get(self.active) {
+                    let hwnd = self.hwnd;
+                    tab.with_view(move |view| {
+                        let result = match action {
+                            BACK => view.GoBack(),
+                            FORWARD => view.GoForward(),
+                            _ => view.Reload(),
+                        };
+                        if let Err(error) = result {
+                            show_error(hwnd, &error);
+                        }
+                    });
                 }
+                self.address_focus = false;
+                self.restore_focus();
             }
             TAB_BUTTON.. => {
                 if let Some(index) = self.tabs.iter().position(|tab| tab.id == action) {
@@ -131,6 +143,7 @@ impl App {
             target,
             controller: None,
             muted_before_boss: None,
+            scripts: None,
         });
         self.switch_tab(self.tabs.len() - 1, focus_address);
         let handler =
@@ -139,14 +152,19 @@ impl App {
                 mutate(|app| match ready {
                     Ok(controller) => {
                         if let Err(error) = app.initialize_tab(id, controller) {
+                            app.startup_error(&error);
                             show_error(hwnd, &error);
                         }
                     }
-                    Err(error) => show_error(hwnd, &error),
+                    Err(error) => {
+                        app.startup_error(&error);
+                        show_error(hwnd, &error);
+                    }
                 });
                 Ok(())
             }));
         if let Err(error) = environment.CreateCoreWebView2Controller(hwnd, &handler) {
+            self.startup_error(&error);
             show_error(hwnd, &error);
         }
     }
@@ -161,6 +179,7 @@ impl App {
         };
         let view = controller.CoreWebView2()?;
         let settings = view.Settings()?;
+        settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsWebMessageEnabled(false)?;
         if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
             settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
@@ -218,16 +237,87 @@ impl App {
             })),
             &mut 0,
         )?;
+        let root = self.data_root.clone();
+        view.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |view, args| {
+                if let (Some(view), Some(args)) = (view, args) {
+                    let mut success = BOOL::default();
+                    args.IsSuccess(&mut success)?;
+                    let mut status = 0;
+                    if let Ok(args) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                        let _ = args.HttpStatusCode(&mut status);
+                    }
+                    if success.as_bool() && status < 400 {
+                        let (url, title) = page_details(&view);
+                        history::record(&root, url, title);
+                    }
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+        let scripts = userscripts::attach(
+            &view,
+            self.data_root.clone(),
+            Box::new(move |url| {
+                SCRIPT_INSTALLS.with(|queue| queue.borrow_mut().push(url));
+                let _ = PostMessageW(Some(hwnd), SCRIPT_INSTALL, WPARAM(0), LPARAM(0));
+            }),
+            Box::new(move || {
+                let _ = PostMessageW(Some(hwnd), OPEN_PANEL, WPARAM(SETTINGS), LPARAM(0));
+            }),
+        )?;
+        self.tabs[index].scripts = Some(scripts);
         self.tabs[index].controller = Some(controller);
         if self.boss_hidden {
             self.mute_tabs(true);
         }
         self.layout();
-        navigate(&view, &self.tabs[index].target)?;
+        self.tabs[index].navigate(self.tabs[index].target.clone(), hwnd);
+        self.startup_ready();
         if self.visible && index == self.active && !self.locked {
             self.restore_focus();
         }
         Ok(())
+    }
+
+    unsafe fn navigate_active(&mut self, target: String) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.target = target.clone();
+            tab.navigate(target, self.hwnd);
+            self.address_focus = false;
+            self.restore_focus();
+        } else {
+            self.new_tab(target, false);
+        }
+        instances::schedule(self.hwnd);
+    }
+
+    pub(super) unsafe fn open_library_url(&mut self, url: String) {
+        self.address_focus = false;
+        self.show();
+        self.navigate_active(url);
+    }
+
+    pub(super) unsafe fn replace_tabs(&mut self, targets: Vec<String>) {
+        for tab in self.tabs.drain(..) {
+            if let Some(controller) = tab.controller {
+                let _ = controller.Close();
+            }
+            let _ = DestroyWindow(tab.button);
+        }
+        for target in targets {
+            self.new_tab(target, false);
+        }
+        if !self.tabs.is_empty() {
+            self.switch_tab(0, false);
+        }
+    }
+
+    pub(super) unsafe fn refresh_user_scripts(&self) {
+        for tab in &self.tabs {
+            tab.with_view(|_| {});
+        }
     }
 
     unsafe fn close_tab(&mut self, index: usize) {
@@ -261,6 +351,7 @@ impl App {
 
     unsafe fn switch_tab(&mut self, index: usize, focus_address: bool) {
         self.active = index;
+        instances::schedule(self.hwnd);
         self.address_focus = focus_address;
         self.refresh_tab(self.tabs[index].id, true);
         self.layout();
@@ -544,9 +635,9 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
         };
         match action {
             1 => {
-                if let Some(view) = app.tabs[index].controller.as_ref().and_then(core) {
+                app.tabs[index].with_view(|view| {
                     let _ = view.Reload();
-                }
+                });
             }
             2 => app.new_tab(app.tabs[index].session_url(), false),
             3 => app.close_tab(index),
@@ -563,6 +654,33 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
 }
 
 impl Tab {
+    unsafe fn with_view(&self, action: impl FnOnce(&ICoreWebView2) + 'static) {
+        let Some(view) = self.controller.as_ref().and_then(core) else {
+            return;
+        };
+        if let Some(runtime) = &self.scripts {
+            let _ = runtime.prepare(&view, action);
+        } else {
+            action(&view);
+        }
+    }
+
+    unsafe fn navigate(&self, target: String, hwnd: HWND) {
+        self.with_view(move |view| {
+            if let Err(error) = navigate(view, &target) {
+                show_error(hwnd, &error);
+            }
+        });
+    }
+
+    pub(super) fn page_details(&self) -> (String, String) {
+        self.controller
+            .as_ref()
+            .and_then(core)
+            .map(|view| unsafe { page_details(&view) })
+            .unwrap_or_else(|| (self.target.clone(), String::new()))
+    }
+
     pub(super) fn session_url(&self) -> String {
         let url = self
             .controller
@@ -584,8 +702,18 @@ impl Tab {
     }
 }
 
+unsafe fn page_details(view: &ICoreWebView2) -> (String, String) {
+    let (mut source, mut title) = (PWSTR::null(), PWSTR::null());
+    let _ = view.Source(&mut source);
+    let _ = view.DocumentTitle(&mut title);
+    (
+        CoTaskMemPWSTR::from(source).to_string(),
+        CoTaskMemPWSTR::from(title).to_string(),
+    )
+}
+
 unsafe fn navigate(view: &ICoreWebView2, target: &str) -> Result<()> {
-    if target == "about:blank" {
+    if matches!(target, "about:blank" | "https://traychrome.invalid/") {
         let page = include_str!("../../Resources/start-page.html")
             .replace(" autofocus required", " required");
         view.NavigateToString(&HSTRING::from(page))
