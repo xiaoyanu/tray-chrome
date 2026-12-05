@@ -4,7 +4,7 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FindStartCompletedHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, ZoomFactorChangedEventHandler,
 };
 use windows::{
     core::{Interface, BOOL, PWSTR},
@@ -18,16 +18,25 @@ pub(super) struct Tab {
     pub controller: Option<ICoreWebView2Controller>,
     muted_before_boss: Option<bool>,
     scripts: Option<userscripts::Runtime>,
+    pub zoom: f64,
+    desktop_ua: HSTRING,
+    zoom_site: Option<String>,
+    started: bool,
+    mode_in_flight: bool,
+    reload_for_mode: bool,
 }
 
 pub(super) unsafe fn begin(
     hwnd: HWND,
-    profile: PCWSTR,
+    profile: &std::path::Path,
     targets: Vec<String>,
     active: usize,
+    proxy: Option<&str>,
 ) -> Result<()> {
-    let handler =
-        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
+    let wide: Vec<u16> = profile.as_os_str().encode_wide().chain(Some(0)).collect();
+    let profile = PCWSTR(wide.as_ptr());
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |result, env| {
             let ready = result.and_then(|_| env.ok_or_else(|| Error::from(E_POINTER)));
             match ready {
                 Ok(env) => mutate(|app| {
@@ -41,25 +50,40 @@ pub(super) unsafe fn begin(
                     }
                 }),
                 Err(error) => {
+                    let error = if error.code().0 as u32 == 0x8007139F {
+                        Error::new(error.code(), "WebView2 配置仍被其他 TrayChrome 实例占用。关闭共享此浏览器数据的实例后再重试。")
+                    } else {
+                        error
+                    };
                     mutate(|app| app.startup_error(&error));
                     show_error(hwnd, &error);
                 }
             }
             Ok(())
-        }));
+        },
+    ));
+    let mut arguments = Vec::new();
+    if let Some(proxy) = proxy {
+        arguments.push(format!(
+            "--proxy-server={proxy} --proxy-bypass-list=localhost;127.0.0.1"
+        ));
+    }
     #[cfg(feature = "desktop-test")]
     if let Some(port) = std::env::var("TRAYCHROME_DESKTOP_TEST_PORT")
         .ok()
         .and_then(|port| port.parse::<u16>().ok())
     {
-        let options: ICoreWebView2EnvironmentOptions =
-            webview2_com::CoreWebView2EnvironmentOptions::default().into();
-        options.SetAdditionalBrowserArguments(&HSTRING::from(format!(
+        arguments.push(format!(
             "--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"
-        )))?;
-        return CreateCoreWebView2EnvironmentWithOptions(None, profile, &options, &handler);
+        ));
     }
-    CreateCoreWebView2EnvironmentWithOptions(None, profile, None, &handler)
+    if arguments.is_empty() {
+        return CreateCoreWebView2EnvironmentWithOptions(None, profile, None, &handler);
+    }
+    let options: ICoreWebView2EnvironmentOptions =
+        webview2_com::CoreWebView2EnvironmentOptions::default().into();
+    options.SetAdditionalBrowserArguments(&HSTRING::from(arguments.join(" ")))?;
+    CreateCoreWebView2EnvironmentWithOptions(None, profile, &options, &handler)
 }
 
 impl App {
@@ -144,6 +168,12 @@ impl App {
             controller: None,
             muted_before_boss: None,
             scripts: None,
+            zoom: self.preferences.default_zoom,
+            desktop_ua: HSTRING::new(),
+            zoom_site: None,
+            started: false,
+            mode_in_flight: false,
+            reload_for_mode: false,
         });
         self.switch_tab(self.tabs.len() - 1, focus_address);
         let handler =
@@ -179,6 +209,11 @@ impl App {
         };
         let view = controller.CoreWebView2()?;
         let settings = view.Settings()?;
+        let mut desktop_ua = PWSTR::null();
+        settings
+            .cast::<ICoreWebView2Settings2>()?
+            .UserAgent(&mut desktop_ua)?;
+        let desktop_ua = HSTRING::from(CoTaskMemPWSTR::from(desktop_ua).to_string());
         settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsWebMessageEnabled(false)?;
         if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
@@ -211,7 +246,14 @@ impl App {
         )?;
         view.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |_, _| {
+                PostMessageW(Some(hwnd), TAB_PAGE_ZOOM, WPARAM(id), LPARAM(0))?;
                 PostMessageW(Some(hwnd), TAB_DETAILS, WPARAM(id), LPARAM(0))
+            })),
+            &mut 0,
+        )?;
+        controller.add_ZoomFactorChanged(
+            &ZoomFactorChangedEventHandler::create(Box::new(move |_, _| {
+                PostMessageW(Some(hwnd), TAB_NATIVE_ZOOM, WPARAM(id), LPARAM(0))
             })),
             &mut 0,
         )?;
@@ -240,6 +282,7 @@ impl App {
         let root = self.data_root.clone();
         view.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |view, args| {
+                PostMessageW(Some(hwnd), TAB_PAGE_ZOOM, WPARAM(id), LPARAM(1))?;
                 if let (Some(view), Some(args)) = (view, args) {
                     let mut success = BOOL::default();
                     args.IsSuccess(&mut success)?;
@@ -264,21 +307,170 @@ impl App {
                 let _ = PostMessageW(Some(hwnd), SCRIPT_INSTALL, WPARAM(0), LPARAM(0));
             }),
             Box::new(move || {
-                let _ = PostMessageW(Some(hwnd), OPEN_PANEL, WPARAM(SETTINGS), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), OPEN_PANEL, WPARAM(SCRIPT_SETTINGS), LPARAM(0));
             }),
         )?;
         self.tabs[index].scripts = Some(scripts);
+        self.tabs[index].desktop_ua = desktop_ua;
         self.tabs[index].controller = Some(controller);
         if self.boss_hidden {
             self.mute_tabs(true);
         }
         self.layout();
-        self.tabs[index].navigate(self.tabs[index].target.clone(), hwnd);
-        self.startup_ready();
+        self.refresh_zoom(id, false);
+        self.apply_mode(index)?;
         if self.visible && index == self.active && !self.locked {
             self.restore_focus();
         }
         Ok(())
+    }
+
+    unsafe fn apply_mode(&mut self, index: usize) -> Result<()> {
+        let tab = &mut self.tabs[index];
+        if tab.mode_in_flight {
+            return Ok(());
+        }
+        let Some(view) = tab.controller.as_ref().and_then(core) else {
+            return Ok(());
+        };
+        let hwnd = self.hwnd;
+        let id = tab.id;
+        let generation = self.mode_generation;
+        page_display::mode(
+            &view,
+            self.preferences.mobile,
+            &tab.desktop_ua,
+            hwnd,
+            move || {
+                let _ = PostMessageW(Some(hwnd), TAB_MODE_READY, WPARAM(id), LPARAM(generation));
+            },
+        )?;
+        tab.mode_in_flight = true;
+        Ok(())
+    }
+
+    pub(super) unsafe fn finish_mode(&mut self, id: usize, generation: isize) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        self.tabs[index].mode_in_flight = false;
+        if self.mode_generation != generation {
+            if let Err(error) = self.apply_mode(index) {
+                show_error(self.hwnd, &error);
+            }
+            return;
+        }
+        let tab = &mut self.tabs[index];
+        if !tab.started {
+            tab.started = true;
+            tab.navigate(tab.target.clone(), self.hwnd);
+            self.startup_ready();
+        } else if std::mem::take(&mut tab.reload_for_mode) {
+            tab.with_view(|view| {
+                let _ = view.Reload();
+            });
+        }
+        self.refresh_zoom(id, true);
+    }
+
+    pub(super) unsafe fn change_preferences(&mut self, updated: preferences::Preferences) {
+        let mode_changed = updated.mobile != self.preferences.mobile;
+        let zoom_changed = updated.default_zoom != self.preferences.default_zoom;
+        self.preferences = updated;
+        if mode_changed {
+            self.mode_generation += 1;
+            for index in 0..self.tabs.len() {
+                let tab = &mut self.tabs[index];
+                tab.reload_for_mode = index == self.active && tab.session_url() != "about:blank";
+                if let Err(error) = self.apply_mode(index) {
+                    show_error(self.hwnd, &error);
+                }
+            }
+        }
+        if zoom_changed {
+            let ids: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
+            for tab in &mut self.tabs {
+                if tab.zoom_site.is_none() {
+                    tab.zoom = self.preferences.default_zoom;
+                }
+            }
+            for id in ids {
+                self.refresh_zoom(id, true);
+            }
+        }
+    }
+
+    pub(super) unsafe fn refresh_zoom(&mut self, id: usize, reread: bool) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        let site = preferences::site(&tab.session_url());
+        if let Some(site) = &site {
+            if reread || tab.zoom_site.as_ref() != Some(site) {
+                tab.zoom =
+                    preferences::site_zoom(&self.data_root, site, self.preferences.default_zoom);
+            }
+        } else if tab.zoom_site.is_some() {
+            tab.zoom = self.preferences.default_zoom;
+        }
+        tab.zoom_site = site;
+        tab.apply_zoom(self.preferences.mobile);
+        if index == self.active && GetFocus() != self.toolbar.zoom_input {
+            self.update_zoom_input();
+        }
+    }
+
+    pub(super) unsafe fn native_zoom_changed(&mut self, id: usize) {
+        let Some(tab) = self.tabs.get(self.active).filter(|tab| tab.id == id) else {
+            return;
+        };
+        let Some(controller) = &tab.controller else {
+            return;
+        };
+        let mut factor = 1.0;
+        let expected = if self.preferences.mobile {
+            1.0
+        } else {
+            tab.zoom
+        };
+        if controller.ZoomFactor(&mut factor).is_ok() && (factor - expected).abs() >= 0.001 {
+            self.set_page_zoom((tab.zoom * factor / expected).clamp(0.3, 3.0));
+        }
+    }
+
+    pub(super) fn page_zoom(&self) -> f64 {
+        self.tabs
+            .get(self.active)
+            .map_or(self.preferences.default_zoom, |tab| tab.zoom)
+    }
+
+    pub(super) unsafe fn update_zoom_input(&self) {
+        let value = HSTRING::from(preferences::zoom_text(self.page_zoom()));
+        let _ = SetWindowTextW(self.toolbar.zoom_input, &value);
+    }
+
+    pub(super) unsafe fn set_page_zoom(&mut self, factor: f64) {
+        let Some(current) = self.tabs.get(self.active) else {
+            return;
+        };
+        let site = preferences::site(&current.session_url());
+        if let Some(site) = &site {
+            if let Err(error) = preferences::save_zoom(&self.data_root, site.clone(), factor) {
+                show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+                return;
+            }
+        }
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index == self.active
+                || (site.is_some() && preferences::site(&tab.session_url()) == site)
+            {
+                tab.zoom = factor;
+                tab.zoom_site = site.clone();
+                tab.apply_zoom(self.preferences.mobile);
+            }
+        }
+        self.update_zoom_input();
     }
 
     unsafe fn navigate_active(&mut self, target: String) {
@@ -354,6 +546,8 @@ impl App {
         instances::schedule(self.hwnd);
         self.address_focus = focus_address;
         self.refresh_tab(self.tabs[index].id, true);
+        self.refresh_zoom(self.tabs[index].id, true);
+        self.update_zoom_input();
         self.layout();
         if self.visible && !self.locked {
             self.restore_focus();
@@ -493,9 +687,15 @@ impl App {
         let px = |v| v * dpi / 96;
         let preview = self.opacity_preview.is_some();
         self.toolbar.update_fonts(dpi);
-        let bands = ui::Bands::new(dpi, client.bottom, self.clean, self.tabs.len(), preview);
+        let bands = ui::Bands::new(
+            dpi,
+            client.bottom,
+            self.clean,
+            self.tabs.len(),
+            preview || self.zoom_open,
+        );
         self.toolbar
-            .arrange(client.right, &bands, self.clean, preview);
+            .arrange(client.right, &bands, self.clean, preview, self.zoom_open);
         let edge = bands.edge;
         let tabs_y = edge + bands.row;
         let tab_room = client.right - 2 * edge - bands.row;
@@ -654,6 +854,21 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
 }
 
 impl Tab {
+    pub(super) unsafe fn close(self) {
+        if let Some(controller) = self.controller {
+            let _ = controller.Close();
+        }
+        let _ = DestroyWindow(self.button);
+    }
+
+    unsafe fn apply_zoom(&self, mobile: bool) {
+        if let Some(controller) = &self.controller {
+            if let Some(view) = core(controller) {
+                let _ = page_display::zoom(controller, &view, mobile, self.zoom);
+            }
+        }
+    }
+
     unsafe fn with_view(&self, action: impl FnOnce(&ICoreWebView2) + 'static) {
         let Some(view) = self.controller.as_ref().and_then(core) else {
             return;
@@ -666,6 +881,9 @@ impl Tab {
     }
 
     unsafe fn navigate(&self, target: String, hwnd: HWND) {
+        if !self.started {
+            return;
+        }
         self.with_view(move |view| {
             if let Err(error) = navigate(view, &target) {
                 show_error(hwnd, &error);

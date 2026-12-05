@@ -48,6 +48,10 @@ pub(super) struct Toolbar {
     pub slider_label: HWND,
     pub more: HWND,
     pub bookmarks: HWND,
+    zoom: HWND,
+    pub zoom_input: HWND,
+    zoom_down: HWND,
+    zoom_up: HWND,
     history: HWND,
     settings: HWND,
     drag: HWND,
@@ -62,6 +66,17 @@ pub(super) struct Toolbar {
 }
 
 impl Toolbar {
+    pub fn zoom_has_focus(&self, focus: HWND) -> bool {
+        [
+            self.zoom_input,
+            self.zoom,
+            self.zoom_down,
+            self.zoom_up,
+            self.more,
+        ]
+        .contains(&focus)
+    }
+
     pub unsafe fn create(hwnd: HWND, instance: HINSTANCE) -> Result<Self> {
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -99,6 +114,17 @@ impl Toolbar {
             add: button(w!("新建标签页"), NEW)?,
             more: button(w!("更多"), MORE)?,
             bookmarks: button(w!("收藏夹"), BOOKMARKS)?,
+            zoom: button(w!("缩放"), ZOOM)?,
+            zoom_input: control(
+                hwnd,
+                instance,
+                w!("EDIT"),
+                w!("80"),
+                ZOOM_INPUT,
+                (ES_AUTOHSCROLL | ES_CENTER) as u32,
+            )?,
+            zoom_down: button(w!("−"), ZOOM_DOWN)?,
+            zoom_up: button(w!("+"), ZOOM_UP)?,
             history: button(w!("历史记录"), HISTORY)?,
             settings: button(w!("设置"), SETTINGS)?,
             drag: button(w!("拖动窗口"), DRAG)?,
@@ -125,6 +151,7 @@ impl Toolbar {
             Some(WPARAM(1)),
             Some(LPARAM(w!("搜索或输入网址").0 as isize)),
         );
+        SendMessageW(toolbar.zoom_input, EM_SETLIMITTEXT, Some(WPARAM(10)), None);
         SendMessageW(
             toolbar.slider,
             TBM_SETRANGEMAX,
@@ -172,6 +199,10 @@ impl Toolbar {
             (self.more, w!("更多")),
             (self.bookmarks, w!("收藏夹")),
             (self.history, w!("历史记录 (Ctrl+H)")),
+            (self.zoom, w!("调整网页缩放比例")),
+            (self.zoom_input, w!("缩放百分比（30–300）")),
+            (self.zoom_down, w!("缩小")),
+            (self.zoom_up, w!("放大")),
             (self.settings, w!("设置 (Ctrl+Shift+,)")),
             (self.bottom_drag, w!("拖动窗口")),
         ] {
@@ -203,7 +234,7 @@ impl Toolbar {
             selected: make_font("Segoe UI", 12 * dpi / 96, FW_SEMIBOLD),
             icons: make_font("Segoe MDL2 Assets", 14 * dpi / 96, FW_NORMAL),
         };
-        for control in [self.address, self.slider_label] {
+        for control in [self.address, self.slider_label, self.zoom_input] {
             if !next.normal.is_invalid() {
                 SendMessageW(
                     control,
@@ -216,10 +247,18 @@ impl Toolbar {
         *fonts = next;
     }
 
-    pub unsafe fn arrange(&self, width: i32, bands: &Bands, clean: bool, preview: bool) {
+    pub unsafe fn arrange(
+        &self,
+        width: i32,
+        bands: &Bands,
+        clean: bool,
+        preview: bool,
+        zoom_open: bool,
+    ) {
         let edge = bands.edge;
         let row = bands.row;
         let right = width - edge;
+        let slot = row.min(((width - 2 * edge) / 8).max(1));
         for (button, x, y, w, h) in [
             (self.drag, edge, edge, row, row),
             (self.find, edge + row, edge, row, row),
@@ -232,16 +271,16 @@ impl Toolbar {
             ),
             (self.lock, right - 2 * row, edge, row, row),
             (self.hide, right - row, edge, row, row),
-            (self.back, edge, bands.bottom_top, row, row),
-            (self.forward, edge + row, bands.bottom_top, row, row),
-            (self.reload, edge + 2 * row, bands.bottom_top, row, row),
-            (self.bookmarks, edge + 3 * row, bands.bottom_top, row, row),
-            (self.history, edge + 4 * row, bands.bottom_top, row, row),
+            (self.back, edge, bands.bottom_top, slot, row),
+            (self.forward, edge + slot, bands.bottom_top, slot, row),
+            (self.reload, edge + 2 * slot, bands.bottom_top, slot, row),
+            (self.bookmarks, edge + 3 * slot, bands.bottom_top, slot, row),
+            (self.history, edge + 4 * slot, bands.bottom_top, slot, row),
         ] {
             place(button, !clean, x, y, w, h);
         }
-        let full = width >= 2 * edge + row * 19 / 2;
-        let drag = width >= 2 * edge + row * 21 / 2;
+        let full = width >= 2 * edge + row * 10;
+        let drag = width >= 2 * edge + row * 11;
         place(
             self.pin,
             !clean && full,
@@ -253,26 +292,34 @@ impl Toolbar {
         place(
             self.opacity,
             !clean && full,
-            edge + 6 * row,
+            edge + 7 * row,
             bands.bottom_top,
-            row * 3 / 2,
+            row,
             row,
         );
-        let settings_x = edge + if full { row * 15 / 2 } else { row * 5 };
+        place(
+            self.zoom,
+            !clean,
+            edge + slot * if full { 6 } else { 5 },
+            bands.bottom_top,
+            slot,
+            row,
+        );
+        let settings_x = edge + slot * if full { 8 } else { 6 };
         place(
             self.settings,
             !clean,
             settings_x,
             bands.bottom_top,
-            row,
+            slot,
             row,
         );
         place(
             self.more,
             !clean,
-            settings_x + row,
+            settings_x + slot,
             bands.bottom_top,
-            row,
+            slot,
             row,
         );
         place(
@@ -300,6 +347,19 @@ impl Toolbar {
             (width - 3 * edge - label_width).max(1),
             row,
         );
+        let zoom_x = (right - row * 4).max(edge);
+        let zoom_y = bands.web_bottom;
+        let show_zoom = !clean && zoom_open;
+        place(self.zoom_down, show_zoom, zoom_x, zoom_y, row, row);
+        place(
+            self.zoom_input,
+            show_zoom,
+            zoom_x + row,
+            zoom_y + row / 5,
+            row * 2,
+            row * 3 / 5,
+        );
+        place(self.zoom_up, show_zoom, zoom_x + row * 3, zoom_y, row, row);
     }
 }
 
@@ -533,6 +593,7 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
         MORE => (0xe712, "…"),
         BOOKMARKS => (0xe734, "★"),
         HISTORY => (0xe81c, "◷"),
+        ZOOM => (0xe71e, "⌕"),
         SETTINGS => (0xe713, "⚙"),
         _ => (0, ""),
     };

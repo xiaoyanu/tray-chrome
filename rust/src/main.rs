@@ -8,6 +8,9 @@ mod history;
 mod instances;
 mod library;
 mod manager;
+mod page_display;
+mod preferences;
+mod proxy;
 mod state;
 mod ui;
 mod userscripts;
@@ -45,6 +48,11 @@ const MANAGER_REPLY: u32 = WM_APP + 9;
 const INSTANCE_UPDATE: u32 = WM_APP + 10;
 const SCRIPT_INSTALL: u32 = WM_APP + 11;
 const SCRIPTS_CHANGED: u32 = WM_APP + 12;
+const TAB_MODE_READY: u32 = WM_APP + 13;
+const TAB_PAGE_ZOOM: u32 = WM_APP + 14;
+const TAB_NATIVE_ZOOM: u32 = WM_APP + 15;
+const PROXY_EXITED: u32 = WM_APP + 16;
+const ZOOM_FOCUS_CHANGED: u32 = WM_APP + 17;
 const LOCK: usize = 1;
 const BOSS: usize = 2;
 const EXIT: usize = 3;
@@ -75,6 +83,15 @@ const BOOKMARK_MANAGER: usize = 27;
 const GROUP_MANAGER: usize = 28;
 const ADD_BOOKMARK: usize = 29;
 const SHOW_INSTANCE: usize = 30;
+const MOBILE: usize = 31;
+const ZOOM: usize = 32;
+const ZOOM_DOWN: usize = 33;
+const ZOOM_UP: usize = 34;
+const ZOOM_RESET: usize = 35;
+const ZOOM_INPUT: usize = 36;
+const PROXY_TOGGLE: usize = 37;
+const PROXY_RESTART: usize = 38;
+const SCRIPT_SETTINGS: usize = 39;
 const TAB_BUTTON: usize = 100;
 const MIN_WIDTH: i32 = 280;
 const MIN_HEIGHT: i32 = 220;
@@ -93,6 +110,12 @@ struct App {
     active: usize,
     next_tab: usize,
     environment: Option<ICoreWebView2Environment>,
+    preferences: preferences::Preferences,
+    profile: PathBuf,
+    mode_generation: isize,
+    zoom_open: bool,
+    running_proxy: preferences::Proxy,
+    proxy_restart: Option<proxy::Restart>,
     visible: bool,
     locked: bool,
     pinned: bool,
@@ -346,6 +369,11 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         icon_path,
     } = launch;
     let opacity = saved.opacity;
+    let preferences = preferences::Preferences::load(&data_root)
+        .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
+    let running_proxy =
+        preferences::Proxy::parse(preferences.proxy.enabled, &preferences.proxy.address)
+            .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     let custom_icon = icon_path
         .as_deref()
         .map(groups::load_icon)
@@ -431,6 +459,12 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             active: 0,
             next_tab: TAB_BUTTON,
             environment: None,
+            preferences,
+            profile: profile.clone(),
+            mode_generation: 0,
+            zoom_open: false,
+            running_proxy: running_proxy.clone(),
+            proxy_restart: None,
             visible,
             locked: false,
             pinned: false,
@@ -465,8 +499,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         app.layout();
         app.remember_bounds();
     });
-    let profile: Vec<u16> = profile.as_os_str().encode_wide().chain(Some(0)).collect();
-    browser::begin(hwnd, PCWSTR(profile.as_ptr()), targets, active)?;
+    browser::begin(hwnd, &profile, targets, active, running_proxy.active())?;
     instances::schedule(hwnd);
 
     let mut message = MSG::default();
@@ -494,6 +527,24 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
                     .as_ref()
                     .is_some_and(|app| app.toolbar.address == message.hwnd)
             });
+            let zoom_open =
+                APP.with(|state| state.borrow().as_ref().is_some_and(|app| app.zoom_open));
+            if zoom_open && message.wParam.0 as u16 == VK_ESCAPE.0 {
+                mutate(|app| app.close_zoom());
+                continue;
+            }
+            if message.wParam.0 as u16 == VK_RETURN.0 {
+                let enter_zoom = APP.with(|state| {
+                    state
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|app| app.toolbar.zoom_input == message.hwnd)
+                });
+                if enter_zoom {
+                    mutate(|app| app.commit_zoom());
+                    continue;
+                }
+            }
             if message.wParam.0 as u16 == VK_ESCAPE.0 {
                 let slider_open = APP.with(|state| {
                     state
@@ -613,12 +664,18 @@ unsafe extern "system" fn window_proc(
         INSTANCE_UPDATE => mutate(|app| instances::apply(app)),
         SCRIPTS_CHANGED => mutate(|app| app.refresh_user_scripts()),
         WM_TIMER if instances::timer(hwnd, wparam.0) => {}
+        PROXY_EXITED | WM_TIMER if msg == PROXY_EXITED || wparam.0 == proxy::RESTART_TIMER => {
+            if let Err(error) = proxy::finish_restart(hwnd, msg == PROXY_EXITED) {
+                show_error(hwnd, &error);
+            }
+        }
         SCRIPT_INSTALL => {
             let url = SCRIPT_INSTALLS.with(|queue| queue.borrow_mut().pop());
             if let Some(url) = url {
                 manager::open(Panel::Settings, Some(url));
             }
         }
+        OPEN_PANEL if wparam.0 == SETTINGS => manager::open_browser_settings(),
         OPEN_PANEL => manager::open(
             match wparam.0 {
                 BOOKMARK_MANAGER => Panel::Bookmarks,
@@ -629,9 +686,15 @@ unsafe extern "system" fn window_proc(
             None,
         ),
         TAB_MENU => browser::tab_menu(hwnd, wparam.0),
+        ZOOM_FOCUS_CHANGED => mutate(|app| app.zoom_focus_changed()),
+        TAB_MODE_READY => mutate(|app| app.finish_mode(wparam.0, lparam.0)),
+        TAB_PAGE_ZOOM => mutate(|app| app.refresh_zoom(wparam.0, lparam.0 != 0)),
+        TAB_NATIVE_ZOOM => mutate(|app| app.native_zoom_changed(wparam.0)),
         WM_COMMAND => {
             if wparam.0 >> 16 == 0 {
                 mutate(|app| app.action(wparam.0 & 0xffff));
+            } else if wparam.0 & 0xffff == ZOOM_INPUT && wparam.0 >> 16 == EN_KILLFOCUS as usize {
+                let _ = PostMessageW(Some(hwnd), ZOOM_FOCUS_CHANGED, WPARAM(0), LPARAM(0));
             }
         }
         ACTION | WM_HOTKEY => mutate(|app| app.action(wparam.0)),
@@ -658,6 +721,14 @@ unsafe extern "system" fn window_proc(
             app.remember_bounds();
             instances::schedule(app.hwnd);
         }),
+        WM_ACTIVATE if wparam.0 & 0xffff != WA_INACTIVE as usize => {
+            mutate(|app| {
+                if let Some(id) = app.active_tab_id() {
+                    let _ = PostMessageW(Some(hwnd), TAB_PAGE_ZOOM, WPARAM(id), LPARAM(1));
+                }
+            });
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_DPICHANGED => {
             let area = &*(lparam.0 as *const RECT);
             let _ = MoveWindow(
@@ -695,11 +766,17 @@ unsafe fn tray_menu(hwnd: HWND) {
 }
 
 unsafe fn more_menu(hwnd: HWND) {
-    let Some((button, pinned, clean)) = APP.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .map(|app| (app.toolbar.more, app.pinned, app.clean))
+    let Some((button, pinned, clean, mobile, proxy_enabled, proxy_pending)) = APP.with(|state| {
+        state.borrow().as_ref().map(|app| {
+            (
+                app.toolbar.more,
+                app.pinned,
+                app.clean,
+                app.preferences.mobile,
+                app.preferences.proxy.enabled,
+                app.proxy_pending(),
+            )
+        })
     }) else {
         return;
     };
@@ -709,12 +786,13 @@ unsafe fn more_menu(hwnd: HWND) {
     for (command, label, checked) in [
         (BOOKMARKS, w!("收藏夹"), false),
         (HISTORY, w!("历史记录"), false),
-        (SETTINGS, w!("设置  Ctrl+Shift+,"), false),
         (GROUP_MANAGER, w!("App 组管理"), false),
         (PIN, w!("窗口置顶"), pinned),
         (CLEAN, w!("极简模式  Ctrl+Shift+B"), clean),
         (OPACITY, w!("窗口不透明度"), false),
         (REOPEN, w!("重新打开关闭的标签页  Ctrl+Shift+T"), false),
+        (ZOOM, w!("缩放"), false),
+        (MOBILE, w!("手机模式"), mobile),
     ] {
         let flags = if checked {
             MF_STRING | MF_CHECKED
@@ -723,6 +801,31 @@ unsafe fn more_menu(hwnd: HWND) {
         };
         let _ = AppendMenuW(menu, flags, command, label);
     }
+    if let Ok(proxy_menu) = CreatePopupMenu() {
+        let flags = MF_STRING
+            | if proxy_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(proxy_menu, flags, PROXY_TOGGLE, w!("启用代理"));
+        let _ = AppendMenuW(proxy_menu, MF_STRING, SETTINGS, w!("代理设置"));
+        let _ = AppendMenuW(
+            proxy_menu,
+            MF_STRING,
+            PROXY_RESTART,
+            w!("重启实例（使代理生效）"),
+        );
+        let label = if proxy_pending {
+            w!("代理（等待重启）")
+        } else {
+            w!("代理")
+        };
+        if AppendMenuW(menu, MF_POPUP, proxy_menu.0 as usize, label).is_err() {
+            let _ = DestroyMenu(proxy_menu);
+        }
+    }
+    let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置  Ctrl+Shift+,"));
     let selection = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_BOTTOMALIGN,
@@ -756,10 +859,60 @@ impl App {
             BOOKMARKS => {
                 let _ = PostMessageW(Some(self.hwnd), BOOKMARK_MENU, WPARAM(0), LPARAM(0));
             }
-            BOOKMARK_MANAGER | HISTORY | SETTINGS | GROUP_MANAGER => {
+            BOOKMARK_MANAGER | HISTORY | SETTINGS | SCRIPT_SETTINGS | GROUP_MANAGER => {
                 let _ = PostMessageW(Some(self.hwnd), OPEN_PANEL, WPARAM(action), LPARAM(0));
             }
             ADD_BOOKMARK => self.bookmark_current(),
+            MOBILE => {
+                let mobile = !self.preferences.mobile;
+                if let Err(error) = self.update_preferences(|prefs| prefs.mobile = mobile) {
+                    show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+                }
+            }
+            PROXY_TOGGLE => {
+                let result = preferences::Proxy::parse(
+                    !self.preferences.proxy.enabled,
+                    &self.preferences.proxy.address,
+                )
+                .and_then(|proxy| self.update_preferences(|prefs| prefs.proxy = proxy));
+                if let Err(error) = result {
+                    show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+                } else {
+                    manager::proxy_toggled(self.preferences.proxy.enabled, self.proxy_pending());
+                }
+            }
+            PROXY_RESTART => {
+                if let Err(error) = self.begin_proxy_restart() {
+                    show_error(self.hwnd, &error);
+                }
+            }
+            ZOOM => {
+                if self.zoom_open {
+                    self.close_zoom();
+                } else if !self.clean {
+                    self.opacity_preview = None;
+                    self.zoom_open = true;
+                    self.update_zoom_input();
+                    self.layout();
+                    let _ = SetFocus(Some(self.toolbar.zoom_input));
+                    SendMessageW(
+                        self.toolbar.zoom_input,
+                        EM_SETSEL,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(-1)),
+                    );
+                }
+            }
+            ZOOM_DOWN | ZOOM_UP => {
+                let step = if action == ZOOM_UP { 0.1 } else { -0.1 };
+                let current = if self.zoom_open {
+                    self.zoom_input_value().unwrap_or_else(|| self.page_zoom())
+                } else {
+                    self.page_zoom()
+                };
+                self.set_page_zoom(((current + step) * 100.0).round().clamp(30.0, 300.0) / 100.0);
+            }
+            ZOOM_RESET => self.set_page_zoom(self.preferences.default_zoom),
             BOSS | TRAY_SHOW => {
                 if self.visible && !IsIconic(self.hwnd).as_bool() {
                     self.hide(action == BOSS);
@@ -774,6 +927,7 @@ impl App {
             CLEAN => {
                 self.clean = !self.clean;
                 self.opacity_preview = None;
+                self.zoom_open = false;
                 self.address_focus = false;
                 self.layout();
                 self.restore_focus();
@@ -783,6 +937,7 @@ impl App {
                 self.sync_topmost();
             }
             OPACITY => {
+                self.zoom_open = false;
                 if self.opacity_preview.is_some() {
                     self.opacity_preview = None;
                     self.layout();
@@ -803,6 +958,55 @@ impl App {
                 let _ = SetFocus(Some(self.toolbar.opacity));
             }
             _ => self.browser_action(action),
+        }
+    }
+
+    fn update_preferences(
+        &mut self,
+        apply: impl FnOnce(&mut preferences::Preferences),
+    ) -> std::io::Result<()> {
+        let updated = preferences::Preferences::update(&self.data_root, apply)?;
+        unsafe { self.change_preferences(updated) };
+        Ok(())
+    }
+
+    unsafe fn zoom_input_value(&self) -> Option<f64> {
+        let mut input = [0u16; 64];
+        let length = GetWindowTextW(self.toolbar.zoom_input, &mut input) as usize;
+        preferences::parse_zoom(&String::from_utf16_lossy(&input[..length]))
+    }
+
+    unsafe fn commit_zoom(&mut self) {
+        if let Some(factor) = self.zoom_input_value() {
+            self.set_page_zoom(factor);
+            self.close_zoom();
+        } else {
+            self.update_zoom_input();
+            SendMessageW(
+                self.toolbar.zoom_input,
+                EM_SETSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+        }
+    }
+
+    unsafe fn close_zoom(&mut self) {
+        self.zoom_open = false;
+        self.layout();
+        self.restore_focus();
+    }
+
+    unsafe fn zoom_focus_changed(&mut self) {
+        if self.zoom_open && !self.toolbar.zoom_has_focus(GetFocus()) {
+            if let Some(factor) = self
+                .zoom_input_value()
+                .filter(|factor| *factor != self.page_zoom())
+            {
+                self.set_page_zoom(factor);
+            }
+            self.zoom_open = false;
+            self.layout();
         }
     }
 
@@ -937,6 +1141,9 @@ impl App {
         if !self.tabs.is_empty() {
             self.saved.tabs = self.tabs.iter().map(Tab::session_url).collect();
             self.saved.active = self.active;
+        } else if let Some(restart) = &self.proxy_restart {
+            self.saved.tabs = restart.targets.clone();
+            self.saved.active = restart.active;
         }
         self.saved.opacity = self.opacity;
         self.saved.clean = self.clean;
@@ -1038,6 +1245,9 @@ unsafe fn shortcut(key: u32) -> Option<usize> {
         (true, false, false, 0x46) => Some(FIND),
         (true, false, true, 0x4f) => Some(BOOKMARK_MANAGER),
         (true, false, true, 0xbc) => Some(SETTINGS),
+        (true, false, _, 0xbb | 0x6b) => Some(ZOOM_UP),
+        (true, false, _, 0xbd | 0x6d) => Some(ZOOM_DOWN),
+        (true, false, false, 0x30 | 0x60) => Some(ZOOM_RESET),
         (true, false, false, 0x48) => Some(HISTORY),
         (true, false, false, 0x44) => Some(ADD_BOOKMARK),
         (true, false, false, 0x54) => Some(NEW),

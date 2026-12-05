@@ -55,6 +55,8 @@ struct Window {
     generation: u64,
     controller: Option<ICoreWebView2Controller>,
     install: Option<String>,
+    browser_tab: bool,
+    ready: bool,
 }
 
 thread_local! {
@@ -91,18 +93,27 @@ struct Reply {
 static REPLIES: OnceLock<Mutex<Vec<Reply>>> = OnceLock::new();
 
 pub(super) unsafe fn open(panel: Panel, install: Option<String>) {
+    open_at(panel, install, false);
+}
+
+pub(super) unsafe fn open_browser_settings() {
+    open_at(Panel::Settings, None, true);
+}
+
+unsafe fn open_at(panel: Panel, install: Option<String>, browser_tab: bool) {
     if let Some((hwnd, ready)) = WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
         let existing = windows.get_mut(&panel)?;
         if install.is_some() {
             existing.install = install.clone();
         }
-        Some((existing.hwnd, existing.controller.is_some()))
+        existing.browser_tab = browser_tab;
+        Some((existing.hwnd, existing.ready))
     }) {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
-        if install.is_some() && ready {
-            show_install(panel);
+        if panel == Panel::Settings && ready {
+            show_settings_tab(panel);
         }
         return;
     }
@@ -117,7 +128,7 @@ pub(super) unsafe fn open(panel: Panel, install: Option<String>) {
     }) else {
         return;
     };
-    let result = unsafe { create(panel, instance, &environment, root, install) };
+    let result = unsafe { create(panel, instance, &environment, root, install, browser_tab) };
     if let Err(err) = result {
         show_error(HWND::default(), &err);
     }
@@ -129,6 +140,7 @@ unsafe fn create(
     environment: &ICoreWebView2Environment,
     root: PathBuf,
     install: Option<String>,
+    browser_tab: bool,
 ) -> Result<()> {
     let atom = RegisterClassW(&WNDCLASSW {
         lpfnWndProc: Some(proc),
@@ -168,6 +180,8 @@ unsafe fn create(
                 generation,
                 controller: None,
                 install,
+                browser_tab,
+                ready: false,
             },
         );
     });
@@ -320,11 +334,25 @@ unsafe fn post(panel: Panel, json: Value) {
     }
 }
 
-unsafe fn show_install(panel: Panel) {
-    let url = WINDOWS.with(|windows| windows.borrow_mut().get_mut(&panel)?.install.take());
+unsafe fn show_settings_tab(panel: Panel) {
+    let Some((browser_tab, url)) = WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        let window = windows.get_mut(&panel)?;
+        Some((window.browser_tab, window.install.take()))
+    }) else {
+        return;
+    };
+    post(panel, json!({"event":"settings_tab","browser":browser_tab}));
     if let Some(url) = url {
         post(panel, json!({"event":"script_install","url":url}));
     }
+}
+
+pub(super) unsafe fn proxy_toggled(enabled: bool, pending: bool) {
+    post(
+        Panel::Settings,
+        json!({"event":"proxy_toggled","enabled":enabled,"pending":pending}),
+    );
 }
 
 unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, request: Request) {
@@ -348,8 +376,29 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         panel == Panel::Settings && matches!(op.as_str(), "save" | "toggle" | "delete");
     let local = match (panel, op.as_str()) {
         (_, "ready") => {
-            show_install(panel);
+            WINDOWS.with(|windows| {
+                if let Some(window) = windows.borrow_mut().get_mut(&panel) {
+                    window.ready = true;
+                }
+            });
+            if panel == Panel::Settings {
+                show_settings_tab(panel);
+            }
             Some(Ok(Value::Null))
+        }
+        (Panel::Settings, "browser_get" | "browser_save") => {
+            Some(browser_settings(op.as_str(), &args))
+        }
+        (Panel::Settings, "proxy_restart") => {
+            let hwnd = APP.with(|state| state.borrow().as_ref().map(|app| app.hwnd));
+            Some(
+                hwnd.ok_or_else(|| invalid("浏览器尚未就绪"))
+                    .and_then(|hwnd| {
+                        PostMessageW(Some(hwnd), ACTION, WPARAM(PROXY_RESTART), LPARAM(0))
+                            .map_err(io::Error::other)?;
+                        Ok(Value::Null)
+                    }),
+            )
         }
         (Panel::Bookmarks | Panel::History, "open_url") => {
             let result = args["url"]
@@ -446,6 +495,43 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         }
         send_reply(panel, id, Err(err));
     }
+}
+
+fn browser_settings(op: &str, args: &Value) -> io::Result<Value> {
+    if op == "browser_save" {
+        let mobile = args["mobile"]
+            .as_bool()
+            .ok_or_else(|| invalid("请选择浏览器模式"))?;
+        let zoom = args["zoom"]
+            .as_str()
+            .and_then(preferences::parse_zoom)
+            .ok_or_else(|| invalid("请输入 30–300 之间的缩放百分比"))?;
+        let enabled = args["enabled"]
+            .as_bool()
+            .ok_or_else(|| invalid("请选择是否启用代理"))?;
+        let proxy =
+            preferences::Proxy::parse(enabled, args["address"].as_str().unwrap_or_default())?;
+        let mut result = Err(invalid("浏览器尚未就绪"));
+        mutate(|app| {
+            result = app.update_preferences(|prefs| {
+                prefs.mobile = mobile;
+                prefs.default_zoom = zoom;
+                prefs.proxy = proxy;
+            })
+        });
+        result?;
+    }
+    APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref().ok_or_else(|| invalid("浏览器尚未就绪"))?;
+        Ok(json!({
+            "mobile": app.preferences.mobile,
+            "zoom": preferences::zoom_text(app.preferences.default_zoom),
+            "enabled": app.preferences.proxy.enabled,
+            "address": app.preferences.proxy.address,
+            "pending": app.proxy_pending()
+        }))
+    })
 }
 
 fn open_folder(path: &Path) -> io::Result<Value> {

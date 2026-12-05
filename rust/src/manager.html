@@ -11,6 +11,15 @@ body { margin:0; min-width:320px }
 nav { display:flex; padding:10px 16px 0; gap:5px; border-bottom:1px solid #505054 }
 nav button { background:transparent; border-color:transparent; border-radius:4px 4px 0 0 }
 nav .chosen { background:#414145; border-color:#54545a }
+#browser-settings { display:grid; gap:14px; max-width:640px }
+#browser-settings[hidden] { display:none }
+#browser-settings fieldset { border:1px solid #54545a; border-radius:6px; display:grid; gap:10px; padding:12px }
+#browser-settings .choices { display:flex; flex-wrap:wrap; gap:16px }
+#browser-settings label { display:flex; gap:8px; align-items:center }
+#default-zoom { width:72px }
+#proxy-address { flex:1; min-width:100px }
+#proxy-status { color:#c6c6c6; min-height:1.4em }
+#proxy-status.error { color:#ffb3ad }
 main { display:flex; flex-direction:column; min-height:calc(100vh - 1px); padding:12px 16px; gap:8px }
 nav:not([hidden])+main { min-height:calc(100vh - 44px) }
 h1 { font-size:17px; font-weight:600; margin:0 0 3px }
@@ -56,7 +65,8 @@ pre { margin:0; color:#ccc; white-space:pre-wrap; max-height:160px; overflow:aut
 </style>
 <nav id="nav" hidden aria-label="设置">
  <button data-feature="bookmarks">收藏夹</button>
- <button class="chosen" aria-current="page">脚本</button>
+ <button id="browser-tab">浏览器设置</button>
+ <button id="scripts-tab" class="chosen" aria-current="page">脚本</button>
  <button data-feature="groups">App 组</button>
 </nav>
 <main>
@@ -65,6 +75,26 @@ pre { margin:0; color:#ccc; white-space:pre-wrap; max-height:160px; overflow:aut
  <div class="bar" id="tools" hidden></div>
  <div id="rows" tabindex="0"></div>
  <div id="status" role="status"></div>
+ <form id="browser-settings" hidden>
+  <fieldset>
+   <legend>网页显示</legend>
+   <div class="choices">
+    <label><input type="radio" name="browser-mode" id="mobile-mode">手机模式</label>
+    <label><input type="radio" name="browser-mode" id="desktop-mode">桌面模式</label>
+   </div>
+   <label>默认缩放 <input id="default-zoom" inputmode="decimal" maxlength="10" required> %（30–300）</label>
+  </fieldset>
+  <fieldset>
+   <legend>代理服务器</legend>
+   <label><input type="checkbox" id="proxy-enabled">启用代理</label>
+   <label>代理地址 <input id="proxy-address" placeholder="127.0.0.1:7890" spellcheck="false"></label>
+   <div id="proxy-status" role="status"></div>
+  </fieldset>
+  <div class="choices">
+   <button type="submit">保存</button>
+   <button type="button" id="proxy-restart">重启实例（使代理生效）</button>
+  </div>
+ </form>
 </main>
 <div id="context" role="menu" hidden></div>
 <dialog id="dialog"><form id="edit"></form></dialog>
@@ -82,6 +112,15 @@ function request(op, args = {}) {
   });
 }
 chrome.webview.addEventListener('message', ({data}) => {
+  if (data.event === 'proxy_toggled' && panel === 'scripts') {
+    $('proxy-enabled').checked = data.enabled;
+    browserStatus(data.pending ? '代理设置已保存，重启后生效。' : '代理设置已保存。');
+    return;
+  }
+  if (data.event === 'settings_tab' && panel === 'scripts') {
+    showSettingsTab(data.browser);
+    return;
+  }
   if (data.event === 'script_install' && panel === 'scripts') {
     run(() => installScript(data.url));
     return;
@@ -425,6 +464,19 @@ async function removeScript(item) { await request('delete',{id:item.id}); await 
 function scriptManager() {
   $('heading').textContent = '用户脚本';
   $('nav').hidden=false;
+  $('browser-tab').onclick = () => showSettingsTab(true);
+  $('scripts-tab').onclick = () => showSettingsTab(false);
+  const form = $('browser-settings');
+  form.onsubmit = event => {
+    event.preventDefault();
+    saveBrowserSettings();
+  };
+  $('proxy-restart').onclick = async () => {
+    if (await saveBrowserSettings()) {
+      try { await request('proxy_restart'); }
+      catch (err) { browserStatus(err.message, true); }
+    }
+  };
   for (const item of $('nav').querySelectorAll('[data-feature]')) {
     item.onclick = () => run(() => request('feature',{name:item.dataset.feature}));
   }
@@ -435,6 +487,44 @@ function scriptManager() {
     if (found) return removeScript(found);
   };
   return loadScripts();
+}
+function browserStatus(message, error = false) {
+  $('proxy-status').textContent = message;
+  $('proxy-status').classList.toggle('error', error);
+}
+function applyBrowserSettings(settings, saved = false) {
+  $('mobile-mode').checked = settings.mobile;
+  $('desktop-mode').checked = !settings.mobile;
+  $('default-zoom').value = settings.zoom;
+  $('proxy-enabled').checked = settings.enabled;
+  $('proxy-address').value = settings.address;
+  browserStatus(settings.pending ? '代理设置已保存，重启后生效。' : saved ? '设置已保存。' : '修改代理后请重启浏览器。');
+}
+async function showSettingsTab(browser) {
+  const form = $('browser-settings');
+  form.hidden = !browser;
+  for (const [id, selected] of [['browser-tab', browser], ['scripts-tab', !browser]]) {
+    $(id).classList.toggle('chosen', selected);
+    if (selected) $(id).setAttribute('aria-current', 'page');
+    else $(id).removeAttribute('aria-current');
+  }
+  $('heading').textContent = browser ? '浏览器设置' : '用户脚本';
+  for (const id of ['toolbar', 'rows', 'status']) $(id).hidden = browser;
+  if (!browser) return;
+  try { applyBrowserSettings(await request('browser_get')); }
+  catch (err) { browserStatus(err.message, true); }
+}
+async function saveBrowserSettings() {
+  try {
+    applyBrowserSettings(await request('browser_save', {
+      mobile:$('mobile-mode').checked, zoom:$('default-zoom').value,
+      enabled:$('proxy-enabled').checked, address:$('proxy-address').value,
+    }), true);
+    return true;
+  } catch (err) {
+    browserStatus(err.message, true);
+    return false;
+  }
 }
 function groupManager() {
   $('heading').textContent = 'App 组管理';
@@ -586,8 +676,10 @@ function groupManager() {
 }
 
 run(async () => {
-  await request('ready');
-  await ({bookmarks:bookmarkManager,history:historyManager,scripts:scriptManager,groups:groupManager}[panel])();
+  await Promise.all([
+    ({bookmarks:bookmarkManager,history:historyManager,scripts:scriptManager,groups:groupManager}[panel])(),
+    request('ready'),
+  ]);
 });
 </script>
 </html>

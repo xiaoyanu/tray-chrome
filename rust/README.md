@@ -9,6 +9,9 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 - `Ctrl+L` 或 `Ctrl+Shift+L` 聚焦地址栏，输入网址或搜索词后按 Enter。用 `Ctrl+F` 打开 WebView2 页内查找。
 - `Ctrl+T` 新建标签，`Ctrl+W` 关闭，`Ctrl+Shift+T` 重新打开最近关闭的网页。多标签时显示标签栏和 `+`，可拖动排序、中键关闭，或右键刷新、复制、关闭当前或其他标签。用 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换。
 - `Alt+←` / `Alt+→` 前进后退，`Ctrl+R` / `F5` 刷新。
+- 从「更多 → 手机模式」切换手机和桌面浏览，默认使用手机模式。鼠标拖动或按住 Shift 拖动可以模拟触控手势。
+- 点底栏放大镜或「更多 → 缩放」，可用 − / + 和百分比输入框调整网页缩放。支持 30–300%，默认 80%，按网站主机名记忆，同站点的标签会一起更新。也可用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。
+- 从「更多 → 代理」启用代理或打开代理设置。填写主机和端口，保存后选「重启实例（使代理生效）」。重启会重新载入当前标签并继续使用原 WebView2 数据目录。若其他实例占用同一目录，需先关闭这些实例。
 - `Ctrl+Shift+B` 切换极简模式，上下工具栏和标签栏一起收起。按 `Ctrl+L` 或 `Ctrl+T` 可恢复工具栏。拖动顶部边缘中间可移动极简窗口。
 - 点击底部百分比打开不透明度滑块。支持 1–100%，滑到 0% 时收起窗口，再唤回则恢复本次调节之前的不透明度。
 - `Ctrl+Alt+L` 切换点击穿透。锁定会置顶并将鼠标输入传给下层窗口，也可从托盘右键菜单解锁。
@@ -22,7 +25,7 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 
 - 底栏星标打开收藏菜单，可收藏当前页或进入独立的书签管理器。也可用 Ctrl+Shift+O。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，兼容浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
 - 底栏时钟或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
-- 底栏设置或 Ctrl+Shift+, 打开「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。变更后刷新网页生效。C# 的原生跨域 GM_xmlhttpRequest 尚未移植。
+- 点底栏设置或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。变更后刷新网页生效。C# 的原生跨域 GM_xmlhttpRequest 尚未移植。
 - 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。保存的配置可以导入、导出、另存，支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
 - Rust 在 %LOCALAPPDATA%\TrayChromeRustPrototype 内保存自己的 Bookmarks.chrome.json、history.json、userscripts 和 app-groups。要带入 C# 数据，可以从管理器导入书签和组 JSON，或者在退出 Rust 后把原版 history.json 和受信任的 .user.js 文件复制到相应 Rust 目录。程序不会自动改写 C# 数据或迁移登录状态。
 
@@ -66,6 +69,7 @@ python .\scripts\benchmark.py --rust $rust --cs-framework $csFramework --cs-self
 ~~~powershell
 cargo +stable-x86_64-pc-windows-msvc build --release --locked --features desktop-test --target-dir target/library-test
 python .\scripts\library_check.py .\target\library-test\release\traychrome-rust.exe --output .\target\library-smoke
+python .\scripts\browser_settings_check.py .\target\library-test\release\traychrome-rust.exe --output .\target\browser-settings-smoke
 ~~~
 
 ### 原型实测结果
