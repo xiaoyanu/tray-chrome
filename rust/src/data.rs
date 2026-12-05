@@ -19,16 +19,29 @@ pub(crate) fn is_http_url(value: &str) -> bool {
 
 pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     match fs::read(path) {
-        Ok(data) => serde_json::from_slice(data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data))
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Ok(data) => parse_json(&data),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(err) => Err(err),
     }
 }
 
+pub(crate) fn parse_json<T: DeserializeOwned>(data: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 pub(crate) fn write_json<T: Serialize + ?Sized>(path: &Path, data: &T) -> io::Result<()> {
     with_lock(path, || {
         write_atomic(path, &serde_json::to_vec_pretty(data)?)
+    })
+}
+
+pub(crate) fn create_json_if_missing<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
+    with_lock(path, || {
+        if !path.try_exists()? {
+            write_atomic(path, &serde_json::to_vec_pretty(data)?)?;
+        }
+        Ok(())
     })
 }
 

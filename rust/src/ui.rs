@@ -111,8 +111,8 @@ pub(super) struct Toolbar {
     drag: HWND,
     find: HWND,
     hide: HWND,
-    back: HWND,
-    forward: HWND,
+    pub(super) back: HWND,
+    pub(super) forward: HWND,
     reload: HWND,
     pub pin: HWND,
     bottom_drag: HWND,
@@ -225,6 +225,9 @@ impl Toolbar {
         };
         let _ = SetWindowSubclass(toolbar.drag, Some(drag_proc), DRAG, hwnd.0 as usize);
         let _ = SetWindowSubclass(toolbar.bottom_drag, Some(drag_proc), DRAG, hwnd.0 as usize);
+        for (button, action) in [(toolbar.back, BACK), (toolbar.forward, FORWARD)] {
+            let _ = SetWindowSubclass(button, Some(navigation_button), action, hwnd.0 as usize);
+        }
         SendMessageW(
             toolbar.address,
             EM_SETMARGINS,
@@ -287,8 +290,8 @@ impl Toolbar {
             (self.lock, w!("锁定 / 解锁窗口")),
             (self.hide, w!("收起到托盘")),
             (self.add, w!("新建标签页 (Ctrl+T)")),
-            (self.back, w!("后退 (Alt+←)")),
-            (self.forward, w!("前进 (Alt+→)")),
+            (self.back, w!("后退 (Alt+←)，右键查看历史")),
+            (self.forward, w!("前进 (Alt+→)，右键查看历史")),
             (self.reload, w!("刷新 (Ctrl+R)")),
             (self.pin, w!("窗口置顶")),
             (self.opacity, w!("窗口不透明度")),
@@ -538,6 +541,26 @@ pub(super) unsafe fn control(
         Some(LPARAM(1)),
     );
     Ok(handle)
+}
+
+unsafe extern "system" fn navigation_button(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    action: usize,
+    owner: usize,
+) -> LRESULT {
+    if matches!(msg, WM_RBUTTONUP | WM_CONTEXTMENU) {
+        let _ = PostMessageW(
+            Some(HWND(owner as *mut _)),
+            navigation_history::REQUEST,
+            WPARAM(action),
+            LPARAM(0),
+        );
+        return LRESULT(0);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }
 
 unsafe extern "system" fn drag_proc(

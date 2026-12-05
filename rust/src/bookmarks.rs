@@ -1,4 +1,4 @@
-use crate::data::{is_http_url, read_json, update_json};
+use crate::data::{create_json_if_missing, is_http_url, read_json, update_json};
 use html5ever::tokenizer::{
     states::RawKind, BufferQueue, CharacterTokens, DoctypeToken, EndTag, StartTag, TagToken, Token,
     TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
@@ -9,7 +9,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) const FILE_NAME: &str = "Bookmarks.chrome.json";
@@ -241,6 +241,14 @@ impl Document {
         }
         Ok(maximum)
     }
+}
+
+pub(crate) fn config_path(root: &Path) -> io::Result<PathBuf> {
+    let path = root.join(FILE_NAME);
+    if !path.try_exists()? {
+        create_json_if_missing(&path, &Document::default())?;
+    }
+    Ok(path)
 }
 
 pub(crate) fn handle(root: &Path, op: &str, args: &Value) -> io::Result<Value> {

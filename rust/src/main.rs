@@ -13,6 +13,7 @@ mod history;
 mod instances;
 mod library;
 mod manager;
+mod navigation_history;
 mod page_display;
 mod preferences;
 mod proxy;
@@ -30,6 +31,7 @@ use std::{cell::RefCell, os::windows::ffi::OsStrExt, rc::Rc};
 use std::{fs::File, path::PathBuf};
 use ui::Toolbar;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use window_settings::OpacityPreview;
 use windows::{
     core::{w, Error, Result, HSTRING, PCWSTR},
     Win32::{
@@ -138,6 +140,7 @@ struct App {
     next_tab: usize,
     environment: Option<ICoreWebView2Environment>,
     preferences: preferences::Preferences,
+    preferences_snapshot: Option<Vec<u8>>,
     ad_filter: Rc<RefCell<adblock::Filter>>,
     profile: PathBuf,
     mode_generation: isize,
@@ -149,8 +152,9 @@ struct App {
     locked: bool,
     pinned: bool,
     clean: bool,
-    opacity_preview: Option<u8>,
+    opacity_preview: Option<OpacityPreview>,
     opacity: u8,
+    opacity_override: Option<u8>,
     boss_hidden: bool,
     address_focus: bool,
     tray: NOTIFYICONDATAW,
@@ -167,6 +171,7 @@ struct App {
     lock_key: Option<Hotkey>,
     boss_override: Option<Option<Hotkey>>,
     lock_override: Option<Hotkey>,
+    pending_hotkeys: [bool; 2],
     group_switch: bool,
     group_ready: Option<PathBuf>,
     startup_tabs: usize,
@@ -185,6 +190,7 @@ struct Launch {
     size: (i32, i32),
     profile: PathBuf,
     preferences: preferences::Preferences,
+    startup_opacity: Option<u8>,
     store: Store,
     saved: State,
     session_lock: Option<File>,
@@ -374,10 +380,7 @@ unsafe fn run() -> Result<()> {
     } else {
         None
     };
-    let mut saved = store.load();
-    if let Some(opacity) = startup_opacity {
-        saved.opacity = opacity;
-    }
+    let saved = store.load();
     let clean = clean.unwrap_or(saved.clean);
     let (targets, active) = if restore && !saved.tabs.is_empty() {
         (saved.tabs.clone(), saved.active)
@@ -430,6 +433,7 @@ unsafe fn run() -> Result<()> {
             size,
             profile: data_root.join("WebView2"),
             preferences,
+            startup_opacity,
             store,
             saved,
             session_lock,
@@ -460,6 +464,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         size,
         profile,
         preferences,
+        startup_opacity,
         store,
         saved,
         session_lock,
@@ -470,7 +475,9 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         group_ready,
         icon_path,
     } = launch;
-    let opacity = saved.opacity;
+    let opacity = startup_opacity
+        .or(preferences.opacity)
+        .unwrap_or(saved.opacity);
     let pinned = saved.pinned;
     ui::set_theme(preferences.dark_theme);
     let ad_filter = Rc::new(RefCell::new(adblock::Filter::new(&preferences.adblock)));
@@ -564,7 +571,6 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     } else {
         register_hotkey(
             hwnd,
-            BOSS,
             boss.filter(|key| boss_override.is_some() || *key != default_boss),
             default_boss,
             Hotkey(fallback, u32::from(b'B')),
@@ -573,7 +579,6 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     let lock_key = lock.and_then(|key| {
         register_hotkey(
             hwnd,
-            LOCK,
             Some(key).filter(|key| lock_override.is_some() || *key != default_lock),
             default_lock,
             Hotkey(fallback, u32::from(b'L')),
@@ -600,6 +605,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             next_tab: TAB_BUTTON,
             environment: None,
             preferences,
+            preferences_snapshot: None,
             ad_filter,
             profile: profile.clone(),
             mode_generation: 0,
@@ -613,6 +619,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             clean,
             opacity_preview: None,
             opacity,
+            opacity_override: startup_opacity,
             boss_hidden: false,
             address_focus: matches!(
                 targets[active].as_str(),
@@ -632,6 +639,10 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             lock_key,
             boss_override,
             lock_override,
+            pending_hotkeys: [
+                boss_override.is_none() && boss.is_some() && boss_key.is_none(),
+                lock_override.is_none() && lock.is_some() && lock_key.is_none(),
+            ],
             group_switch: false,
             group_ready,
             startup_tabs: targets.len(),
@@ -653,6 +664,9 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     });
     browser::begin(hwnd, &profile, targets, active, running_proxy.active())?;
     instances::schedule(hwnd);
+    if SetTimer(Some(hwnd), preferences::TIMER, 650, None) == 0 {
+        return Err(Error::from_thread());
+    }
 
     let mut message = MSG::default();
     loop {
@@ -740,6 +754,11 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
 }
 
 impl Hotkey {
+    fn registration_id(self) -> i32 {
+        // Use the combination as the ID so changing its action does not release the binding.
+        (0x1000 | ((self.0 .0 & 0xf) << 8) | self.1) as i32
+    }
+
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text
             .split('+')
@@ -770,23 +789,32 @@ impl Hotkey {
     }
 }
 
-unsafe fn bind_hotkey(hwnd: HWND, action: usize, Hotkey(mods, key): Hotkey) -> bool {
-    RegisterHotKey(Some(hwnd), action as i32, mods | MOD_NOREPEAT, key).is_ok()
+unsafe fn bind_hotkey(hwnd: HWND, key: Hotkey) -> bool {
+    RegisterHotKey(
+        Some(hwnd),
+        key.registration_id(),
+        key.0 | MOD_NOREPEAT,
+        key.1,
+    )
+    .is_ok()
+}
+
+unsafe fn unbind_hotkey(hwnd: HWND, key: Hotkey) {
+    let _ = UnregisterHotKey(Some(hwnd), key.registration_id());
 }
 
 unsafe fn register_hotkey(
     hwnd: HWND,
-    action: usize,
     requested: Option<Hotkey>,
     primary: Hotkey,
     fallback: Hotkey,
 ) -> Option<Hotkey> {
     if let Some(shortcut) = requested {
-        bind_hotkey(hwnd, action, shortcut).then_some(shortcut)
+        bind_hotkey(hwnd, shortcut).then_some(shortcut)
     } else {
         [primary, fallback]
             .into_iter()
-            .find(|key| bind_hotkey(hwnd, action, *key))
+            .find(|key| bind_hotkey(hwnd, *key))
     }
 }
 
@@ -823,17 +851,20 @@ unsafe extern "system" fn window_proc(
         }
         WM_HSCROLL => mutate(|app| {
             if lparam.0 == app.toolbar.slider.0 as isize {
-                app.preview_opacity();
+                app.preview_opacity((wparam.0 & 0xffff) as u32);
             }
         }),
         MORE_MENU => more_menu(hwnd, wparam.0 == PROXY_MENU),
         BOOKMARK_MENU => library::bookmark_menu(hwnd),
+        navigation_history::REQUEST => navigation_history::request(hwnd, wparam.0),
+        navigation_history::READY => navigation_history::show(hwnd),
         basic_auth::PROMPT => basic_auth::dispatch(hwnd),
         userscripts::XHR_STEP => userscripts::dispatch_http(hwnd),
         MANAGER_REPLY => manager::dispatch_replies(),
         INSTANCE_UPDATE => mutate(|app| instances::apply(app)),
         SCRIPTS_CHANGED => mutate(|app| app.refresh_user_scripts()),
         WM_TIMER if instances::timer(hwnd, wparam.0) => {}
+        WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| app.sync_preferences()),
         PROXY_EXITED | WM_TIMER if msg == PROXY_EXITED || wparam.0 == proxy::RESTART_TIMER => {
             if let Err(error) = proxy::finish_restart(hwnd, msg == PROXY_EXITED) {
                 show_error(hwnd, &error);
@@ -872,7 +903,18 @@ unsafe extern "system" fn window_proc(
                 SetTimer(Some(hwnd), find::TIMER, 200, None);
             }
         }
-        ACTION | WM_HOTKEY => mutate(|app| app.action(wparam.0)),
+        ACTION => mutate(|app| app.action(wparam.0)),
+        WM_HOTKEY => mutate(|app| {
+            if app.group_switch {
+                return;
+            }
+            let id = wparam.0 as i32;
+            if app.boss_key.is_some_and(|key| key.registration_id() == id) {
+                app.action(BOSS);
+            } else if app.lock_key.is_some_and(|key| key.registration_id() == id) {
+                app.action(LOCK);
+            }
+        }),
         TAB_DETAILS => mutate(|app| {
             app.refresh_tab(wparam.0, false);
             instances::schedule(app.hwnd);
@@ -1187,7 +1229,7 @@ impl App {
                 if self.zoom_open {
                     self.close_zoom();
                 } else if !self.clean {
-                    self.opacity_preview = None;
+                    self.cancel_opacity_preview();
                     self.zoom_open = true;
                     self.update_zoom_input();
                     self.layout();
@@ -1227,7 +1269,7 @@ impl App {
             CLEAN => {
                 self.clean = !self.clean;
                 self.sync_mouse_hook();
-                self.opacity_preview = None;
+                self.cancel_opacity_preview();
                 self.zoom_open = false;
                 self.address_focus = false;
                 self.layout();
@@ -1240,10 +1282,11 @@ impl App {
             OPACITY => {
                 self.zoom_open = false;
                 if self.opacity_preview.is_some() {
-                    self.opacity_preview = None;
+                    self.commit_opacity_preview();
+                    self.cancel_opacity_preview();
                     self.layout();
                 } else {
-                    self.opacity_preview = Some(self.opacity);
+                    self.opacity_preview = Some(OpacityPreview::new(self.opacity));
                     SendMessageW(
                         self.toolbar.slider,
                         TBM_SETPOS,
@@ -1254,7 +1297,9 @@ impl App {
                     let _ = SetFocus(Some(self.toolbar.slider));
                 }
             }
-            END_PREVIEW if self.opacity_preview.take().is_some() => {
+            END_PREVIEW if self.opacity_preview.is_some() => {
+                self.commit_opacity_preview();
+                self.cancel_opacity_preview();
                 self.layout();
                 let _ = SetFocus(Some(self.toolbar.opacity));
             }
@@ -1266,8 +1311,11 @@ impl App {
         &mut self,
         apply: impl FnOnce(&mut preferences::Preferences),
     ) -> std::io::Result<()> {
-        let updated = preferences::Preferences::update(&self.data_root, apply)?;
-        unsafe { self.change_preferences(updated) };
+        let updated = preferences::Preferences::update(&self.data_root, |prefs| {
+            apply(prefs);
+            Ok(())
+        })?;
+        unsafe { self.apply_preferences(updated) };
         Ok(())
     }
 
@@ -1326,7 +1374,7 @@ impl App {
         }
         let _ = EndMenu();
         let _ = ReleaseCapture();
-        self.opacity_preview = None;
+        self.cancel_opacity_preview();
         self.visible = false;
         self.sync_mouse_hook();
         self.clear_link_status();
@@ -1382,8 +1430,8 @@ impl App {
             style & !mask
         };
         SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+        self.cancel_opacity_preview();
         self.apply_opacity();
-        self.opacity_preview = None;
         self.layout();
         let button = if self.locked {
             w!("解除锁定")
@@ -1414,24 +1462,11 @@ impl App {
         let _ = InvalidateRect(Some(self.hwnd), None, true);
     }
 
-    unsafe fn preview_opacity(&mut self) {
-        let Some(previous) = self.opacity_preview else {
-            return;
-        };
-        let value = SendMessageW(self.toolbar.slider, TBM_GETPOS, None, None)
-            .0
-            .clamp(0, 100) as u8;
-        if value == 0 {
-            self.set_opacity(previous);
-        }
-        self.set_opacity(value);
-    }
-
     unsafe fn apply_opacity(&self) {
         if let Err(error) = SetLayeredWindowAttributes(
             self.hwnd,
             COLORREF(0),
-            window_alpha(self.opacity),
+            window_alpha(self.displayed_opacity()),
             LWA_ALPHA,
         ) {
             show_error(self.hwnd, &error);
@@ -1459,7 +1494,6 @@ impl App {
             self.saved.tabs = restart.targets.clone();
             self.saved.active = restart.active;
         }
-        self.saved.opacity = self.opacity;
         self.saved.clean = self.clean;
         self.saved.pinned = self.pinned;
         self.saved.bounds = self.normal_bounds.or(self.saved.bounds);
@@ -1468,6 +1502,7 @@ impl App {
 
     unsafe fn shutdown(&mut self) {
         self.mouse.stop();
+        let _ = KillTimer(Some(self.hwnd), preferences::TIMER);
         self.reset_find();
         basic_auth::cancel(self.hwnd);
         instances::remove(&self.data_root);
@@ -1475,8 +1510,9 @@ impl App {
         if let Some(icon) = self.custom_icon.take() {
             let _ = DestroyIcon(icon);
         }
-        let _ = UnregisterHotKey(Some(self.hwnd), BOSS as i32);
-        let _ = UnregisterHotKey(Some(self.hwnd), LOCK as i32);
+        for key in [self.boss_key, self.lock_key].into_iter().flatten() {
+            unbind_hotkey(self.hwnd, key);
+        }
         for tab in self.tabs.drain(..) {
             tab.close();
         }

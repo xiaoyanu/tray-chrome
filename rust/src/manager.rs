@@ -55,6 +55,7 @@ struct Window {
     generation: u64,
     controller: Option<ICoreWebView2Controller>,
     install: Option<String>,
+    bookmark_edit: Option<String>,
     settings_tab: SettingsTab,
     ready: bool,
 }
@@ -115,6 +116,27 @@ static REPLIES: OnceLock<Mutex<Vec<Reply>>> = OnceLock::new();
 
 pub(super) unsafe fn open(panel: Panel, install: Option<String>) {
     open_at(panel, install, SettingsTab::Scripts);
+}
+
+pub(super) unsafe fn edit_bookmark(id: String) {
+    open(Panel::Bookmarks, None);
+    let ready = WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        let Some(window) = windows.get_mut(&Panel::Bookmarks) else {
+            return false;
+        };
+        if !window.ready {
+            window.bookmark_edit = Some(id.clone());
+        }
+        window.ready
+    });
+    if ready {
+        post(Panel::Bookmarks, json!({"event":"bookmark_edit", "id":id}));
+    }
+}
+
+pub(super) unsafe fn bookmarks_changed() {
+    post(Panel::Bookmarks, json!({"event":"bookmarks_changed"}));
 }
 
 pub(super) unsafe fn open_window_settings() {
@@ -221,6 +243,7 @@ unsafe fn create(
                 generation,
                 controller: None,
                 install,
+                bookmark_edit: None,
                 settings_tab,
                 ready: false,
             },
@@ -429,6 +452,31 @@ pub(super) unsafe fn proxy_toggled(enabled: bool, pending: bool) {
     );
 }
 
+pub(super) unsafe fn opacity_changed(value: u8) {
+    post(
+        Panel::Settings,
+        json!({"event":"opacity_changed","value":value}),
+    );
+}
+
+fn hotkeys(app: &App) -> Value {
+    let prefs = &app.preferences;
+    let key_label = |key: Option<Hotkey>| key.map(Hotkey::label).unwrap_or_else(|| "未绑定".into());
+    json!({
+        "enabled": prefs.boss_enabled, "boss":prefs.boss_hotkey, "lock":prefs.lock_hotkey,
+        "pause": prefs.pause_on_boss, "actualBoss":key_label(app.boss_key),
+        "actualLock":key_label(app.lock_key), "bossOverride":app.boss_override.is_some(),
+        "lockOverride":app.lock_override.is_some()
+    })
+}
+
+pub(super) unsafe fn hotkeys_changed(app: &App) {
+    post(
+        Panel::Settings,
+        json!({"event":"hotkeys_changed","settings":hotkeys(app)}),
+    );
+}
+
 unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, request: Request) {
     let Request { id, op, args } = request;
     if (panel == Panel::Settings && op == "pick_icon")
@@ -452,13 +500,17 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         panel == Panel::Settings && matches!(op.as_str(), "save" | "toggle" | "delete");
     let local = match (panel, op.as_str()) {
         (_, "ready") => {
-            WINDOWS.with(|windows| {
-                if let Some(window) = windows.borrow_mut().get_mut(&panel) {
-                    window.ready = true;
-                }
+            let bookmark = WINDOWS.with(|windows| {
+                let mut windows = windows.borrow_mut();
+                let window = windows.get_mut(&panel)?;
+                window.ready = true;
+                window.bookmark_edit.take()
             });
             if panel == Panel::Settings {
                 show_settings_tab(panel);
+            }
+            if let Some(id) = bookmark {
+                post(panel, json!({"event":"bookmark_edit", "id":id}));
             }
             Some(Ok(Value::Null))
         }
@@ -545,6 +597,7 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         .name("library-operation".into())
         .spawn(move || {
             let result = match (panel, op.as_str()) {
+                (Panel::Bookmarks, "open_config") => open_bookmark_config(&root),
                 (Panel::Bookmarks, _) => bookmarks::handle(&root, &op, &args),
                 (Panel::History, _) => history::handle(&root, &op, &args),
                 (Panel::Settings, "check_update") => check_update(),
@@ -717,8 +770,6 @@ fn window_settings(op: &str, args: &Value) -> io::Result<Value> {
         let state = state.borrow();
         let app = state.as_ref().ok_or_else(|| invalid("浏览器尚未就绪"))?;
         let prefs = &app.preferences;
-        let key_label =
-            |key: Option<Hotkey>| key.map(Hotkey::label).unwrap_or_else(|| "未绑定".into());
         match op {
             "window_get" | "window_save" => {
                 let [left, top, right, bottom] = app.normal_bounds.unwrap_or([0, 0, 360, 640]);
@@ -728,12 +779,7 @@ fn window_settings(op: &str, args: &Value) -> io::Result<Value> {
                     "pinned":app.pinned, "clean":app.clean, "animation":prefs.animation}),
                 )
             }
-            "hotkeys_get" | "hotkeys_save" => Ok(json!({
-                "enabled": prefs.boss_enabled, "boss":prefs.boss_hotkey, "lock":prefs.lock_hotkey,
-                "pause": prefs.pause_on_boss, "actualBoss":key_label(app.boss_key),
-                "actualLock":key_label(app.lock_key), "bossOverride":app.boss_override.is_some(),
-                "lockOverride":app.lock_override.is_some()
-            })),
+            "hotkeys_get" | "hotkeys_save" => Ok(hotkeys(app)),
             "current_zoom" => Ok(json!(preferences::zoom_text(app.page_zoom()))),
             _ => {
                 let current_icon = app
@@ -805,6 +851,10 @@ unsafe fn save_appearance(app: &mut App, args: &Value) -> io::Result<()> {
     let replacement = pending_icon
         .map(|path| groups::load_icon(&path).map(|icon| (path, icon)))
         .transpose()?;
+    let opacity = args["opacity"]
+        .as_u64()
+        .filter(|value| *value <= 100)
+        .map(|value| value as u8);
     if let Err(error) = app.update_preferences(|prefs| {
         prefs.dark_theme = dark;
         prefs.bottom_toolbar = toolbar;
@@ -812,6 +862,9 @@ unsafe fn save_appearance(app: &mut App, args: &Value) -> io::Result<()> {
         prefs.radius = radius;
         if let Some((path, _)) = &replacement {
             prefs.icon = path.to_string_lossy().into_owned();
+        }
+        if let Some(value) = opacity.filter(|value| *value > 0) {
+            prefs.opacity = Some(value);
         }
     }) {
         if let Some((_, icon)) = replacement {
@@ -823,8 +876,14 @@ unsafe fn save_appearance(app: &mut App, args: &Value) -> io::Result<()> {
         app.replace_icon(path, icon);
         app.icon_override = false;
     }
-    if let Some(value) = args["opacity"].as_u64().filter(|value| *value <= 100) {
-        app.set_opacity(value as u8);
+    if opacity == Some(0) {
+        app.hide_immediately();
+    } else if let Some(opacity) = opacity {
+        app.cancel_opacity_preview();
+        if app.opacity != opacity || app.opacity_override.is_some() {
+            app.apply_saved_opacity(opacity);
+        }
+        app.layout();
     }
     app.save_session()
 }
@@ -869,6 +928,18 @@ fn open_folder(path: &Path) -> io::Result<Value> {
         .join("explorer.exe");
     std::process::Command::new(exe)
         .arg(path)
+        .spawn()
+        .map(|_| Value::Null)
+}
+
+fn open_bookmark_config(root: &Path) -> io::Result<Value> {
+    let config = bookmarks::config_path(root)?;
+    let editor = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("无法打开记事本"))?
+        .join("System32/notepad.exe");
+    std::process::Command::new(editor)
+        .arg(config)
         .spawn()
         .map(|_| Value::Null)
 }

@@ -1,11 +1,13 @@
 use crate::data;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path};
 use url::Url;
 
 pub const START_PAGE: &str = "https://traychrome.invalid/";
 pub const BLANK_PAGE: &str = "traychrome:blank";
 pub const DEFAULT_ICON: &str = "pack://application:,,,/Resources/Ampeross-Ampola-Chrome.ico";
+const FILE_NAME: &str = "browser-settings.json";
+pub(super) const TIMER: usize = 82;
 pub const ICONS: [(&str, &str); 5] = [
     ("default", DEFAULT_ICON),
     (
@@ -101,6 +103,8 @@ pub(super) struct Preferences {
     pub radius: u8,
     pub icon: String,
     pub animation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<u8>,
     pub boss_enabled: bool,
     pub boss_hotkey: String,
     pub lock_hotkey: String,
@@ -121,6 +125,7 @@ impl Default for Preferences {
             radius: 8,
             icon: DEFAULT_ICON.into(),
             animation: true,
+            opacity: None,
             boss_enabled: true,
             boss_hotkey: "Alt+X".into(),
             lock_hotkey: "Ctrl+Alt+L".into(),
@@ -131,16 +136,43 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn load(root: &Path) -> io::Result<Self> {
-        let mut prefs: Self = data::read_json(&root.join("browser-settings.json"))?;
-        prefs.home = homepage(&prefs.home).unwrap_or_else(|_| START_PAGE.into());
+        let mut prefs: Self = data::read_json(&root.join(FILE_NAME))?;
+        prefs.normalize();
         Ok(prefs)
     }
 
-    pub fn update(root: &Path, apply: impl FnOnce(&mut Self)) -> io::Result<Self> {
-        data::update_json(&root.join("browser-settings.json"), |prefs: &mut Self| {
-            apply(prefs);
+    pub fn update(
+        root: &Path,
+        apply: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        data::update_json(&root.join(FILE_NAME), |prefs: &mut Self| {
+            prefs.normalize();
+            apply(prefs)?;
             Ok(prefs.clone())
         })
+    }
+
+    pub fn changed(root: &Path, snapshot: &mut Option<Vec<u8>>) -> io::Result<Option<Self>> {
+        let bytes = match fs::read(root.join(FILE_NAME)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                *snapshot = None;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if snapshot.as_ref() == Some(&bytes) {
+            return Ok(None);
+        }
+        let bytes = snapshot.insert(bytes);
+        let mut prefs: Self = data::parse_json(bytes)?;
+        prefs.normalize();
+        Ok(Some(prefs))
+    }
+
+    fn normalize(&mut self) {
+        self.home = homepage(&self.home).unwrap_or_else(|_| START_PAGE.into());
+        self.opacity = self.opacity.filter(|value| (1..=100).contains(value));
     }
 }
 

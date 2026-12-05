@@ -565,7 +565,7 @@ impl App {
         }
         if toolbar_changed {
             self.zoom_open = false;
-            self.opacity_preview = None;
+            self.cancel_opacity_preview();
             self.layout();
         }
         if theme_changed {
@@ -1379,7 +1379,7 @@ impl Tab {
         }
     }
 
-    unsafe fn with_view(&self, action: impl FnOnce(&ICoreWebView2) + 'static) {
+    pub(super) unsafe fn with_view(&self, action: impl FnOnce(&ICoreWebView2) + 'static) {
         let Some(view) = self.controller.as_ref().and_then(core) else {
             return;
         };

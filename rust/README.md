@@ -9,7 +9,7 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 - `Ctrl+L` 或 `Ctrl+Shift+L` 聚焦地址栏，输入网址或搜索词后按 Enter。用 `Ctrl+F` 打开 WebView2 页内查找。
 - `Ctrl+T` 新建标签，`Ctrl+W` 关闭，`Ctrl+Shift+T` 重新打开最近关闭的网页。多标签时显示标签栏和 `+`，可拖动排序、中键关闭，或右键刷新、复制、关闭当前或其他标签。用 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换。
 - 网页弹窗在当前实例的新标签页打开。按住 `Ctrl+Shift` 并左键点击 HTTP/HTTPS 链接可用系统默认浏览器打开。
-- `Alt+←` / `Alt+→` 前进后退，`Ctrl+R` / `F5` 刷新。
+- `Alt+←` / `Alt+→` 前进后退。右击底栏的后退或前进按钮，可从当前标签页的历史列表直接跳转。`Ctrl+R` / `F5` 刷新。
 - `F12` 打开当前网页的开发者工具。
 - 从「更多 → 手机模式」切换手机和桌面浏览，默认使用手机模式。鼠标拖动或按住 Shift 拖动可以模拟触控手势。
 - 点底栏放大镜或「更多 → 缩放」，可用 − / + 和百分比输入框调整网页缩放。支持 30–300%，默认 80%，按网站主机名记忆，同站点的标签会一起更新。也可用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。
@@ -22,13 +22,14 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 - `Ctrl+Alt+L` 切换点击穿透。锁定会置顶并将鼠标输入传给下层窗口，也可从托盘右键菜单解锁。
 - `Alt+X` 是老板键。隐藏时静音每个网页标签，并暂停顶层页面和同源 iframe 中的 HTML 音视频。唤回时恢复原静音状态，暂停的媒体由用户重新播放。
 - 默认快捷键被占用时，分别尝试 `Ctrl+Alt+Shift+L` 和 `Ctrl+Alt+Shift+B`。也可以用 `--instance-hotkey` 和 `--lock-hotkey` 配置固定组合键。
+- 使用同一数据目录的运行中实例会自动同步已保存的不透明度、显示 / 隐藏键、锁定键及老板键媒体设置。实例专用快捷键优先。全局组合键被占用时，实例保留当前绑定，等新组合键空出后重试。
 - 点窗口右上角的 × 收起到托盘。点托盘图标显示或收起，从托盘右键菜单选「退出」结束进程。
 
-网页数据保存在 %LOCALAPPDATA%\TrayChromeRustPrototype\WebView2。通过托盘菜单选择「退出」时，浏览器将窗口位置、尺寸、不透明度、极简模式、HTTP(S) 标签顺序和选中项存到同级 session.json，下次启动时恢复。关闭窗口的 × 会收起到托盘。通过 --url 或 --tab 启动临时会话时，临时实例只读取设置，退出时保留普通会话的文件。并行运行的普通实例中，只有最先打开会话文件锁的实例可以保存。最近关闭列表保留本次运行内最多 20 个网页标签。
+网页数据保存在 `%LOCALAPPDATA%\TrayChromeRustPrototype\WebView2`。通过托盘菜单退出时，浏览器将窗口位置、尺寸、极简模式、HTTP(S) 标签顺序和选中项保存到 `session.json`，下次启动时恢复。并行运行的普通实例中，最先取得会话文件锁的实例保存会话。用 `--url` 或 `--tab` 启动的临时实例也可以保存共享设置。共享不透明度随设置即时保存，旧会话的不透明度仍可在首次读取时恢复。最近关闭列表保留本次运行内最多 20 个网页标签。
 
 ## 书签、历史、脚本和 App 组
 
-- 底栏星标和 `Ctrl+Shift+O` 都打开收藏菜单，可收藏当前页或进入独立的书签管理器。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，兼容浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
+- 底栏星标和 `Ctrl+Shift+O` 都打开收藏菜单，可收藏当前页或进入独立的书签管理器。底栏菜单的顶层书签支持右键编辑、中键确认删除。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，也可用记事本打开配置文件并刷新列表。支持浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
 - 底栏时钟或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
 - 点底栏设置或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。脚本变更后刷新网页生效。原生跨域请求支持 GM_xmlhttpRequest 回调和 GM.xmlHttpRequest Promise。调用须声明对应的 @grant。设置 @connect 后，每次请求及重定向均按域名校验。默认附带目标站点的 WebView2 Cookie，anonymous: true 时不自动附带。匹配的 iframe 也可发起请求。请求使用 Windows 自带的 curl.exe。
 - 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。保存的配置可以导入、导出、另存，支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
@@ -80,6 +81,7 @@ python .\scripts\browser_settings_check.py .\target\library-test\release\traychr
 python .\scripts\ad_theme_check.py .\target\library-test\release\traychrome-rust.exe --output .\target\ad-theme-smoke
 python .\scripts\basic_auth_check.py .\target\library-test\release\traychrome-rust.exe
 python .\scripts\userscript_http_check.py .\target\library-test\release\traychrome-rust.exe
+python .\scripts\window_parity_check.py .\target\library-test\release\traychrome-rust.exe
 ~~~
 
 ### 原型实测结果

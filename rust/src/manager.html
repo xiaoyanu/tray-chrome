@@ -253,6 +253,7 @@ const $ = id => document.getElementById(id);
 const rows = $('rows'), toolbar = $('toolbar'), tools = $('tools');
 const pending = new Map();
 let serial = 0, selected = '', generation = 0, actions = {}, saveEditor;
+let savedAppearanceOpacity = null, savedHotkeys = null;
 function request(op, args = {}) {
   const id = ++serial;
   return new Promise((resolve, reject) => {
@@ -282,8 +283,24 @@ chrome.webview.addEventListener('message', ({data}) => {
     $('ad-enabled').checked = data.enabled;
     return;
   }
+  if (data.event === 'opacity_changed' && panel === 'scripts') {
+    applyAppearanceOpacity(data.value);
+    return;
+  }
+  if (data.event === 'hotkeys_changed' && panel === 'scripts') {
+    applyHotkeys(data.settings, true);
+    return;
+  }
   if (data.event === 'script_install' && panel === 'scripts') {
     run(() => installScript(data.url));
+    return;
+  }
+  if (data.event === 'bookmark_edit' && panel === 'bookmarks') {
+    run(() => actions.editBookmark(data.id));
+    return;
+  }
+  if (data.event === 'bookmarks_changed' && panel === 'bookmarks') {
+    run(actions.reloadBookmarks);
     return;
   }
   const call = pending.get(data.id);
@@ -513,12 +530,18 @@ function bookmarkManager() {
     if (!rows.firstChild) empty(query ? '没有匹配的书签' : '收藏夹为空');
   }
   async function reload() {
+    const requestId = ++generation;
+    const entries = await request('list');
+    if (requestId !== generation) return;
     const current = cursor.value;
-    full = await request('list'); byId = new Map(); scan(full);
+    const scroll = rows.scrollTop;
+    full = entries; byId = new Map(); scan(full);
+    if (!byId.has(selected)) selected = '';
     cursor.replaceChildren(new Option('全部书签',''));
     for (const entry of byId.values()) if (entry.item.type === 'folder') cursor.add(new Option(entry.name, entry.item.id));
     cursor.value = byId.has(current) ? current : '';
     render();
+    rows.scrollTop = scroll;
   }
   cursor.onchange = () => {
     const id = cursor.value; query = ''; searchable[0].value = '';
@@ -534,6 +557,14 @@ function bookmarkManager() {
     if (byId.has(id)) run(() => request('move', {id,parent:null}).then(reload));
   };
   actions.remove = () => byId.has(selected) && remove(byId.get(selected).item);
+  actions.reloadBookmarks = reload;
+  actions.editBookmark = async id => {
+    await reload();
+    const entry = byId.get(id);
+    if (!entry) throw new Error('书签已被删除。');
+    choose(id);
+    editor(entry.item, entry.item.type, entry.parent);
+  };
   toolbar.append(...searchable, cursor, button('全部折叠', () => { expanded.clear(); query=''; searchable[0].value=''; render(); }));
   tools.hidden=false;
   tools.append(button('添加收藏', () => editor(null,'url')), button('新建文件夹', () => editor(null,'folder')),
@@ -546,6 +577,7 @@ function bookmarkManager() {
         : await request('import_html', {html:text,parent});
       await reload(); status('导入 '+result.imported+' 项，跳过 '+result.skipped+' 项');
     })], ['导出 HTML', async () => download('bookmarks.html',await request('export_html'),'text/html;charset=utf-8')]]);
+  tools.append(button('打开配置文件', () => request('open_config')), button('刷新', reload));
   return reload();
 }
 function historyManager() {
@@ -673,7 +705,8 @@ function scriptManager() {
     try {
       applyAppearance(await request('appearance_save', {
         dark:$('dark-theme').checked, rounded:$('rounded-corners').checked,
-        radius:$('corner-radius').valueAsNumber, opacity:$('appearance-opacity').valueAsNumber,
+        radius:$('corner-radius').valueAsNumber,
+        opacity:$('appearance-opacity').valueAsNumber === savedAppearanceOpacity ? undefined : $('appearance-opacity').valueAsNumber,
         toolbar:[...$('toolbar-choices').querySelectorAll('input:checked')].map(input => input.value),
         icon:document.querySelector('input[name="icon"]:checked').value, customIcon, croppedIcon,
       }));
@@ -685,10 +718,12 @@ function scriptManager() {
   $('hotkeys-settings').onsubmit = async event => {
     event.preventDefault();
     try {
-      applyHotkeys(await request('hotkeys_save', {
+      const current = {
         enabled:$('boss-enabled').checked, boss:$('boss-hotkey').value,
         lock:$('lock-hotkey').value, pause:$('hotkey-media').checked,
-      }));
+      };
+      const changes = Object.fromEntries(Object.entries(current).filter(([key,value]) => value !== savedHotkeys?.[key]));
+      applyHotkeys(await request('hotkeys_save', changes));
       settingsStatus('hotkeys-status', '设置已保存。');
     } catch (err) { settingsStatus('hotkeys-status', err.message, true); }
   };
@@ -841,9 +876,16 @@ function applyAppearance(settings) {
   $('dark-theme').checked = settings.dark;
   $('rounded-corners').checked = settings.rounded;
   $('corner-radius').value = settings.radius;
-  $('appearance-opacity').value = settings.opacity;
-  $('appearance-opacity').oninput();
+  applyAppearanceOpacity(settings.opacity, false);
   setIcon(settings.icon, settings.customIcon);
+}
+function applyAppearanceOpacity(value, keepEdit = true) {
+  const slider = $('appearance-opacity');
+  if (!keepEdit || savedAppearanceOpacity === null || slider.valueAsNumber === savedAppearanceOpacity) {
+    slider.value = value;
+    slider.oninput();
+  }
+  savedAppearanceOpacity = value;
 }
 function applyWindow(settings) {
   $('window-width').value = settings.width;
@@ -862,11 +904,12 @@ async function saveWindow(close = false) {
     if (close) await request('close_settings');
   } catch (err) { settingsStatus('window-status', err.message, true); }
 }
-function applyHotkeys(settings) {
-  $('boss-enabled').checked = settings.enabled;
-  $('boss-hotkey').value = settings.boss;
-  $('lock-hotkey').value = settings.lock;
-  $('hotkey-media').checked = settings.pause;
+function applyHotkeys(settings, keepEdits = false) {
+  for (const [key, id, prop] of [['enabled','boss-enabled','checked'], ['boss','boss-hotkey','value'],
+      ['lock','lock-hotkey','value'], ['pause','hotkey-media','checked']]) {
+    if (!keepEdits || !savedHotkeys || $(id)[prop] === savedHotkeys[key]) $(id)[prop] = settings[key];
+  }
+  savedHotkeys = settings;
   const override = settings.bossOverride || settings.lockOverride ? '（含实例专用键）' : '';
   $('active-hotkeys').textContent = '本实例显示 / 隐藏 ' + settings.actualBoss + '，锁定 / 解锁 ' + settings.actualLock + override;
 }

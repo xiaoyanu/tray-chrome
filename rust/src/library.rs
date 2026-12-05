@@ -1,61 +1,100 @@
 use super::*;
 use std::path::Path;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 const DYNAMIC: usize = 0x7100;
 const HOME: &str = preferences::START_PAGE;
 
+struct MenuBookmark {
+    id: Option<String>,
+    name: String,
+    url: String,
+}
+
+enum BookmarkGesture {
+    Context(POINT),
+    Delete,
+}
+
+struct BookmarkMenuInput {
+    editable: Vec<bool>,
+    gesture: Option<(usize, BookmarkGesture)>,
+}
+
+thread_local! {
+    static BOOKMARK_INPUT: RefCell<Option<BookmarkMenuInput>> = const { RefCell::new(None) };
+}
+
 fn snapshot() -> Option<(PathBuf, HWND)> {
     APP.with(|state| {
-        let state = state.borrow();
+        let state = state.try_borrow().ok()?;
         let app = state.as_ref()?;
         Some((app.data_root.clone(), app.toolbar.bookmarks))
     })
 }
 
-unsafe fn append_bookmarks(menu: HMENU, nodes: &Value, urls: &mut Vec<String>, depth: usize) {
+unsafe fn append_bookmarks(
+    menu: HMENU,
+    nodes: &Value,
+    items: &mut Vec<MenuBookmark>,
+    depth: usize,
+    tray: bool,
+) {
     if depth >= 36 {
         return;
     }
     if let Some(nodes) = nodes.as_array() {
         for node in nodes {
-            if urls.len() >= 4096 {
+            if items.len() >= 4096 {
                 break;
             }
-            let name = HSTRING::from(node["name"].as_str().unwrap_or_default().replace('&', "&&"));
+            let name = node["name"].as_str().unwrap_or_default();
+            let label = HSTRING::from(name.replace('&', "&&"));
             if node["type"] == "folder" {
                 if let Ok(child) = CreatePopupMenu() {
-                    append_bookmarks(child, &node["children"], urls, depth + 1);
+                    append_bookmarks(child, &node["children"], items, depth + 1, tray);
                     if GetMenuItemCount(Some(child)) == 0 {
                         let _ = AppendMenuW(child, MF_STRING | MF_GRAYED, 0, w!("空文件夹"));
                     }
-                    if AppendMenuW(menu, MF_POPUP, child.0 as usize, &name).is_err() {
+                    if AppendMenuW(menu, MF_POPUP, child.0 as usize, &label).is_err() {
                         let _ = DestroyMenu(child);
                     }
                 }
             } else if let Some(url) = node["url"].as_str().filter(|url| data::is_http_url(url)) {
-                let id = DYNAMIC + urls.len();
-                if AppendMenuW(menu, MF_STRING, id, &name).is_ok() {
-                    urls.push(url.to_owned());
+                if AppendMenuW(menu, MF_STRING, DYNAMIC + items.len(), &label).is_ok() {
+                    items.push(MenuBookmark {
+                        id: node["id"]
+                            .as_str()
+                            .filter(|_| tray || depth == 0)
+                            .map(str::to_owned),
+                        name: name.to_owned(),
+                        url: url.to_owned(),
+                    });
                 }
             }
         }
     }
 }
 
-unsafe fn bookmark_entries(menu: HMENU, root: &Path) -> Vec<String> {
+unsafe fn bookmark_entries(menu: HMENU, root: &Path, tray: bool) -> Vec<MenuBookmark> {
     let mut items = Vec::new();
     let _ = AppendMenuW(menu, MF_STRING, ADD_BOOKMARK, w!("添加到收藏夹"));
     let _ = AppendMenuW(menu, MF_STRING, BOOKMARK_MANAGER, w!("书签管理器"));
     if let Ok(tree) = bookmarks::handle(root, "list", &Value::Null) {
         if tree.as_array().is_some_and(|nodes| !nodes.is_empty()) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            append_bookmarks(menu, &tree, &mut items, 0);
+            append_bookmarks(menu, &tree, &mut items, 0, tray);
         }
     }
     items
 }
 
-unsafe fn pick(hwnd: HWND, menu: HMENU, point: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> usize {
+pub(super) unsafe fn pick(
+    hwnd: HWND,
+    menu: HMENU,
+    point: POINT,
+    flags: TRACK_POPUP_MENU_FLAGS,
+) -> usize {
     let selected = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | flags,
@@ -70,6 +109,122 @@ unsafe fn pick(hwnd: HWND, menu: HMENU, point: POINT, flags: TRACK_POPUP_MENU_FL
     selected.0.max(0) as usize
 }
 
+unsafe fn pick_bookmark(
+    hwnd: HWND,
+    menu: HMENU,
+    point: POINT,
+    flags: TRACK_POPUP_MENU_FLAGS,
+    items: &[MenuBookmark],
+) -> (usize, Option<(usize, BookmarkGesture)>) {
+    if BOOKMARK_INPUT.with(|state| state.borrow().is_some()) {
+        let _ = DestroyMenu(menu);
+        return (0, None);
+    }
+    BOOKMARK_INPUT.with(|state| {
+        *state.borrow_mut() = Some(BookmarkMenuInput {
+            editable: items.iter().map(|item| item.id.is_some()).collect(),
+            gesture: None,
+        });
+    });
+    // The Win32 menu loop consumes mouse input before it reaches the owner window.
+    let hook = SetWindowsHookExW(
+        WH_MSGFILTER,
+        Some(bookmark_mouse),
+        None,
+        GetCurrentThreadId(),
+    );
+    let command = pick(hwnd, menu, point, flags);
+    if let Ok(hook) = hook {
+        let _ = UnhookWindowsHookEx(hook);
+    }
+    let gesture = BOOKMARK_INPUT.with(|state| state.borrow_mut().take()?.gesture);
+    (command, gesture)
+}
+
+unsafe extern "system" fn bookmark_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        let msg = &*(lparam.0 as *const MSG);
+        if matches!(
+            msg.message,
+            WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
+        ) {
+            let window = WindowFromPoint(msg.pt);
+            if GetWindowThreadProcessId(window, None) == GetCurrentThreadId() {
+                let menu = HMENU(SendMessageW(window, MN_GETHMENU, None, None).0 as *mut _);
+                if !menu.is_invalid() {
+                    let position = MenuItemFromPoint(None, menu, msg.pt);
+                    if position >= 0 {
+                        let command = GetMenuItemID(menu, position) as usize;
+                        let handled = BOOKMARK_INPUT.with(|input| {
+                            let mut input = input.borrow_mut();
+                            let Some((input, index)) =
+                                input.as_mut().zip(command.checked_sub(DYNAMIC))
+                            else {
+                                return false;
+                            };
+                            if input.editable.get(index) != Some(&true) {
+                                return false;
+                            }
+                            let gesture = match msg.message {
+                                WM_RBUTTONUP => BookmarkGesture::Context(msg.pt),
+                                WM_MBUTTONUP => BookmarkGesture::Delete,
+                                _ => return true,
+                            };
+                            input.gesture = Some((index, gesture));
+                            true
+                        });
+                        if handled {
+                            if matches!(msg.message, WM_RBUTTONUP | WM_MBUTTONUP) {
+                                let _ = EndMenu();
+                            }
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe fn bookmark_gesture(
+    hwnd: HWND,
+    root: &Path,
+    item: &MenuBookmark,
+    gesture: BookmarkGesture,
+    tray: bool,
+) {
+    let Some(id) = &item.id else { return };
+    if let BookmarkGesture::Context(point) = gesture {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("编辑"));
+        if tray {
+            let _ = AppendMenuW(menu, MF_STRING, 2, w!("删除"));
+        }
+        match pick(hwnd, menu, point, TPM_RIGHTBUTTON) {
+            1 => {
+                manager::edit_bookmark(id.clone());
+                return;
+            }
+            2 => {}
+            _ => return,
+        }
+    }
+    let prompt = HSTRING::from(format!("确定要删除收藏夹 \"{}\" 吗？", item.name));
+    if MessageBoxW(
+        Some(hwnd),
+        &prompt,
+        w!("删除收藏夹"),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) == IDYES
+    {
+        match bookmarks::handle(root, "delete", &json!({"id": id})) {
+            Ok(_) => manager::bookmarks_changed(),
+            Err(error) => show_error(hwnd, &Error::new(E_FAIL, error.to_string())),
+        }
+    }
+}
+
 pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
     let Some((root, button)) = snapshot() else {
         return;
@@ -77,7 +232,7 @@ pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let urls = bookmark_entries(menu, &root);
+    let items = bookmark_entries(menu, &root, false);
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
     let mut bounds = RECT::default();
@@ -87,12 +242,14 @@ pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
             y: bounds.top,
         };
     }
-    let command = pick(hwnd, menu, point, TPM_BOTTOMALIGN);
-    if let Some(url) = command
+    let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_BOTTOMALIGN, &items);
+    if let Some((index, gesture)) = gesture {
+        bookmark_gesture(hwnd, &root, &items[index], gesture, false);
+    } else if let Some(item) = command
         .checked_sub(DYNAMIC)
-        .and_then(|index| urls.get(index))
+        .and_then(|index| items.get(index))
     {
-        mutate(|app| app.open_library_url(url.clone()));
+        mutate(|app| app.open_library_url(item.url.clone()));
     } else if command != 0 {
         mutate(|app| app.action(command));
     }
@@ -141,12 +298,12 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置 (&S)"));
-    let urls = if let Ok(child) = CreatePopupMenu() {
-        let urls = bookmark_entries(child, &root);
+    let items = if let Ok(child) = CreatePopupMenu() {
+        let items = bookmark_entries(child, &root, true);
         if AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("收藏夹")).is_err() {
             let _ = DestroyMenu(child);
         }
-        urls
+        items
     } else {
         Vec::new()
     };
@@ -195,17 +352,19 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
     let _ = SetForegroundWindow(hwnd);
-    let command = pick(hwnd, menu, point, TPM_RIGHTBUTTON);
-    if let Some(id) = command
+    let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_RIGHTBUTTON, &items);
+    if let Some((index, gesture)) = gesture {
+        bookmark_gesture(hwnd, &root, &items[index], gesture, true);
+    } else if let Some(id) = command
         .checked_sub(group_start)
         .and_then(|index| group_ids.get(index))
     {
         manager::launch_from_tray(hwnd, root, id.clone());
-    } else if let Some(url) = command
+    } else if let Some(item) = command
         .checked_sub(DYNAMIC)
-        .and_then(|index| urls.get(index))
+        .and_then(|index| items.get(index))
     {
-        mutate(|app| app.open_library_url(url.clone()));
+        mutate(|app| app.open_library_url(item.url.clone()));
     } else if command != 0 {
         mutate(|app| app.action(command));
     }
@@ -216,8 +375,9 @@ pub(super) unsafe fn begin_group_switch() -> bool {
     mutate(|app| {
         if !app.group_switch {
             app.group_switch = true;
-            let _ = UnregisterHotKey(Some(app.hwnd), BOSS as i32);
-            let _ = UnregisterHotKey(Some(app.hwnd), LOCK as i32);
+            for key in [app.boss_key, app.lock_key].into_iter().flatten() {
+                unbind_hotkey(app.hwnd, key);
+            }
             started = true;
         }
     });
@@ -233,12 +393,9 @@ pub(super) unsafe fn end_group_switch(success: bool) {
         if success {
             app.action(EXIT);
         } else {
-            if let Some(key) = app.boss_key {
-                let _ = bind_hotkey(app.hwnd, BOSS, key);
-            }
-            if let Some(key) = app.lock_key {
-                let _ = bind_hotkey(app.hwnd, LOCK, key);
-            }
+            app.boss_key = app.boss_key.filter(|key| bind_hotkey(app.hwnd, *key));
+            app.lock_key = app.lock_key.filter(|key| bind_hotkey(app.hwnd, *key));
+            app.sync_preferences();
         }
     });
 }
@@ -340,24 +497,16 @@ impl App {
             }
         };
         let desired = entry["hotkey"].as_str().and_then(Hotkey::parse);
-        if desired != self.boss_key {
-            let _ = UnregisterHotKey(Some(self.hwnd), BOSS as i32);
-            if desired.is_some_and(|key| !bind_hotkey(self.hwnd, BOSS, key)) {
-                if let Some(key) = self.boss_key {
-                    let _ = bind_hotkey(self.hwnd, BOSS, key);
-                }
-                if let Some(icon) = icon {
-                    let _ = DestroyIcon(icon);
-                }
-                show_error(
-                    self.hwnd,
-                    &Error::new(E_FAIL, "快捷键已被占用，已保留原快捷键"),
-                );
-                return;
+        if let Err(error) = self.apply_hotkeys(desired, self.lock_key) {
+            if let Some(icon) = icon {
+                let _ = DestroyIcon(icon);
             }
-            self.boss_key = desired;
+            show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+            return;
         }
         self.boss_override = Some(desired);
+        self.pending_hotkeys[0] = false;
+        manager::hotkeys_changed(self);
         if let Some(icon) = icon {
             self.replace_icon(icon_path.expect("loaded icon has a path"), icon);
         } else {

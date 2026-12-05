@@ -1,8 +1,23 @@
 use super::*;
 use std::{io, path::Path, process::Command};
 use windows::core::BOOL;
+use windows::Win32::UI::Controls::TB_ENDTRACK;
 
 pub(super) const HOTKEY_DEFAULTS: [&str; 2] = ["Alt+X", "Ctrl+Alt+L"];
+
+pub(super) struct OpacityPreview {
+    value: u8,
+    edited: bool,
+}
+
+impl OpacityPreview {
+    pub(super) fn new(value: u8) -> Self {
+        Self {
+            value,
+            edited: false,
+        }
+    }
+}
 
 fn requested_hotkey(value: &str, allow_empty: bool) -> io::Result<Option<Hotkey>> {
     if allow_empty && value.trim().is_empty() {
@@ -13,99 +28,196 @@ fn requested_hotkey(value: &str, allow_empty: bool) -> io::Result<Option<Hotkey>
         .ok_or_else(|| preferences::invalid("请输入有效的组合键，例如 Ctrl+Shift+F9"))
 }
 
+pub(super) fn configured_hotkeys(prefs: &preferences::Preferences) -> [Option<Hotkey>; 2] {
+    [
+        prefs
+            .boss_enabled
+            .then(|| Hotkey::parse(&prefs.boss_hotkey))
+            .flatten(),
+        Hotkey::parse(&prefs.lock_hotkey),
+    ]
+}
+
 impl App {
-    unsafe fn apply_hotkeys(
+    pub(super) unsafe fn apply_hotkeys(
         &mut self,
         boss: Option<Hotkey>,
         lock: Option<Hotkey>,
     ) -> io::Result<()> {
+        let current = [self.boss_key, self.lock_key];
+        let desired = [boss, lock];
+        self.register_new_hotkeys(current, desired)?;
+        self.release_removed_hotkeys(current, desired);
+        [self.boss_key, self.lock_key] = desired;
+        Ok(())
+    }
+
+    unsafe fn register_new_hotkeys(
+        &self,
+        current: [Option<Hotkey>; 2],
+        desired: [Option<Hotkey>; 2],
+    ) -> io::Result<()> {
+        let [boss, lock] = desired;
         if boss.is_some() && boss == lock {
             return Err(preferences::invalid("两个快捷键不能使用同一组合键"));
         }
-        let changes = [(BOSS, self.boss_key, boss), (LOCK, self.lock_key, lock)]
-            .into_iter()
-            .filter(|(_, old, new)| old != new)
-            .collect::<Vec<_>>();
-        for &(action, old, _) in &changes {
-            if old.is_some() {
-                let _ = UnregisterHotKey(Some(self.hwnd), action as i32);
-            }
-        }
         let mut registered = Vec::new();
-        for &(action, _, new) in &changes {
-            if let Some(key) = new {
-                if !bind_hotkey(self.hwnd, action, key) {
-                    for action in registered {
-                        let _ = UnregisterHotKey(Some(self.hwnd), action as i32);
-                    }
-                    for &(action, old, _) in &changes {
-                        if let Some(old) = old {
-                            let _ = bind_hotkey(self.hwnd, action, old);
-                        }
-                    }
-                    return Err(preferences::invalid("快捷键已被占用，已保留原快捷键"));
+        for key in desired
+            .into_iter()
+            .flatten()
+            .filter(|key| !current.contains(&Some(*key)))
+        {
+            if !bind_hotkey(self.hwnd, key) {
+                for key in registered {
+                    unbind_hotkey(self.hwnd, key);
                 }
-                registered.push(action);
+                return Err(preferences::invalid("快捷键已被占用，已保留原快捷键"));
             }
+            registered.push(key);
         }
-        self.boss_key = boss;
-        self.lock_key = lock;
         Ok(())
+    }
+
+    unsafe fn release_removed_hotkeys(&self, from: [Option<Hotkey>; 2], keep: [Option<Hotkey>; 2]) {
+        for key in from
+            .into_iter()
+            .flatten()
+            .filter(|key| !keep.contains(&Some(*key)))
+        {
+            unbind_hotkey(self.hwnd, key);
+        }
     }
 
     pub(super) unsafe fn save_hotkeys(&mut self, args: &Value) -> io::Result<()> {
         if self.group_switch {
             return Err(preferences::invalid("App 组正在切换，请稍后重试"));
         }
-        let enabled = args["enabled"]
-            .as_bool()
-            .unwrap_or(self.preferences.boss_enabled);
-        let pause = args["pause"]
-            .as_bool()
-            .unwrap_or(self.preferences.pause_on_boss);
-        let boss = requested_hotkey(
-            args["boss"]
-                .as_str()
-                .unwrap_or(&self.preferences.boss_hotkey),
-            !enabled,
-        )?;
-        let lock = requested_hotkey(
-            args["lock"]
-                .as_str()
-                .unwrap_or(&self.preferences.lock_hotkey),
-            true,
-        )?;
-        let configured_boss = enabled.then_some(boss).flatten();
-        if configured_boss.is_some() && configured_boss == lock {
-            return Err(preferences::invalid("两个快捷键不能使用同一组合键"));
-        }
-        let old = (self.boss_key, self.lock_key);
-        let boss_unchanged = enabled == self.preferences.boss_enabled
-            && boss == Hotkey::parse(&self.preferences.boss_hotkey);
-        let lock_unchanged = lock == Hotkey::parse(&self.preferences.lock_hotkey);
-        let next_boss = if self.boss_override.is_some() || boss_unchanged {
-            old.0
-        } else {
-            configured_boss
-        };
-        let next_lock = if self.lock_override.is_some() || lock_unchanged {
-            old.1
-        } else {
-            lock
-        };
-        self.apply_hotkeys(next_boss, next_lock)?;
-        let saved = self.update_preferences(|prefs| {
+        let current = [self.boss_key, self.lock_key];
+        let mut requested = None;
+        let root = self.data_root.clone();
+        let updated = preferences::Preferences::update(&root, |prefs| {
+            let enabled = args["enabled"].as_bool().unwrap_or(prefs.boss_enabled);
+            let boss = requested_hotkey(
+                args["boss"].as_str().unwrap_or(&prefs.boss_hotkey),
+                !enabled,
+            )?;
+            let lock = requested_hotkey(args["lock"].as_str().unwrap_or(&prefs.lock_hotkey), true)?;
+            let configured_boss = enabled.then_some(boss).flatten();
+            if configured_boss.is_some() && configured_boss == lock {
+                return Err(preferences::invalid("两个快捷键不能使用同一组合键"));
+            }
+            let [old_boss, old_lock] = configured_hotkeys(prefs);
+            let new_boss = if self.boss_override.is_none() && configured_boss != old_boss {
+                configured_boss
+            } else {
+                current[0]
+            };
+            let new_lock = if self.lock_override.is_none() && lock != old_lock {
+                lock
+            } else {
+                current[1]
+            };
+            let desired = [new_boss, new_lock];
+            self.register_new_hotkeys(current, desired)?;
+            requested = Some(desired);
             prefs.boss_enabled = enabled;
             prefs.boss_hotkey = boss
                 .map(Hotkey::label)
                 .unwrap_or_else(|| HOTKEY_DEFAULTS[0].into());
             prefs.lock_hotkey = lock.map(Hotkey::label).unwrap_or_default();
-            prefs.pause_on_boss = pause;
+            if let Some(pause) = args["pause"].as_bool() {
+                prefs.pause_on_boss = pause;
+            }
+            Ok(())
         });
-        if saved.is_err() {
-            let _ = self.apply_hotkeys(old.0, old.1);
+        match updated {
+            Ok(updated) => {
+                if let Some(desired) = requested {
+                    self.release_removed_hotkeys(current, desired);
+                    [self.boss_key, self.lock_key] = desired;
+                }
+                self.apply_preferences(updated);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(desired) = requested {
+                    self.release_removed_hotkeys(desired, current);
+                }
+                Err(error)
+            }
         }
-        saved
+    }
+
+    pub(super) unsafe fn sync_preferences(&mut self) {
+        match preferences::Preferences::changed(&self.data_root, &mut self.preferences_snapshot) {
+            Ok(Some(updated)) => self.apply_shared_preferences(updated),
+            Ok(None) if self.retry_hotkeys() => manager::hotkeys_changed(self),
+            Ok(None) => {}
+            Err(error) => {
+                diagnostics::write(format_args!("Could not reload browser settings: {error}"))
+            }
+        }
+    }
+
+    unsafe fn apply_shared_preferences(&mut self, updated: preferences::Preferences) {
+        let mut shared = self.preferences.clone();
+        shared.opacity = updated.opacity;
+        shared.boss_enabled = updated.boss_enabled;
+        shared.boss_hotkey = updated.boss_hotkey;
+        shared.lock_hotkey = updated.lock_hotkey;
+        shared.pause_on_boss = updated.pause_on_boss;
+        self.apply_preferences(shared);
+    }
+
+    pub(super) unsafe fn apply_preferences(&mut self, updated: preferences::Preferences) {
+        let old_keys = configured_hotkeys(&self.preferences);
+        let keys = configured_hotkeys(&updated);
+        let hotkeys_changed = updated.boss_enabled != self.preferences.boss_enabled
+            || updated.boss_hotkey != self.preferences.boss_hotkey
+            || updated.lock_hotkey != self.preferences.lock_hotkey
+            || updated.pause_on_boss != self.preferences.pause_on_boss;
+        let opacity = updated
+            .opacity
+            .filter(|_| updated.opacity != self.preferences.opacity);
+        for (index, overridden) in [self.boss_override.is_some(), self.lock_override.is_some()]
+            .into_iter()
+            .enumerate()
+        {
+            self.pending_hotkeys[index] =
+                !overridden && (self.pending_hotkeys[index] || keys[index] != old_keys[index]);
+        }
+        if let Some(opacity) = opacity {
+            self.apply_saved_opacity(opacity);
+        }
+        self.change_preferences(updated);
+        if self.retry_hotkeys() || hotkeys_changed {
+            manager::hotkeys_changed(self);
+        }
+    }
+
+    unsafe fn retry_hotkeys(&mut self) -> bool {
+        if self.group_switch || !self.pending_hotkeys.contains(&true) {
+            return false;
+        }
+        let original = [self.boss_key, self.lock_key];
+        let keys = configured_hotkeys(&self.preferences);
+        let [boss, lock] = std::array::from_fn(|i| {
+            if self.pending_hotkeys[i] {
+                keys[i]
+            } else {
+                original[i]
+            }
+        });
+        if self.apply_hotkeys(boss, lock).is_err() {
+            // A conflict on one key need not block the other setting.
+            let _ = self.apply_hotkeys(boss, self.lock_key);
+            let _ = self.apply_hotkeys(self.boss_key, lock);
+        }
+        let actual = [self.boss_key, self.lock_key];
+        for (index, pending) in self.pending_hotkeys.iter_mut().enumerate() {
+            *pending &= actual[index] != keys[index];
+        }
+        original != actual
     }
 
     pub(super) unsafe fn is_window_covered(&self) -> bool {
@@ -184,18 +296,98 @@ impl App {
         AnimateWindow(self.hwnd, 150, AW_SLIDE | flags).is_ok()
     }
 
-    pub(super) unsafe fn set_opacity(&mut self, value: u8) {
+    pub(super) fn displayed_opacity(&self) -> u8 {
+        self.opacity_preview
+            .as_ref()
+            .map_or(self.opacity, |preview| preview.value)
+    }
+
+    pub(super) unsafe fn apply_saved_opacity(&mut self, opacity: u8) {
+        self.opacity = opacity;
+        self.opacity_override = None;
+        if self
+            .opacity_preview
+            .as_ref()
+            .is_some_and(|preview| !preview.edited)
+        {
+            self.opacity_preview = Some(OpacityPreview::new(opacity));
+            SendMessageW(
+                self.toolbar.slider,
+                TBM_SETPOS,
+                Some(WPARAM(1)),
+                Some(LPARAM(opacity.into())),
+            );
+        }
+        self.draw_opacity();
+        manager::opacity_changed(opacity);
+    }
+
+    unsafe fn draw_opacity(&self) {
+        self.apply_opacity();
+        let _ = SetWindowTextW(
+            self.toolbar.opacity,
+            &HSTRING::from(format!("{}%", self.displayed_opacity())),
+        );
+        let _ = InvalidateRect(Some(self.toolbar.opacity), None, false);
+    }
+
+    pub(super) unsafe fn preview_opacity(&mut self, event: u32) {
+        let Some(preview) = &mut self.opacity_preview else {
+            return;
+        };
+        let value = SendMessageW(self.toolbar.slider, TBM_GETPOS, None, None)
+            .0
+            .clamp(0, 100) as u8;
         if value == 0 {
             self.hide_immediately();
             return;
         }
-        self.opacity = value.min(100);
-        self.apply_opacity();
-        let _ = SetWindowTextW(
-            self.toolbar.opacity,
-            &HSTRING::from(format!("{}%", self.opacity)),
+        if preview.value != value {
+            preview.value = value;
+            preview.edited = true;
+            self.draw_opacity();
+        }
+        if event == TB_ENDTRACK {
+            self.commit_opacity_preview();
+        }
+    }
+
+    pub(super) unsafe fn commit_opacity_preview(&mut self) {
+        let Some(preview) = self.opacity_preview.take() else {
+            return;
+        };
+        if preview.edited && preview.value != self.opacity {
+            let saved = preferences::Preferences::update(&self.data_root, |prefs| {
+                prefs.opacity = Some(preview.value);
+                Ok(())
+            });
+            match saved {
+                Ok(prefs) => {
+                    self.apply_shared_preferences(prefs);
+                    if self.opacity != preview.value {
+                        self.apply_saved_opacity(preview.value);
+                    }
+                }
+                Err(error) => show_error(
+                    self.hwnd,
+                    &Error::new(E_FAIL, format!("保存窗口透明度失败：{error}")),
+                ),
+            }
+        }
+        self.opacity_preview = Some(OpacityPreview::new(self.opacity));
+        SendMessageW(
+            self.toolbar.slider,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(self.opacity.into())),
         );
-        let _ = InvalidateRect(Some(self.toolbar.opacity), None, false);
+        self.draw_opacity();
+    }
+
+    pub(super) unsafe fn cancel_opacity_preview(&mut self) {
+        if self.opacity_preview.take().is_some() {
+            self.draw_opacity();
+        }
     }
 
     pub(super) unsafe fn save_window(&mut self, args: &Value) -> io::Result<()> {
@@ -215,7 +407,7 @@ impl App {
         self.pinned = args["pinned"].as_bool().unwrap_or(self.pinned);
         self.clean = args["clean"].as_bool().unwrap_or(self.clean);
         self.sync_mouse_hook();
-        self.opacity_preview = None;
+        self.cancel_opacity_preview();
         self.zoom_open = false;
         self.sync_topmost();
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
@@ -326,11 +518,13 @@ impl App {
                 command.args(["--position", &format!("{left},{top}")]);
             }
             command.args(["--selected-tab", &self.active.to_string()]);
-            command.args(["--opacity", &self.opacity.to_string()]);
         } else if self.icon_override {
             if let Some(icon) = self.icon_path.as_ref() {
                 command.arg("--icon").arg(icon);
             }
+        }
+        if let Some(opacity) = self.opacity_override {
+            command.args(["--opacity", &opacity.to_string()]);
         }
         command.spawn()?;
         self.shutdown();
