@@ -15,7 +15,7 @@ from desktop_check import (
     set_text, text, visible, wait_for, window_pid,
 )
 from library_check import ACTION, ask, click_label, current_rows, devtools, eval_js, find_owned, panel
-from parity_check import png_image
+from parity_check import check_shortcut_icon, png_image
 
 MAIN_CLASS = "TrayChromeRustPrototype"
 get_menu_count = signature(USER, "GetMenuItemCount", C.c_int, W.HMENU)
@@ -48,6 +48,15 @@ def open_menus(pid):
 
 def active_menu(pid):
     return next(open_menus(pid), None)
+
+
+def visible_tooltip(pid):
+    for popup in collect_windows():
+        owner = W.DWORD()
+        window_pid(popup, C.byref(owner))
+        if owner.value == pid and visible(popup) and text(popup, class_name) == "tooltips_class32":
+            return popup
+    return None
 
 
 def labels(menu):
@@ -123,6 +132,96 @@ def opacity_is(hwnd, percent):
     return layer(hwnd, None, C.byref(alpha), None) and alpha.value == (percent * 255 + 50) // 100
 
 
+def check_menu_theme(menu, dark):
+    _, y = item_point(menu, 0)
+    sample = rgb((bounds(menu[0])[0] + 8, y))
+    assert (max(sample) < 105 if dark else min(sample) > 160), sample
+
+
+def check_tray_and_more(pid, hwnd, port, base):
+    send_message(hwnd, ACTION, 27, 0)
+    manager = wait_for(lambda: panel(port, "bookmarks"), "bookmark manager for tray menu")
+    folder = ask(manager, "add", {"name": "Theme & folder"})
+    ask(manager, "add", {"parent": folder["id"], "name": "Tray & bookmark", "url": base + "/menu"})
+    send_message(wait_for(lambda: find_owned(pid, "书签管理器"), "bookmarks window"), 0x0010, 0, 0)
+    more = find_item(hwnd, 18)
+    proxy = find_item(hwnd, 50)
+
+    def open_tray():
+        activate(hwnd)
+        assert set_cursor(*center(more))
+        post_message(hwnd, 0x8001, 0, 0x0205)  # Tray callback / WM_RBUTTONUP
+        return wait_for(lambda: active_menu(pid), "tray menu")
+
+    def close_menu():
+        press(0x1B)
+        wait_for(lambda: not active_menu(pid), "menu closes")
+
+    def submenu(menu, label, first_item):
+        highlight_item(menu, labels(menu[1]).index(label))
+        return wait_for(lambda: next((m for m in open_menus(pid) if first_item in labels(m[1])), None),
+                        f"{label} opens")
+
+    for dark in (False, True):
+        if dark:
+            send_message(hwnd, ACTION, 40, 0)
+        menu = open_tray()
+        check_menu_theme(menu, dark)
+        group_menu = submenu(menu, "加载 App 组", "暂无 App 组")
+        check_menu_theme(group_menu, dark)
+        press(0x1B)
+        close_menu()
+        activate(hwnd)
+        click(center(more))
+        menu = wait_for(lambda: active_menu(pid), "more menu")
+        check_menu_theme(menu, dark)
+        item = labels(menu[1]).index("暗色模式")
+        assert bool(get_menu_state(menu[1], item, 0x0400) & 0x8) == dark
+        if dark:
+            rect = W.RECT()
+            assert get_menu_rect(None, menu[1], item, C.byref(rect))
+            assert any(min(rgb((x, y))) > 160 for x in range(rect.left + 5, rect.left + 22)
+                       for y in range(rect.top + 2, rect.bottom - 2)), "dark checked row draws its check mark"
+        close_menu()
+        click(center(proxy))
+        check_menu_theme(wait_for(lambda: active_menu(pid), "bottom proxy menu"), dark)
+        close_menu()
+
+    open_tray()
+    press(0x53)  # S, Settings mnemonic
+    settings = wait_for(lambda: panel(port, "scripts"), "dark tray mnemonic opens Settings")
+    ask(settings, "settings_save", {"appearance": {"toolbar": ["back"]}})
+    send_message(wait_for(lambda: find_owned(pid, "设置"), "settings window"), 0x0010, 0, 0)
+    activate(hwnd)
+    click(center(more))
+    menu = wait_for(lambda: active_menu(pid), "more menu with nested proxy")
+    proxy_menu = submenu(menu, "代理", "启用代理")
+    check_menu_theme(proxy_menu, True)
+    press(0x1B)
+    close_menu()
+
+    def bookmark_submenu():
+        tray = open_tray()
+        bookmarks = submenu(tray, "收藏夹", "Theme && folder")
+        return submenu(bookmarks, "Theme && folder", "Tray && bookmark")
+
+    menu = bookmark_submenu()
+    right_click(highlight_item(menu, 0))
+    context = wait_for(lambda: (m := active_menu(pid)) and labels(m[1]) == ["编辑", "删除"] and m,
+                       "nested tray bookmark right-click")
+    check_menu_theme(context, True)
+    close_menu()
+    menu = bookmark_submenu()
+    click(highlight_item(menu, 0), middle=True)
+    dialog = wait_for(lambda: find_owned(pid, "删除收藏夹"), "nested tray bookmark middle-click")
+    dismiss_dialog(dialog, 6)
+    send_message(hwnd, ACTION, 27, 0)
+    manager = wait_for(lambda: panel(port, "bookmarks"), "bookmark manager reopened")
+    assert ask(manager, "list")[0]["children"] == []
+    print("Menus: tray and App groups, more and both proxy entries, check mark, mnemonic and tray bookmark gestures",
+          flush=True)
+
+
 def check_config_button(bookmarks, root):
     config = root / "Bookmarks.chrome.json"
     before = config.read_bytes() if config.exists() else None
@@ -192,7 +291,12 @@ def check(exe, only):
             root = temp / "state"
             root.mkdir()
             base = fixture.url
-            (root / "browser-settings.json").write_text(json.dumps({"mobile": False}), encoding="utf-8")
+            prefs = {"mobile": False}
+            if only == "panels":
+                prefs.update(opacity=100, bottom_toolbar=["zoom", "opacity"])
+            if only == "menus":
+                prefs.update(opacity=100, bottom_toolbar=["proxy"])
+            (root / "browser-settings.json").write_text(json.dumps(prefs), encoding="utf-8")
             (root / "session.json").write_text(json.dumps({"opacity": 73, "tabs": [base + "/first"]}), encoding="utf-8")
 
             def launch(*args, shown=True):
@@ -217,6 +321,121 @@ def check(exe, only):
             proc, hwnd, port = launch()
             wait_for(lambda: page(port, "/first"), "initial page")
             eval_js(page(port, "/first"), "document.title = '/first'")
+            if only == "menus":
+                check_tray_and_more(proc.pid, hwnd, port, base)
+
+            if only == "history-write":
+                history = root / "history.json"
+                wait_for(history.is_file, "first visit is written")
+                history.unlink()
+                history.mkdir()  # A directory is unwritable as a history file.
+                navigate(port, "/first", "/history-failure")
+                wait_for(lambda: fixture.seen("loaded", "history-failure"), "navigation completes with history unavailable")
+                log, = (root / "logs").glob(f"TrayChrome-*-{proc.pid}.log")
+                wait_for(lambda: "Recording visit history failed" in log.read_text(encoding="utf-8"),
+                         "the write failure reaches the diagnostic log", 6)
+                assert "tray notification accepted: true" in log.read_text(encoding="utf-8"), "Explorer accepted the alert"
+                history.rmdir()
+                navigate(port, "/history-failure", "/history-recovery")
+                wait_for(lambda: history.is_file() and base + "/history-recovery" in history.read_text(encoding="utf-8"),
+                         "history writer recovers without restart")
+                print("History: forced disk error logged, alert accepted by Explorer, and later writes succeed", flush=True)
+
+            if only == "panels":
+                target = page(port, "/first")
+                wait_for(lambda: fixture.seen("loaded", "first"), "page has settled")
+                activate(hwnd)
+                zoom = find_item(hwnd, 32)
+                opacity = find_item(hwnd, 4)
+
+                def viewport():
+                    return eval_js(target, "[window.innerWidth, window.innerHeight]")
+
+                def control(caption):
+                    return next((child for child in collect_windows(hwnd)
+                                 if visible(child) and text(child, class_name) == caption), None)
+
+                def zoom_edit():
+                    return next((child for child in collect_windows(hwnd)
+                                 if visible(child) and text(child, class_name) == "Edit" and child != find_item(hwnd, 7)), None)
+
+                def check_overlay(getter, anchor, above):
+                    popup = wait_for(getter, "quick control is visible")
+                    x, y = center(popup)
+                    assert window_from_point(W.POINT(x, y)) == popup, "quick control must be above the WebView"
+                    if above:
+                        assert bounds(popup)[3] <= bounds(anchor)[1]
+                    else:
+                        assert bounds(popup)[1] >= bounds(anchor)[3]
+                    return popup
+
+                before = viewport()
+                set_cursor(*center(zoom))
+                tip = wait_for(lambda: visible_tooltip(proc.pid), "zoom button hover")
+                assert "80%" in native_text(tip)
+                click(center(zoom))
+                editor = check_overlay(zoom_edit, zoom, above=True)
+                assert viewport() == before, "opening zoom must preserve webpage dimensions"
+                press(0x1B)
+                wait_for(lambda: not visible(editor), "Escape dismisses zoom")
+                click(center(opacity))
+                slider = check_overlay(lambda: control("msctls_trackbar32"), opacity, above=True)
+                assert viewport() == before, "opening opacity must preserve webpage dimensions"
+                x, y, _, _ = bounds(hwnd)
+                click((x + 25, y + 145))
+                wait_for(lambda: not visible(slider), "clicking the WebView dismisses opacity")
+                send_message(hwnd, ACTION, 26, 0)
+                settings = wait_for(lambda: panel(port, "scripts"), "appearance settings")
+                ask(settings, "settings_save", {"appearance": {"toolbar": []}})
+                settings_hwnd = wait_for(lambda: find_owned(proc.pid, "设置"), "native settings window")
+                send_message(settings_hwnd, 0x0010, 0, 0)
+                more = find_item(hwnd, 18)
+                activate(hwnd)
+                before = viewport()
+                for label, getter in (("缩放", zoom_edit), ("窗口透明度", lambda: control("msctls_trackbar32"))):
+                    click(center(more))
+                    menu = wait_for(lambda: active_menu(proc.pid), "top more menu")
+                    click(highlight_item(menu, labels(menu[1]).index(label)))
+                    popup = check_overlay(getter, more, above=False)
+                    assert viewport() == before, f"{label} keeps the viewport from the top menu"
+                    press(0x1B)
+                    wait_for(lambda: not visible(popup), f"{label} closes")
+                print("Quick controls: bottom and top placement, actual pointer hit testing, dismissal, and unchanged viewport", flush=True)
+
+            if only == "reopen":
+                send_message(hwnd, ACTION, 5, 0)
+                address = find_item(hwnd, 7)
+                set_text(address, base + "/reopen")
+                send_message(hwnd, ACTION, 8, 0)
+                wait_for(lambda: fixture.seen("loaded", "reopen"), "tab is navigated before closing")
+                send_message(hwnd, ACTION, 6, 0)
+                wait_for(lambda: not page(port, "/reopen"), "initial tab closes")
+                failure = root / "fail-tab-initialization"
+                failure.write_text("fail\n" + base + "/reopen", encoding="utf-8")
+                activate(hwnd)
+                press(0x11, 0x10, 0x54)  # Ctrl+Shift+T
+                def initialization_error():
+                    foreground_window = get_foreground()
+                    if text(foreground_window, class_name) == "#32770":
+                        if any("Desktop test: tab initialization failed" in native_text(child)
+                               for child in collect_windows(foreground_window)):
+                            return foreground_window
+                    return None
+
+                dialog = wait_for(initialization_error, "both initialization attempts fail")
+                dismiss_dialog(dialog, 1)
+                assert not page(port, "/reopen"), "failed controller is disposed"
+                failure.write_text("retry\n" + base + "/reopen", encoding="utf-8")
+                post_message(hwnd, ACTION, 15, 0)
+                post_message(hwnd, ACTION, 15, 0)
+                wait_for(lambda: fixture.seen("loaded", "reopen", 2),
+                         "the same closed tab is available after failure and recovers after retry")
+                assert len(devtools(port)) == 2, "repeat during initialization opens one tab"
+                send_message(hwnd, ACTION, 15, 0)
+                time.sleep(0.25)
+                assert len(devtools(port)) == 2, "successful restoration consumes the record"
+                print("Reopen: controller retry, final failure, repeated key and successful restoration", flush=True)
+
             if only in ("all", "history"):
                 navigate(port, "/first", "/second")
                 navigate(port, "/second", "/first", "Same URL & new entry")
@@ -256,14 +475,7 @@ def check(exe, only):
                 time.sleep(0.1)
                 assert set_cursor(x, y)
                 assert window_from_point(W.POINT(x, y)) == button, "cursor reached the tab button"
-                def tab_tip():
-                    for popup in collect_windows():
-                        owner = W.DWORD()
-                        window_pid(popup, C.byref(owner))
-                        if owner.value == proc.pid and visible(popup) and text(popup, class_name) == "tooltips_class32":
-                            return popup
-                    return None
-                tip = wait_for(tab_tip, "hover opens native tab tooltip")
+                tip = wait_for(lambda: visible_tooltip(proc.pid), "hover opens native tab tooltip")
                 assert native_text(tip) == long_title + "\r\n" + base + "/first"
                 send_message(hwnd, ACTION, 40, 0)
                 right_click(center(button))
@@ -412,6 +624,35 @@ def check(exe, only):
                 wait_for(lambda: eval_js(groups, "!$('dialog').open"), "remote retry acknowledged")
                 wait_for(lambda: page(other_port, "/group-updated") and page(other_port, "/group-extra-tab"),
                          "remote instance loads both updated tabs")
+
+                def edit_peer_tabs(targets):
+                    eval_js(groups, f"document.querySelector('[data-key=\"{peer.pid}\"]').dispatchEvent(new MouseEvent('dblclick'))")
+                    wait_for(lambda: eval_js(groups, "$('dialog').open"), "remote tab editor")
+                    eval_js(groups, f"$('edit').querySelector('textarea').value = {json.dumps(chr(10).join(targets))}")
+                    click_label(groups, "应用")
+                    wait_for(lambda: eval_js(groups, "!$('dialog').open"), "tab edit acknowledged")
+
+                original = page(other_port, "/group-updated")
+                other_tab = page(other_port, "/group-extra-tab")
+                eval_js(original, "document.body.appendChild(document.createElement('textarea')).value = '未提交的内容'")
+                load_count = len(fixture.events.get("/signal/loaded/group-updated", []))
+                edit_peer_tabs([urls[0], base + "/group-changed", base + "/group-added"])
+                wait_for(lambda: page(other_port, "/group-changed") and page(other_port, "/group-added"),
+                         "the second tab navigates and the third opens")
+                kept = page(other_port, "/group-updated")
+                assert kept["id"] == original["id"], "editing another tab must preserve the unchanged WebView"
+                assert eval_js(kept, "document.querySelector('textarea').value") == "未提交的内容"
+                assert page(other_port, "/group-changed")["id"] == other_tab["id"]
+                assert len(fixture.events.get("/signal/loaded/group-updated", [])) == load_count
+                send_message(other, ACTION, 12, 0)  # Select the second tab before editing.
+                urls = [base + "/group-changed", urls[0]]
+                wait_for(lambda: any(row["pid"] == peer.pid and row["entry"]["url"] == urls[0] for row in current_rows(root)),
+                         "the second tab is active")
+                edit_peer_tabs(urls)
+                wait_for(lambda: not page(other_port, "/group-added"), "extra tab closes")
+                assert page(other_port, "/group-updated")["id"] == original["id"]
+                assert page(other_port, "/group-changed")["id"] == other_tab["id"]
+
                 icon = temp / "group-icon.png"
                 icon.write_bytes(png_image())
                 row = f"$('rows').querySelector('[data-key=\"{peer.pid}\"]')"
@@ -421,7 +662,7 @@ def check(exe, only):
                 wait_for(lambda: eval_js(groups, f"{row}?.querySelector('img')?.src.startsWith('data:image/png;')"
                                                 f" && {row}.querySelector('img').naturalWidth === 20"),
                          "separate icon action updates the preview")
-                assert page(other_port, "/group-updated") and page(other_port, "/group-extra-tab"), "icon edit keeps tabs"
+                assert page(other_port, "/group-updated") and page(other_port, "/group-changed"), "icon edit keeps tabs"
                 group = ask(groups, "create", {"name": "Overwrite fixture"})["id"]
                 click_label(groups, "刷新")
                 wait_for(lambda: eval_js(groups, f"document.querySelector('select').querySelector('[value=\"{group}\"]') != null"), "fixture group listed")
@@ -443,6 +684,11 @@ def check(exe, only):
                 saved_icon = Path(saved["icon"])
                 assert saved_icon.parent == root / "custom-icons" and saved_icon.read_bytes() == icon.read_bytes()
                 wait_for(lambda: not eval_js(groups, "$('dialog').open"), "overwrite editor closes")
+                shortcut = Path(ask(groups, "shortcut", {"id": group}))
+                try:
+                    check_shortcut_icon(shortcut, exe, "--launch-app-group")
+                finally:
+                    shortcut.unlink(missing_ok=True)
                 exported = temp / "另存的配置.json"
                 click_label(groups, "更多")
                 click_label(groups, "另存组文件…")
@@ -558,8 +804,9 @@ def check(exe, only):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
-    parser.add_argument("--only", choices=("all", "tabs", "history", "bookmarks", "groups", "drafts", "settings"), default="all")
+    sections = ("tabs", "reopen", "panels", "menus", "history", "history-write", "bookmarks", "groups", "drafts", "settings")
+    parser.add_argument("--only", choices=("all", *sections), default="all")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
-    for section in ("tabs", "history", "bookmarks", "groups", "drafts", "settings") if args.only == "all" else (args.only,):
+    for section in sections if args.only == "all" else (args.only,):
         check(exe, section)

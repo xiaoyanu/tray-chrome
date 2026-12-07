@@ -291,7 +291,8 @@ def smoke(exe, root):
             full = wait_for(lambda: rgb(point) == (204, 48, 60) and rgb(point), "opaque webpage pixels", pump=backdrop.update)
             new_tab = wait_for(lambda: element(hwnd, "新建标签页"), "new-tab control")
             assert not visible(new_tab), "single-tab mode should hide the tab row"
-            address = next(child for child in collect_windows(hwnd) if text(child, class_name) == "Edit")
+            address = next(child for child in collect_windows(hwnd)
+                           if visible(child) and text(child, class_name) == "Edit")
             back = element(hwnd, "后退")
             assert bounds(address)[1] < point[1] < bounds(back)[1], "address, page and navigation must be in separate bands"
             opacity = wait_for(lambda: (button := element(hwnd, "100%")) and visible(button) and button,
@@ -365,7 +366,8 @@ def smoke(exe, root):
             wait_for(lambda: bounds(hwnd)[0] >= clean_left + 30, "Clean mode top edge moves window", pump=backdrop.update)
             press(0x11, ord("L"))
             wait_for(lambda: visible(address) and visible(back), "Ctrl+L restores chrome from Clean mode", pump=backdrop.update)
-            address = next(child for child in collect_windows(hwnd) if text(child, class_name) == "Edit")
+            address = next(child for child in collect_windows(hwnd)
+                           if visible(child) and text(child, class_name) == "Edit")
             set_text(address, fixture.url + "/second")
             press(0x0D)
             wait_for(lambda: fixture.seen("ready", "second"), "Ctrl+L and Enter navigate", pump=backdrop.update)
@@ -440,7 +442,8 @@ def smoke(exe, root):
             wait_for(lambda: fixture.seen("ready", "third", 4), "active tab restored on restart", pump=backdrop.update)
             assert bounds(hwnd) == saved_bounds, (bounds(hwnd), saved_bounds)
             assert half_ready(), "saved 50% transparency did not restore"
-            address = next(child for child in collect_windows(hwnd) if text(child, class_name) == "Edit")
+            address = next(child for child in collect_windows(hwnd)
+                           if visible(child) and text(child, class_name) == "Edit")
             wait_for(lambda: native_text(address).endswith("/third"), "saved active tab is selected", pump=backdrop.update)
             press(0x11, 0x09)
             wait_for(lambda: native_text(address).endswith("/second"), "background tab restored in order", pump=backdrop.update)

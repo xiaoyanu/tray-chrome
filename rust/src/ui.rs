@@ -54,29 +54,20 @@ pub(super) struct Bands {
 }
 
 impl Bands {
-    pub fn new(
-        dpi: i32,
-        height: i32,
-        clean: bool,
-        tabs: usize,
-        bottom: bool,
-        slider: bool,
-    ) -> Self {
+    pub fn new(dpi: i32, height: i32, clean: bool, tabs: usize, bottom: bool) -> Self {
         let edge = 6 * dpi / 96;
         let row = 34 * dpi / 96;
         let tab_height = if !clean && tabs > 1 { 26 * dpi / 96 } else { 0 };
         let controls = if clean { 0 } else { row };
-        let panel = if !clean && slider { row } else { 0 };
         let web_top = edge + controls + tab_height;
         let footer = if bottom && !clean { row } else { 0 };
         let bottom_top = (height - edge - footer).max(web_top);
-        let web_bottom = (bottom_top - panel).max(web_top);
         Self {
             edge,
             row,
             tab_height,
             web_top,
-            web_bottom,
+            web_bottom: bottom_top,
             bottom_top,
         }
     }
@@ -89,6 +80,8 @@ pub(super) struct Toolbar {
     pub add: HWND,
     pub slider: HWND,
     pub slider_label: HWND,
+    quick_panel: HWND,
+    opacity_hint: HWND,
     pub find_input: HWND,
     pub find_count: HWND,
     pub find_close: HWND,
@@ -106,6 +99,8 @@ pub(super) struct Toolbar {
     pub zoom_input: HWND,
     zoom_down: HWND,
     zoom_up: HWND,
+    zoom_unit: HWND,
+    zoom_tip: RefCell<HSTRING>,
     history: HWND,
     settings: HWND,
     drag: HWND,
@@ -148,15 +143,21 @@ pub(super) unsafe fn tooltip_tool(
 }
 
 impl Toolbar {
-    pub fn zoom_has_focus(&self, focus: HWND) -> bool {
-        [
-            self.zoom_input,
-            self.zoom,
-            self.zoom_down,
-            self.zoom_up,
-            self.more,
-        ]
-        .contains(&focus)
+    pub unsafe fn quick_panel_has_focus(&self, anchor: HWND) -> bool {
+        let focus = GetFocus();
+        focus == anchor || focus == self.quick_panel || IsChild(self.quick_panel, focus).as_bool()
+    }
+
+    pub fn quick_anchor(&self, action: usize, bottom: &[usize]) -> HWND {
+        if bottom.contains(&action) {
+            if action == ZOOM {
+                self.zoom
+            } else {
+                self.opacity
+            }
+        } else {
+            self.more
+        }
     }
 
     pub unsafe fn create(hwnd: HWND, instance: HINSTANCE) -> Result<Self> {
@@ -166,6 +167,41 @@ impl Toolbar {
         });
         let button =
             |label, id| control(hwnd, instance, w!("BUTTON"), label, id, BS_OWNERDRAW as u32);
+        let quick_panel = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            w!("STATIC"),
+            None,
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            0,
+            0,
+            0,
+            0,
+            Some(hwnd),
+            None,
+            Some(instance),
+            None,
+        )?;
+        let quick_button = |label, id| {
+            control(
+                quick_panel,
+                instance,
+                w!("BUTTON"),
+                label,
+                id,
+                BS_OWNERDRAW as u32,
+            )
+        };
+        let quick_label = |label| {
+            control(
+                quick_panel,
+                instance,
+                w!("STATIC"),
+                label,
+                0,
+                SS_CENTERIMAGE,
+            )
+        };
+        let _ = SetWindowSubclass(quick_panel, Some(quick_panel_proc), 0, hwnd.0 as usize);
         let mut toolbar = Self {
             address: control(
                 hwnd,
@@ -178,35 +214,32 @@ impl Toolbar {
             lock: button(w!("锁定窗口"), LOCK)?,
             opacity: button(w!("100%"), OPACITY)?,
             slider: control(
-                hwnd,
+                quick_panel,
                 instance,
                 TRACKBAR_CLASSW,
                 w!("窗口不透明度"),
                 SLIDER,
                 TBS_NOTICKS,
             )?,
-            slider_label: control(
-                hwnd,
-                instance,
-                w!("STATIC"),
-                w!("窗口不透明度"),
-                0,
-                SS_CENTERIMAGE,
-            )?,
+            slider_label: quick_label(w!("窗口不透明度"))?,
+            quick_panel,
+            opacity_hint: quick_label(w!("0% 收起窗口"))?,
             add: button(w!("新建标签页"), NEW)?,
             more: button(w!("更多"), MORE)?,
             bookmarks: button(w!("收藏夹"), BOOKMARKS)?,
             zoom: button(w!("缩放"), ZOOM)?,
             zoom_input: control(
-                hwnd,
+                quick_panel,
                 instance,
                 w!("EDIT"),
                 w!("80"),
                 ZOOM_INPUT,
                 (ES_AUTOHSCROLL | ES_CENTER) as u32,
             )?,
-            zoom_down: button(w!("−"), ZOOM_DOWN)?,
-            zoom_up: button(w!("+"), ZOOM_UP)?,
+            zoom_down: quick_button(w!("−"), ZOOM_DOWN)?,
+            zoom_up: quick_button(w!("+"), ZOOM_UP)?,
+            zoom_unit: quick_label(w!("%"))?,
+            zoom_tip: RefCell::new(HSTRING::new()),
             history: button(w!("历史记录"), HISTORY)?,
             settings: button(w!("设置"), SETTINGS)?,
             drag: button(w!("拖动窗口"), DRAG)?,
@@ -256,6 +289,15 @@ impl Toolbar {
         let _ = SetWindowSubclass(toolbar.bottom_drag, Some(drag_proc), DRAG, hwnd.0 as usize);
         for (button, action) in [(toolbar.back, BACK), (toolbar.forward, FORWARD)] {
             let _ = SetWindowSubclass(button, Some(navigation_button), action, hwnd.0 as usize);
+        }
+        for control in [
+            quick_panel,
+            toolbar.slider,
+            toolbar.zoom_input,
+            toolbar.zoom_down,
+            toolbar.zoom_up,
+        ] {
+            let _ = SetWindowSubclass(control, Some(quick_focus_proc), 0, hwnd.0 as usize);
         }
         SendMessageW(
             toolbar.address,
@@ -345,6 +387,21 @@ impl Toolbar {
         tip
     }
 
+    pub unsafe fn update_zoom_tip(&self, parent: HWND, percent: &str) {
+        let label = HSTRING::from(format!("调整缩放比例（{percent}%）"));
+        let mut current = self.zoom_tip.borrow_mut();
+        if *current != label {
+            tooltip_tool(
+                self.tooltip,
+                TTM_UPDATETIPTEXTW,
+                parent,
+                self.zoom,
+                PCWSTR(label.as_ptr()),
+            );
+            *current = label;
+        }
+    }
+
     pub unsafe fn update_fonts(&self, dpi: i32) {
         let mut fonts = self.fonts.borrow_mut();
         if fonts.dpi == dpi {
@@ -359,7 +416,9 @@ impl Toolbar {
         for control in [
             self.address,
             self.slider_label,
+            self.opacity_hint,
             self.zoom_input,
+            self.zoom_unit,
             self.loading,
             self.link_status,
             self.find_input,
@@ -379,8 +438,6 @@ impl Toolbar {
 
     pub unsafe fn arrange(&self, width: i32, bands: &Bands, app: &App, bottom: &[usize]) {
         let clean = app.clean;
-        let preview = app.opacity_preview.is_some();
-        let zoom_open = app.zoom_open;
         let edge = bands.edge;
         let row = bands.row;
         let right = width - edge;
@@ -454,37 +511,115 @@ impl Toolbar {
             row,
             row,
         );
-        let label_width = 3 * row;
+    }
+
+    pub unsafe fn arrange_quick_panel(&self, app: &App, client: RECT, bottom: &[usize], dpi: i32) {
+        let preview = app.opacity_preview.is_some();
+        let zoom = app.zoom_open;
+        if app.clean || app.locked || !app.visible || !(preview || zoom) {
+            let _ = ShowWindow(self.quick_panel, SW_HIDE);
+            return;
+        }
+        let px = |value| value * dpi / 96;
+        let edge = px(6);
+        let action = if zoom { ZOOM } else { OPACITY };
+        let mut anchor = RECT::default();
+        if GetWindowRect(self.quick_anchor(action, bottom), &mut anchor).is_err() {
+            return;
+        }
+        let mut top = POINT {
+            x: anchor.left,
+            y: anchor.top,
+        };
+        let _ = ScreenToClient(app.hwnd, &mut top);
+        let width = px(if zoom { 160 } else { 216 });
+        let height = px(if zoom { 44 } else { 74 });
+        let left = top.x.clamp(edge, (client.right - edge - width).max(edge));
+        let y = if bottom.is_empty() {
+            top.y + anchor.bottom - anchor.top + px(3)
+        } else {
+            top.y - height - px(3)
+        };
+        let y = y.clamp(edge, (client.bottom - edge - height).max(edge));
+        place(self.zoom_down, zoom, px(8), px(6), px(30), px(32));
+        place(self.zoom_input, zoom, px(40), px(11), px(54), px(22));
+        place(self.zoom_unit, zoom, px(98), px(6), px(18), px(32));
+        place(self.zoom_up, zoom, px(122), px(6), px(30), px(32));
         place(
             self.slider_label,
-            !clean && preview,
-            edge * 2,
-            bands.web_bottom,
-            label_width,
-            row,
+            preview,
+            px(10),
+            px(5),
+            width - px(20),
+            px(20),
         );
+        place(self.slider, preview, px(8), px(25), width - px(16), px(27));
         place(
-            self.slider,
-            !clean && preview,
-            edge * 2 + label_width,
-            bands.web_bottom,
-            (width - 3 * edge - label_width).max(1),
-            row,
+            self.opacity_hint,
+            preview,
+            px(10),
+            px(52),
+            width - px(20),
+            px(18),
         );
-        let zoom_x = (right - row * 4).max(edge);
-        let zoom_y = bands.web_bottom;
-        let show_zoom = !clean && zoom_open;
-        place(self.zoom_down, show_zoom, zoom_x, zoom_y, row, row);
-        place(
-            self.zoom_input,
-            show_zoom,
-            zoom_x + row,
-            zoom_y + row / 5,
-            row * 2,
-            row * 3 / 5,
+        let _ = SetWindowPos(
+            self.quick_panel,
+            Some(HWND_TOP),
+            left,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        place(self.zoom_up, show_zoom, zoom_x + row * 3, zoom_y, row, row);
     }
+}
+
+unsafe extern "system" fn quick_panel_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    parent: usize,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let colors = THEME.get();
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            fill(dc, &rect, colors.divider);
+            let _ = InflateRect(&mut rect, -1, -1);
+            fill(dc, &rect, colors.chrome);
+            let _ = EndPaint(hwnd, &paint);
+            LRESULT(0)
+        }
+        WM_COMMAND | WM_HSCROLL | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_DRAWITEM => {
+            SendMessageW(HWND(parent as *mut _), msg, Some(wparam), Some(lparam))
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn quick_focus_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    parent: usize,
+) -> LRESULT {
+    if msg == WM_KILLFOCUS {
+        let _ = PostMessageW(
+            Some(HWND(parent as *mut _)),
+            QUICK_FOCUS_CHANGED,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
 #[derive(Default)]
@@ -835,18 +970,16 @@ mod tests {
 
     #[test]
     fn chrome_bands_follow_tab_count_and_clean_mode() {
-        let single = Bands::new(96, 400, false, 1, true, false);
-        let multiple = Bands::new(96, 400, false, 2, true, false);
-        let opacity = Bands::new(96, 400, false, 2, true, true);
-        let clean = Bands::new(96, 400, true, 2, true, true);
+        let single = Bands::new(96, 400, false, 1, true);
+        let multiple = Bands::new(96, 400, false, 2, true);
+        let clean = Bands::new(96, 400, true, 2, true);
         assert!(single.web_top > clean.web_top);
         assert_eq!(multiple.web_top - single.web_top, multiple.tab_height);
-        assert!(opacity.web_bottom < multiple.web_bottom);
-        let toolbar_empty = Bands::new(96, 400, false, 2, false, false);
+        let toolbar_empty = Bands::new(96, 400, false, 2, false);
         assert_eq!(toolbar_empty.web_bottom, multiple.web_bottom + multiple.row);
         assert!(clean.web_bottom > single.web_bottom);
         assert_eq!(
-            Bands::new(144, 600, false, 2, true, false).web_top,
+            Bands::new(144, 600, false, 2, true).web_top,
             multiple.web_top * 3 / 2
         );
     }

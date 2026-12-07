@@ -62,7 +62,7 @@ pub(super) unsafe fn begin(hwnd: HWND, menu: HMENU) -> bool {
         },
     );
     unsafe fn style(menu: HMENU, items: &mut Vec<Item>) {
-        for index in 0..GetMenuItemCount(Some(menu)) as u32 {
+        for index in (0..GetMenuItemCount(Some(menu))).map(|index| index as u32) {
             let mut info = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_FTYPE | MIIM_SUBMENU | MIIM_STRING,
@@ -112,6 +112,61 @@ impl Theme {
     }
 }
 
+pub(super) unsafe fn mnemonic(menu: HMENU, key: u16) -> Option<LRESULT> {
+    let key = char::from_u32(u32::from(key))?;
+    THEME.with(|active| {
+        let active = active.borrow();
+        let theme = active.as_ref()?;
+        let mut matches = Vec::new();
+        let mut highlighted = None;
+        for index in (0..GetMenuItemCount(Some(menu))).map(|index| index as u32) {
+            let mut info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_DATA | MIIM_STATE,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(menu, index, true, &mut info).is_err() {
+                continue;
+            }
+            if info.fState.contains(MFS_HILITE) {
+                highlighted = Some(index);
+            }
+            if info.fState.contains(MFS_DISABLED) {
+                continue;
+            }
+            if let Some(row) = info
+                .dwItemData
+                .checked_sub(1)
+                .and_then(|i| theme.items.get(i))
+            {
+                let mut label = char::decode_utf16(row.label.iter().copied()).flatten();
+                while let Some(ch) = label.next() {
+                    if ch == '&' {
+                        match label.next() {
+                            Some('&') => continue,
+                            Some(accelerator) if accelerator.eq_ignore_ascii_case(&key) => {
+                                matches.push(index);
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let &first = matches.first()?;
+        let (index, action) = if matches.len() == 1 {
+            (first, MNC_EXECUTE)
+        } else {
+            let next = matches
+                .into_iter()
+                .find(|&index| highlighted.is_none_or(|i| index > i));
+            (next.unwrap_or(first), MNC_SELECT)
+        };
+        Some(LRESULT(((action << 16) | index) as isize))
+    })
+}
+
 pub(super) unsafe fn measure(hwnd: HWND, item: &mut MEASUREITEMSTRUCT) -> bool {
     THEME.with(|active| {
         let active = active.borrow();
@@ -134,7 +189,7 @@ pub(super) unsafe fn measure(hwnd: HWND, item: &mut MEASUREITEMSTRUCT) -> bool {
             let _ = SelectObject(dc, previous);
             let _ = ReleaseDC(Some(hwnd), dc);
         }
-        item.itemWidth = (bounds.right.min(theme.px(460)) + theme.px(28)) as u32;
+        item.itemWidth = (bounds.right.min(theme.px(460)) + theme.px(42)) as u32;
         item.itemHeight = if row.separator {
             theme.px(8)
         } else {
@@ -179,16 +234,34 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
             let _ = SelectObject(dc, theme.font.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, text_color);
+            if item.itemState.0 & ODS_CHECKED.0 != 0 {
+                let mut check_area = RECT {
+                    left: rect.left + theme.px(4),
+                    right: rect.left + theme.px(23),
+                    ..rect
+                };
+                let _ = DrawTextW(
+                    dc,
+                    &mut ['✓' as u16],
+                    &mut check_area,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                );
+            }
             let mut text = RECT {
-                left: rect.left + theme.px(12),
+                left: rect.left + theme.px(26),
                 right: rect.right - theme.px(16),
                 ..rect
+            };
+            let prefix = if item.itemState.0 & ODS_NOACCEL.0 != 0 {
+                DT_HIDEPREFIX
+            } else {
+                DRAW_TEXT_FORMAT(0)
             };
             let _ = DrawTextW(
                 dc,
                 &mut row.label.clone(),
                 &mut text,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_HIDEPREFIX,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix,
             );
             if row.submenu {
                 let x = rect.right - theme.px(12);

@@ -49,6 +49,7 @@ const CLASS: PCWSTR = w!("TrayChromeRustPrototype");
 const TITLE: PCWSTR = w!("TrayChrome");
 const TBM_GETPOS: u32 = WM_USER;
 const TRAY: u32 = WM_APP + 1;
+const TRAY_ICON_ID: u32 = 1;
 const ACTION: u32 = WM_APP + 2;
 const TAB_DETAILS: u32 = WM_APP + 3;
 const TAB_POPUP: u32 = WM_APP + 4;
@@ -64,7 +65,7 @@ const TAB_MODE_READY: u32 = WM_APP + 13;
 const TAB_PAGE_ZOOM: u32 = WM_APP + 14;
 const TAB_NATIVE_ZOOM: u32 = WM_APP + 15;
 const PROXY_EXITED: u32 = WM_APP + 16;
-const ZOOM_FOCUS_CHANGED: u32 = WM_APP + 17;
+const QUICK_FOCUS_CHANGED: u32 = WM_APP + 17;
 const PAGE_STATUS_CHANGED: u32 = WM_APP + 18;
 const TAB_POPUP_READY: u32 = WM_APP + 19;
 const TAB_WEB_CLOSE: u32 = WM_APP + 22;
@@ -166,7 +167,7 @@ struct App {
     saved: State,
     session_lock: Option<File>,
     normal_bounds: Option<[i32; 4]>,
-    closed_tabs: Vec<String>,
+    closed_tabs: Vec<(usize, String)>,
     tab_drag: Option<(usize, i32)>,
     tab_wheel: Option<std::time::Instant>,
     mouse: window_mouse::Mouse,
@@ -575,7 +576,7 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     let mut tray = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
-        uID: 1,
+        uID: TRAY_ICON_ID,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
         uCallbackMessage: TRAY,
         hIcon: icon,
@@ -583,6 +584,10 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
     };
     let toolbar = Toolbar::create(hwnd, instance)?;
     SetWindowTextW(toolbar.opacity, &HSTRING::from(format!("{opacity}%")))?;
+    SetWindowTextW(
+        toolbar.slider_label,
+        &HSTRING::from(format!("不透明度 {opacity}%")),
+    )?;
     let boss_override = if disable_boss {
         Some(None)
     } else {
@@ -760,12 +765,12 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
                     continue;
                 }
             }
-            if message.wParam.0 as u16 == VK_ESCAPE.0 {
+            let key = message.wParam.0 as u16;
+            if key == VK_ESCAPE.0 || key == VK_RETURN.0 {
                 let slider_open = APP.with(|state| {
-                    state
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|app| app.opacity_preview.is_some())
+                    state.borrow().as_ref().is_some_and(|app| {
+                        app.opacity_preview.is_some() && message.hwnd == app.toolbar.slider
+                    })
                 });
                 if slider_open {
                     mutate(|app| app.action(END_PREVIEW));
@@ -896,6 +901,12 @@ unsafe extern "system" fn window_proc(
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
+        WM_MENUCHAR => {
+            if let Some(result) = menu_theme::mnemonic(HMENU(lparam.0 as *mut _), wparam.0 as u16) {
+                return result;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_HSCROLL => mutate(|app| {
             if lparam.0 == app.toolbar.slider.0 as isize {
                 app.preview_opacity((wparam.0 & 0xffff) as u32);
@@ -903,6 +914,7 @@ unsafe extern "system" fn window_proc(
         }),
         MORE_MENU => more_menu(hwnd, wparam.0 == PROXY_MENU),
         BOOKMARK_MENU => library::bookmark_menu(hwnd),
+        history::WRITE_FAILED => history::dispatch_failure(hwnd),
         navigation_history::REQUEST => navigation_history::request(hwnd, wparam.0),
         navigation_history::READY => navigation_history::show(hwnd),
         basic_auth::PROMPT => basic_auth::dispatch(hwnd),
@@ -951,15 +963,13 @@ unsafe extern "system" fn window_proc(
             None,
         ),
         TAB_MENU => browser::tab_menu(hwnd, wparam.0),
-        ZOOM_FOCUS_CHANGED => mutate(|app| app.zoom_focus_changed()),
+        QUICK_FOCUS_CHANGED => mutate(|app| app.quick_focus_changed()),
         TAB_MODE_READY => mutate(|app| app.finish_mode(wparam.0, lparam.0)),
         TAB_PAGE_ZOOM => mutate(|app| app.refresh_zoom(wparam.0, lparam.0 != 0)),
         TAB_NATIVE_ZOOM => mutate(|app| app.native_zoom_changed(wparam.0)),
         WM_COMMAND => {
             if wparam.0 >> 16 == 0 {
                 mutate(|app| app.action(wparam.0 & 0xffff));
-            } else if wparam.0 & 0xffff == ZOOM_INPUT && wparam.0 >> 16 == EN_KILLFOCUS as usize {
-                let _ = PostMessageW(Some(hwnd), ZOOM_FOCUS_CHANGED, WPARAM(0), LPARAM(0));
             } else if wparam.0 & 0xffff == FIND_INPUT && wparam.0 >> 16 == EN_CHANGE as usize {
                 SetTimer(Some(hwnd), find::TIMER, 200, None);
             }
@@ -1153,18 +1163,9 @@ unsafe fn more_menu(hwnd: HWND, only_proxy: bool) {
     } else {
         TPM_TOPALIGN
     };
-    let selection = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | align,
-        area.left,
-        y,
-        Some(0),
-        hwnd,
-        None,
-    );
-    let _ = DestroyMenu(menu);
-    if selection.0 != 0 {
-        mutate(|app| app.action(selection.0 as usize));
+    let selection = library::pick_themed(hwnd, menu, POINT { x: area.left, y }, align);
+    if selection != 0 {
+        mutate(|app| app.action(selection));
     }
 }
 
@@ -1289,8 +1290,11 @@ impl App {
             ZOOM => {
                 if self.zoom_open {
                     self.close_zoom();
-                } else if !self.clean {
-                    self.cancel_opacity_preview();
+                } else if self.visible && !self.clean && !self.locked {
+                    if self.opacity_preview.is_some() {
+                        self.commit_opacity_preview();
+                        self.cancel_opacity_preview();
+                    }
                     self.zoom_open = true;
                     self.update_zoom_input();
                     self.layout();
@@ -1340,7 +1344,7 @@ impl App {
                 self.pinned = !self.pinned;
                 self.sync_topmost();
             }
-            OPACITY => {
+            OPACITY if self.visible && !self.clean && !self.locked => {
                 self.zoom_open = false;
                 if self.opacity_preview.is_some() {
                     self.commit_opacity_preview();
@@ -1362,7 +1366,8 @@ impl App {
                 self.commit_opacity_preview();
                 self.cancel_opacity_preview();
                 self.layout();
-                let _ = SetFocus(Some(self.toolbar.opacity));
+                let anchor = self.toolbar.quick_anchor(OPACITY, &self.bottom_toolbar());
+                let _ = SetFocus(Some(anchor));
             }
             _ => self.browser_action(action),
         }
@@ -1407,17 +1412,31 @@ impl App {
         self.restore_focus();
     }
 
-    unsafe fn zoom_focus_changed(&mut self) {
-        if self.zoom_open && !self.toolbar.zoom_has_focus(GetFocus()) {
+    unsafe fn quick_focus_changed(&mut self) {
+        let action = if self.zoom_open {
+            ZOOM
+        } else if self.opacity_preview.is_some() {
+            OPACITY
+        } else {
+            return;
+        };
+        let anchor = self.toolbar.quick_anchor(action, &self.bottom_toolbar());
+        if self.toolbar.quick_panel_has_focus(anchor) {
+            return;
+        }
+        if self.zoom_open {
+            self.zoom_open = false;
             if let Some(factor) = self
                 .zoom_input_value()
                 .filter(|factor| *factor != self.page_zoom())
             {
                 self.set_page_zoom(factor);
             }
-            self.zoom_open = false;
-            self.layout();
+        } else {
+            self.commit_opacity_preview();
+            self.cancel_opacity_preview();
         }
+        self.layout();
     }
 
     unsafe fn hide(&mut self, boss: bool) {
@@ -1436,6 +1455,7 @@ impl App {
         let _ = EndMenu();
         let _ = ReleaseCapture();
         self.cancel_opacity_preview();
+        self.zoom_open = false;
         self.visible = false;
         self.sync_mouse_hook();
         self.clear_link_status();
@@ -1492,6 +1512,7 @@ impl App {
         };
         SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
         self.cancel_opacity_preview();
+        self.zoom_open = false;
         self.apply_opacity();
         self.layout();
         let button = if self.locked {
@@ -1650,6 +1671,36 @@ unsafe fn show_error(hwnd: HWND, error: &Error) {
         TITLE,
         MB_ICONERROR,
     );
+}
+
+unsafe fn show_tray_notification(
+    hwnd: HWND,
+    title: &str,
+    body: &str,
+    flags: NOTIFY_ICON_INFOTIP_FLAGS,
+) -> bool {
+    let mut icon = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: flags,
+        ..Default::default()
+    };
+    copy_notification_text(&mut icon.szInfoTitle, title);
+    copy_notification_text(&mut icon.szInfo, body);
+    Shell_NotifyIconW(NIM_MODIFY, &icon).as_bool()
+}
+
+fn copy_notification_text(buffer: &mut [u16], text: &str) {
+    let limit = buffer.len() - 1;
+    for (index, ch) in text.encode_utf16().take(limit).enumerate() {
+        if ch == 0 || (index + 1 == limit && (0xd800..=0xdbff).contains(&ch)) {
+            buffer[index] = 0;
+            return;
+        }
+        buffer[index] = ch;
+    }
 }
 
 fn parse_pair(value: &str, separator: char) -> Option<(i32, i32)> {

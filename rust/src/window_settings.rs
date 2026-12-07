@@ -371,9 +371,11 @@ impl App {
 
     unsafe fn draw_opacity(&self) {
         self.apply_opacity();
+        let percent = self.displayed_opacity();
+        let _ = SetWindowTextW(self.toolbar.opacity, &HSTRING::from(format!("{percent}%")));
         let _ = SetWindowTextW(
-            self.toolbar.opacity,
-            &HSTRING::from(format!("{}%", self.displayed_opacity())),
+            self.toolbar.slider_label,
+            &HSTRING::from(format!("不透明度 {percent}%")),
         );
         let _ = InvalidateRect(Some(self.toolbar.opacity), None, false);
     }

@@ -198,7 +198,8 @@ def feature_check(exe, output):
         wait_for(lambda: json.loads((root / "history.json").read_text(encoding="utf-8")) == [], "history clear")
         check.append("successful website visits, bottom history button, confirmation and clearing")
 
-        editor = next(child for child in collect_windows(hwnd) if text(child, class_name) == "Edit")
+        editor = next(child for child in collect_windows(hwnd)
+                      if visible(child) and text(child, class_name) == "Edit")
         set_text(editor, fixture.url + "/migration.user.js")
         send_message(hwnd, ACTION, 8, 0)
         wait_for(lambda: find_owned(proc.pid, "设置"), "script install opens settings")

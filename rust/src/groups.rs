@@ -579,8 +579,10 @@ pub(crate) fn create_desktop_link<'a>(
             let desktop = PathBuf::from(CoTaskMemPWSTR::from(desktop).to_string());
             let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(io::Error::other)?;
+            let target = HSTRING::from(executable);
+            shortcut.SetPath(&target).map_err(io::Error::other)?;
             shortcut
-                .SetPath(&HSTRING::from(executable))
+                .SetIconLocation(&target, 0)
                 .map_err(io::Error::other)?;
             shortcut
                 .SetArguments(&HSTRING::from(args))

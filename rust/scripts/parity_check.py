@@ -42,6 +42,27 @@ def png_image():
             + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
 
 
+def check_shortcut_icon(path, exe, expected_argument):
+    script = """
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TRAYCHROME_TEST_LINK)
+        [pscustomobject]@{
+            TargetPath = $link.TargetPath
+            IconLocation = $link.IconLocation
+            Arguments = $link.Arguments
+        } | ConvertTo-Json -Compress
+    """
+    output = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=dict(os.environ, TRAYCHROME_TEST_LINK=str(path)), encoding="utf-8-sig",
+    )
+    link = json.loads(output)
+    icon_path, index = link["IconLocation"].rsplit(",", 1)
+    assert Path(link["TargetPath"]).resolve() == exe
+    assert Path(icon_path.strip()).resolve() == exe and int(index) == 0
+    assert expected_argument in link["Arguments"]
+
+
 @contextmanager
 def serving(handler):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
@@ -56,6 +77,9 @@ def serving(handler):
 
 def check(exe, output):
     output.mkdir(parents=True, exist_ok=True)
+    extract_icons = signature(C.WinDLL("shell32"), "ExtractIconExW", W.UINT,
+                              W.LPCWSTR, C.c_int, C.POINTER(W.HICON), C.POINTER(W.HICON), W.UINT)
+    assert extract_icons(str(exe), -1, None, None, 0) == 1, "EXE has an application icon group"
     respond_to_slow = threading.Event()
     external_requested = threading.Event()
     request_agents = []
@@ -424,8 +448,9 @@ def check(exe, output):
             dialog, report = wait_for(lambda: pending_dialog(proc.pid, "桌面快捷方式已创建"), "tray shortcut confirmation")
             link_path = Path(report.splitlines()[-1])
             assert link_path.is_file() and marker in link_path.name
+            check_shortcut_icon(link_path, exe, "--url")
             send_message(dialog, 0x0010, 0, 0)
-            results.append("Tray adds a hidden instance, resets default location and creates a page shortcut")
+            results.append("Tray adds an instance, resets window position, and creates a page shortcut with the embedded icon")
 
             assert shortcut(hwnd, ACTION, 48, 0)
             assert proc.wait(timeout=12) == 0

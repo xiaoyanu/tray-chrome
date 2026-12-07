@@ -112,7 +112,6 @@ pub(super) unsafe fn pick(
 unsafe fn pick_bookmark(
     hwnd: HWND,
     menu: HMENU,
-    themed_menu: HMENU,
     point: POINT,
     flags: TRACK_POPUP_MENU_FLAGS,
     items: &[MenuBookmark],
@@ -134,7 +133,7 @@ unsafe fn pick_bookmark(
         None,
         GetCurrentThreadId(),
     );
-    let command = pick_themed(hwnd, menu, themed_menu, point, flags);
+    let command = pick_themed(hwnd, menu, point, flags);
     if let Ok(hook) = hook {
         let _ = UnhookWindowsHookEx(hook);
     }
@@ -142,14 +141,13 @@ unsafe fn pick_bookmark(
     (command, gesture)
 }
 
-unsafe fn pick_themed(
+pub(super) unsafe fn pick_themed(
     hwnd: HWND,
     menu: HMENU,
-    themed_menu: HMENU,
     point: POINT,
     flags: TRACK_POPUP_MENU_FLAGS,
 ) -> usize {
-    let theme = menu_theme::begin(hwnd, themed_menu);
+    let theme = menu_theme::begin(hwnd, menu);
     let command = pick(hwnd, menu, point, flags);
     if theme {
         menu_theme::end();
@@ -217,7 +215,7 @@ unsafe fn bookmark_gesture(
         if tray {
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("删除"));
         }
-        match pick_themed(hwnd, menu, menu, point, TPM_RIGHTBUTTON) {
+        match pick_themed(hwnd, menu, point, TPM_RIGHTBUTTON) {
             1 => {
                 manager::edit_bookmark(id.clone());
                 return;
@@ -259,7 +257,7 @@ pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
             y: bounds.top,
         };
     }
-    let (command, gesture) = pick_bookmark(hwnd, menu, menu, point, TPM_BOTTOMALIGN, &items);
+    let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_BOTTOMALIGN, &items);
     if let Some((index, gesture)) = gesture {
         bookmark_gesture(hwnd, &root, &items[index], gesture, false);
     } else if let Some(item) = command
@@ -315,16 +313,16 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置 (&S)"));
-    let (items, bookmarks_menu) = if let Ok(child) = CreatePopupMenu() {
+    let items = if let Ok(child) = CreatePopupMenu() {
         let items = bookmark_entries(child, &root, true);
         if AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("收藏夹")).is_err() {
             let _ = DestroyMenu(child);
-            (Vec::new(), HMENU::default())
+            Vec::new()
         } else {
-            (items, child)
+            items
         }
     } else {
-        (Vec::new(), HMENU::default())
+        Vec::new()
     };
     let _ = AppendMenuW(menu, MF_STRING, BOOKMARK_MANAGER, w!("书签管理器"));
     let _ = AppendMenuW(menu, MF_STRING, HISTORY, w!("历史记录"));
@@ -371,8 +369,7 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
     let _ = SetForegroundWindow(hwnd);
-    let (command, gesture) =
-        pick_bookmark(hwnd, menu, bookmarks_menu, point, TPM_RIGHTBUTTON, &items);
+    let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_RIGHTBUTTON, &items);
     if let Some((index, gesture)) = gesture {
         bookmark_gesture(hwnd, &root, &items[index], gesture, true);
     } else if let Some(id) = command
@@ -481,18 +478,7 @@ impl App {
 
     pub(super) fn group_entry(&self) -> Value {
         // A starting page uses the same portable placeholder as C# TrayChrome.
-        let mut urls: Vec<_> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                let url = tab.session_url();
-                if data::is_http_url(&url) {
-                    url
-                } else {
-                    HOME.to_owned()
-                }
-            })
-            .collect();
+        let mut urls: Vec<_> = self.tabs.iter().map(Tab::group_url).collect();
         let url = if self.active < urls.len() {
             urls.remove(self.active)
         } else {
@@ -569,9 +555,13 @@ impl App {
             self.icon_override = true;
         }
         self.clean = entry["clean"].as_bool().unwrap_or(false);
+        if self.clean {
+            self.zoom_open = false;
+            self.cancel_opacity_preview();
+        }
         self.sync_mouse_hook();
         if current["url"] != urls[0] || current["tabs"] != json!(urls[1..]) {
-            self.replace_tabs(urls);
+            self.apply_tab_urls(urls);
         }
         self.layout();
         instances::schedule(self.hwnd);

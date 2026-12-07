@@ -1,5 +1,5 @@
 use super::*;
-use crate::{mutate, show_error};
+use crate::{mutate, show_error, show_tray_notification};
 use windows::core::Error;
 use windows::Win32::{
     Foundation::{GlobalFree, E_FAIL, HANDLE},
@@ -8,10 +8,7 @@ use windows::Win32::{
         Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
         Ole::CF_UNICODETEXT,
     },
-    UI::{
-        Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY},
-        WindowsAndMessaging::WM_APP,
-    },
+    UI::{Shell::NIIF_INFO, WindowsAndMessaging::WM_APP},
 };
 
 pub(crate) const MESSAGE: u32 = WM_APP + 47;
@@ -65,26 +62,10 @@ pub(crate) unsafe fn dispatch(hwnd: HWND) {
                     );
                 }
             }
-            Action::Notify { title, text } => mutate(|app| {
-                let mut icon = app.tray;
-                icon.uFlags = NIF_INFO;
-                icon.dwInfoFlags = NIIF_INFO;
-                copy_notification_text(&mut icon.szInfoTitle, &title);
-                copy_notification_text(&mut icon.szInfo, &text);
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &icon);
-            }),
+            Action::Notify { title, text } => {
+                show_tray_notification(hwnd, &title, &text, NIIF_INFO);
+            }
         }
-    }
-}
-
-fn copy_notification_text(buffer: &mut [u16], text: &str) {
-    let limit = buffer.len() - 1;
-    for (index, ch) in text.encode_utf16().take(limit).enumerate() {
-        if ch == 0 || (index + 1 == limit && (0xd800..=0xdbff).contains(&ch)) {
-            buffer[index] = 0;
-            return;
-        }
-        buffer[index] = ch;
     }
 }
 
