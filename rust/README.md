@@ -1,18 +1,18 @@
 # TrayChrome Rust 重构版
 
-Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和全局快捷键使用 Win32，网页使用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。当前 MSVC 构建依赖 Visual C++ x64 运行库（VCRUNTIME140.dll 和 VCRUNTIME140_1.dll）。
+Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和全局快捷键使用 Win32，网页使用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。开发构建可能依赖 Visual C++ x64 运行库。下面的打包脚本会静态链接 VC++ 运行库。
 
 ## 启动和操作
 
-在 `rust` 目录构建后，运行 `target\release\traychrome-rust.exe`。顶部是拖动、页内查找、地址、锁定和收起。底部是前进、后退、刷新、置顶、不透明度和更多，右下角也可以拖动窗口。新标签使用内置起始页。没有保存位置时，在鼠标所在屏幕的右下角打开 360×640 的窄窗（按 DPI 换算）。
+在 `rust` 目录构建后，运行 `target\release\traychrome-rust.exe`。双击启动后驻留托盘，单击托盘图标或按显示 / 隐藏快捷键唤出窗口。命令行用 `--open` 直接显示窗口，显式指定网址或标签也会显示窗口。顶部是拖动、页内查找、地址、锁定和收起。底部是前进、后退、刷新、置顶、不透明度和更多，右下角也可以拖动窗口。新标签使用内置起始页。没有保存位置时，在鼠标所在屏幕的右下角打开 360×640 的窄窗（按 DPI 换算）。
 
 - `Ctrl+L` 或 `Ctrl+Shift+L` 聚焦地址栏，输入网址或搜索词后按 Enter。用 `Ctrl+F` 打开 WebView2 页内查找。
-- `Ctrl+T` 新建标签，`Ctrl+W` 关闭，`Ctrl+Shift+T` 重新打开最近关闭的网页。多标签时显示标签栏和 `+`，可拖动排序、中键关闭，或右键刷新、复制、关闭当前或其他标签。用 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换。
+- `Ctrl+T` 新建标签，`Ctrl+W` 关闭，`Ctrl+Shift+T` 重新打开最近关闭的网页。多标签时显示标签栏和 `+`，可悬停查看完整标题和网址，或拖动排序、中键关闭、右键刷新、复制和关闭标签。用 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换。
 - 网页弹窗在当前实例的新标签页打开。按住 `Ctrl+Shift` 并左键点击 HTTP/HTTPS 链接可用系统默认浏览器打开。
 - `Alt+←` / `Alt+→` 前进后退。右击底栏的后退或前进按钮，可从当前标签页的历史列表直接跳转。`Ctrl+R` / `F5` 刷新。
 - `F12` 打开当前网页的开发者工具。
 - 从「更多 → 手机模式」切换手机和桌面浏览，默认使用手机模式。鼠标拖动或按住 Shift 拖动可以模拟触控手势。
-- 点底栏放大镜或「更多 → 缩放」，可用 − / + 和百分比输入框调整网页缩放。支持 30–300%，默认 80%，按网站主机名记忆，同站点的标签会一起更新。也可用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。
+- 点底栏放大镜或「更多 → 缩放」，可用 − / + 和百分比输入框调整网页缩放。支持 30–300%，默认 80%，按网站主机名记忆，同站点的标签会一起更新。「设置 → 浏览器设置」里的网站缩放会随底部「应用」或「保存并关闭」一起保存。也可用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。
 - 从「更多 → 代理」启用代理或打开代理设置。填写主机和端口，保存后选「重启实例（使代理生效）」。重启会重新载入当前标签并继续使用原 WebView2 数据目录。若其他实例占用同一目录，需先关闭这些实例。
 - 从「更多 → 暗色模式」或「设置 → 外观设置」切换主题。默认浅色，主窗口和管理器会一起切换，支持主题的网页也会跟随。
 - 托盘右键「广告拦截」可即时启停。到「设置 → 广告拦截」编辑每行一条的拦截规则和允许规则，也可加载内置规则。允许规则优先，初始关闭。
@@ -32,10 +32,25 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 - 底栏星标和 `Ctrl+Shift+O` 都打开收藏菜单，可收藏当前页或进入独立的书签管理器。底栏菜单的顶层书签支持右键编辑、中键确认删除。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，也可用记事本打开配置文件并刷新列表。支持浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
 - 底栏时钟或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
 - 点底栏设置或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。脚本变更后刷新网页生效。原生跨域请求支持 GM_xmlhttpRequest 回调和 GM.xmlHttpRequest Promise。调用须声明对应的 @grant。设置 @connect 后，每次请求及重定向均按域名校验。默认附带目标站点的 WebView2 Cookie，anonymous: true 时不自动附带。匹配的 iframe 也可发起请求。请求使用 Windows 自带的 curl.exe。
-- 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。保存的配置可以导入、导出、另存，支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
-- Rust 在 %LOCALAPPDATA%\TrayChromeRustPrototype 内保存自己的 Bookmarks.chrome.json、history.json、userscripts 和 app-groups。要带入 C# 数据，可以从管理器导入书签和组 JSON，或者在退出 Rust 后把原版 history.json 和受信任的 .user.js 文件复制到相应 Rust 目录。Rust 使用独立的主题、广告规则和 Basic Auth 记录。
+- 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。管理器会记住上次选中的组。导入会创建独立副本，可以复制成新组、在资源管理器中定位所选文件，或将所选组另存到指定路径。支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
+- Rust 默认把书签、历史、脚本和 App 组保存在 `%LOCALAPPDATA%\TrayChromeRustPrototype`。也可以用 `--data-directory <路径>` 启动指定的数据目录。
 
 命令行支持 --url、可重复的 --tab、--hidden、--size WIDTHxHEIGHT、--position X,Y、--clean 和 --unclean。尺寸和位置以物理像素计。
+
+## 从 C# 版迁移
+
+从托盘退出使用旧配置的所有实例，在原电脑、同一 Windows 账号下运行下面的命令。新目录应尚未创建，父目录需要存在。迁移会复制原版设置、书签、历史、网站缩放、App 组、图标、用户脚本及其数据和 DPAPI 加密的 Basic Auth 记录。App 组索引引用的外部文件也会导入。
+
+~~~powershell
+$exe = (Resolve-Path '.\traychrome-rust.exe').Path
+$legacy = 'C:\AAA\Traychrome'
+$destination = Join-Path $env:LOCALAPPDATA 'TrayChromeRust-Imported'
+$arguments = '--import-csharp "{0}" --data-directory "{1}"' -f $legacy, $destination
+$import = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+if ($import.ExitCode -eq 0) { & $exe --data-directory $destination --open }
+~~~
+
+要同时带入网站 Cookie 和本地存储，在迁移参数里加上 `--import-webview2 "<旧版 WebView2 数据目录>"`。默认位于 C# 程序旁的 `TrayChrome.exe.WebView2`。该目录应包含 `EBWebView`。请等旧版 WebView2 退出，并在迁移结束前保持旧版关闭。迁移完成后用同一个 `--data-directory` 启动 Rust 版。网站是否继续登录还取决于 Cookie 是否过期及网站自身的会话规则。旧坐标在当前显示器布局下无法唯一定位时，窗口会回到鼠标所在屏幕的默认位置。 [WebView2 用户数据目录](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/user-data-folder)
 
 ## 构建
 
@@ -45,6 +60,8 @@ Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和�
 rustup toolchain install stable-x86_64-pc-windows-msvc
 cargo +stable-x86_64-pc-windows-msvc build --release --locked
 ~~~
+
+在 `rust` 目录运行 `.\pack.ps1` 生成 Windows x64 发行包。压缩包、SHA-256 文件和解包后的 EXE 位于 `target\packages`。GitHub 发行标签使用 `rust-v<版本>`，附件使用脚本生成的 `TrayChrome-Rust-<版本>-win-x64.zip` 文件名。「设置 → 关于 → 检查更新」会查找带有该附件的正式发行，并在有新版时提供下载入口。
 
 ## 复测
 
@@ -82,6 +99,7 @@ python .\scripts\ad_theme_check.py .\target\library-test\release\traychrome-rust
 python .\scripts\basic_auth_check.py .\target\library-test\release\traychrome-rust.exe
 python .\scripts\userscript_http_check.py .\target\library-test\release\traychrome-rust.exe
 python .\scripts\window_parity_check.py .\target\library-test\release\traychrome-rust.exe
+python .\scripts\legacy_import_check.py .\target\library-test\release\traychrome-rust.exe
 ~~~
 
 ### 原型实测结果

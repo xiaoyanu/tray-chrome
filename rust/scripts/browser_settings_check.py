@@ -157,10 +157,12 @@ def check(exe, output):
             settings = open_settings(hwnd)
             capture(output, settings, "browser-settings")
             eval_js(settings, f"""document.getElementById('default-zoom').value='90';
+                document.getElementById('current-zoom').value='150';
                 document.getElementById('proxy-enabled').checked=true;
                 document.getElementById('proxy-address').value='127.0.0.1:{server.server_port}';""")
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "browser_get")["pending"], "proxy settings saved")
+            assert ask(settings, "browser_get")["currentZoom"] == "150", "应用 saves the current website zoom"
             browser_id = desktop["id"]
             click_label(settings, "重启实例（使代理生效）")
             wait_for(lambda: (view := target(base + "/first")) and view["id"] != browser_id, "same-profile restart", 28)
@@ -168,7 +170,8 @@ def check(exe, output):
             assert eval_js(restarted, "localStorage.displayCheck") == "same-profile"
             assert current(base + "/same") and current(other_url)
             assert eval_js(restarted, "document.visibilityState") == "visible"
-            assert not ask(open_settings(hwnd), "browser_get")["pending"]
+            saved = ask(open_settings(hwnd), "browser_get")
+            assert not saved["pending"] and saved["currentZoom"] == "150" and saved["zoom"] == "90"
 
             proxy_url = "http://traychrome-display-check.test:8080/via-proxy"
             eval_js(restarted, f"setTimeout(() => location.href={proxy_url!r}, 0); true")

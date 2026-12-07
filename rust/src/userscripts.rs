@@ -289,7 +289,7 @@ fn reserved(name: &str) -> bool {
     )
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     id.len() > 8
         && id.encode_utf16().count() <= 192
         && id.to_ascii_lowercase().ends_with(".user.js")

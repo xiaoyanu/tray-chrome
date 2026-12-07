@@ -11,7 +11,7 @@ import time
 
 from desktop_check import (
     C, W, USER, Fixture, bounds, center, class_name, click, collect_windows, element,
-    find_main, foreground, get_cursor, layer, lift, press, rgb, send_message, set_cursor, signature, stop,
+    find_main, foreground, get_cursor, layer, lift, native_text, press, rgb, send_message, set_cursor, signature, stop,
     set_text, text, visible, wait_for, window_pid,
 )
 from library_check import ACTION, ask, click_label, current_rows, devtools, eval_js, find_owned, panel
@@ -24,6 +24,7 @@ get_menu_rect = signature(USER, "GetMenuItemRect", W.BOOL, W.HWND, W.HMENU, W.UI
 get_menu_state = signature(USER, "GetMenuState", W.UINT, W.HMENU, W.UINT, W.UINT)
 find_item = signature(USER, "GetDlgItem", W.HWND, W.HWND, C.c_int)
 get_foreground = signature(USER, "GetForegroundWindow", W.HWND)
+window_from_point = signature(USER, "WindowFromPoint", W.HWND, W.POINT)
 post_message = signature(USER, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
 register_hotkey = signature(USER, "RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 unregister_hotkey = signature(USER, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
@@ -92,6 +93,7 @@ def activate(hwnd):
     lift(hwnd)
     foreground(hwnd)
     if get_foreground() != hwnd:
+        lift(hwnd, -1)
         left, top, _, _ = bounds(hwnd)
         click((left + 20, top + 20))
     wait_for(lambda: get_foreground() == hwnd, "activate TrayChrome window", 4)
@@ -223,12 +225,12 @@ def check(exe, only):
                 right_click(center(element(hwnd, "后退")))
                 menu = wait_for(lambda: active_menu(proc.pid), "right-click Back opens native history", 4)
                 assert labels(menu[1]) == ["Same URL && new entry", "/second", "/first"]
-                click(item_point(menu, 2))
+                click(highlight_item(menu, 2))
                 wait_for(lambda: page(port, "/first"), "jump past a duplicate URL")
                 right_click(center(element(hwnd, "前进")))
                 menu = wait_for(lambda: active_menu(proc.pid), "right-click Forward opens native history", 4)
                 assert labels(menu[1]) == ["/second", "Same URL && new entry", "/third"]
-                click(item_point(menu, 2))
+                click(highlight_item(menu, 2))
                 wait_for(lambda: page(port, "/third"), "multi-step forward preserves history")
                 right_click(center(element(hwnd, "前进")))
                 time.sleep(0.25)
@@ -240,6 +242,39 @@ def check(exe, only):
                 assert not active_menu(proc.pid), "history must be scoped to the current tab"
                 send_message(hwnd, ACTION, 6, 0)
                 print("Navigation: right-click menus, repeated URLs, multi-step jumps and tab isolation", flush=True)
+
+            if only == "tabs":
+                long_title = "Complete tab title & " + "long title text " * 5 + "end"
+                send_message(hwnd, ACTION, 5, 0)
+                wait_for(lambda: len(devtools(port)) == 2, "second tab opened")
+                eval_js(page(port, "/first"), f"document.title = {json.dumps(long_title)}")
+                button = wait_for(lambda: (tab := element(hwnd, long_title[:54])) and visible(tab) and tab,
+                                  "updated tab title on the strip")
+                activate(hwnd)
+                x, y = center(button)
+                assert set_cursor(x - 2, y)
+                time.sleep(0.1)
+                assert set_cursor(x, y)
+                assert window_from_point(W.POINT(x, y)) == button, "cursor reached the tab button"
+                def tab_tip():
+                    for popup in collect_windows():
+                        owner = W.DWORD()
+                        window_pid(popup, C.byref(owner))
+                        if owner.value == proc.pid and visible(popup) and text(popup, class_name) == "tooltips_class32":
+                            return popup
+                    return None
+                tip = wait_for(tab_tip, "hover opens native tab tooltip")
+                assert native_text(tip) == long_title + "\r\n" + base + "/first"
+                send_message(hwnd, ACTION, 40, 0)
+                right_click(center(button))
+                tab_menu = wait_for(lambda: active_menu(proc.pid), "native tab right-click menu")
+                _, y = item_point(tab_menu, 0)
+                assert max(rgb((bounds(tab_menu[0])[0] + 8, y))) < 105
+                press(0x1B)
+                wait_for(lambda: not active_menu(proc.pid), "dark tab menu closes")
+                send_message(hwnd, ACTION, 40, 0)
+                send_message(hwnd, ACTION, 6, 0)
+                print("Tabs: actual hover shows untruncated title and URL, with a dark native context menu", flush=True)
 
             if only in ("all", "bookmarks"):
                 send_message(hwnd, ACTION, 27, 0)
@@ -407,6 +442,27 @@ def check(exe, only):
                 assert saved["tabs"] == urls[1:]
                 saved_icon = Path(saved["icon"])
                 assert saved_icon.parent == root / "custom-icons" and saved_icon.read_bytes() == icon.read_bytes()
+                wait_for(lambda: not eval_js(groups, "$('dialog').open"), "overwrite editor closes")
+                exported = temp / "另存的配置.json"
+                click_label(groups, "更多")
+                click_label(groups, "另存组文件…")
+                dialog = wait_for(lambda: find_owned(proc.pid, "另存 App 组"), "save-group file picker")
+                editor = wait_for(
+                    lambda: next((c for c in collect_windows(dialog)
+                                  if visible(c) and text(c, class_name) == "Edit"
+                                  and native_text(c).lower() in ("apps", "apps.json")), None),
+                    "group file name editor",
+                )
+                set_text(editor, str(exported))
+                dismiss_dialog(dialog, 1)
+                wait_for(exported.is_file, "group file saved at the chosen location")
+                assert json.loads(exported.read_bytes()) == json.loads(group_path.read_bytes())
+                send_message(manager, 0x0010, 0, 0)
+                wait_for(lambda: not find_owned(proc.pid, "App 组管理"), "group manager closes")
+                send_message(hwnd, ACTION, 28, 0)
+                groups = wait_for(lambda: panel(port, "groups"), "group manager reopens")
+                wait_for(lambda: eval_js(groups, "document.querySelector('select').value") == group,
+                         "last group selection restored")
                 send_message(other, ACTION, 3, 0)
                 peer.wait(timeout=8)
                 print("App groups: activation, remote tab edits and icon picking, failed and successful hidden-instance overwrite", flush=True)
@@ -502,8 +558,8 @@ def check(exe, only):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
-    parser.add_argument("--only", choices=("all", "history", "bookmarks", "groups", "drafts", "settings"), default="all")
+    parser.add_argument("--only", choices=("all", "tabs", "history", "bookmarks", "groups", "drafts", "settings"), default="all")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
-    for section in ("history", "bookmarks", "groups", "drafts", "settings") if args.only == "all" else (args.only,):
+    for section in ("tabs", "history", "bookmarks", "groups", "drafts", "settings") if args.only == "all" else (args.only,):
         check(exe, section)

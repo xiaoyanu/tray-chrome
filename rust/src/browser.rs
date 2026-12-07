@@ -16,6 +16,8 @@ use windows::{
 pub(super) struct Tab {
     id: usize,
     button: HWND,
+    tooltip: HWND,
+    tooltip_text: HSTRING,
     target: String,
     popup: Option<PopupRequest>,
     pub controller: Option<ICoreWebView2Controller>,
@@ -202,10 +204,21 @@ impl App {
             Err(error) => return show_error(hwnd, &error),
         };
         let _ = SetWindowSubclass(button, Some(tab_subclass), id, hwnd.0 as usize);
+        let tooltip = self.toolbar.tooltip;
+        let tooltip_text = tab_tooltip("新标签页", &target);
+        ui::tooltip_tool(
+            tooltip,
+            TTM_ADDTOOLW,
+            hwnd,
+            button,
+            PCWSTR(tooltip_text.as_ptr()),
+        );
         let previous = self.active_tab_id();
         self.tabs.push(Tab {
             id,
             button,
+            tooltip,
+            tooltip_text,
             status: Rc::new(RefCell::new(browser_status::Status::new(target.clone()))),
             target,
             popup,
@@ -552,7 +565,9 @@ impl App {
 
     pub(super) unsafe fn change_preferences(&mut self, updated: preferences::Preferences) {
         let mode_changed = updated.mobile != self.preferences.mobile;
-        let zoom_changed = updated.default_zoom != self.preferences.default_zoom;
+        let default_zoom_changed = updated.default_zoom != self.preferences.default_zoom;
+        let zoom_changed =
+            default_zoom_changed || updated.site_zooms != self.preferences.site_zooms;
         let theme_changed = updated.dark_theme != self.preferences.dark_theme;
         let corners_changed = updated.rounded != self.preferences.rounded
             || updated.radius != self.preferences.radius;
@@ -613,7 +628,7 @@ impl App {
         if zoom_changed {
             let ids: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
             for tab in &mut self.tabs {
-                if tab.zoom_site.is_none() {
+                if default_zoom_changed && tab.zoom_site.is_none() {
                     tab.zoom = self.preferences.default_zoom;
                 }
             }
@@ -628,14 +643,10 @@ impl App {
             return;
         };
         let tab = &mut self.tabs[index];
-        let url = tab.session_url();
-        let site = (url != preferences::START_PAGE)
-            .then(|| preferences::site(&url))
-            .flatten();
+        let site = preferences::site(&tab.session_url());
         if let Some(site) = &site {
             if reread || tab.zoom_site.as_ref() != Some(site) {
-                tab.zoom =
-                    preferences::site_zoom(&self.data_root, site, self.preferences.default_zoom);
+                tab.zoom = self.preferences.zoom_for(&self.data_root, site);
             }
         } else if tab.zoom_site.is_some() {
             tab.zoom = self.preferences.default_zoom;
@@ -671,30 +682,34 @@ impl App {
             .map_or(self.preferences.default_zoom, |tab| tab.zoom)
     }
 
+    pub(super) fn current_zoom_site(&self) -> Option<String> {
+        preferences::site(&self.tabs.get(self.active)?.session_url())
+    }
+
     pub(super) unsafe fn update_zoom_input(&self) {
         let value = HSTRING::from(preferences::zoom_text(self.page_zoom()));
         let _ = SetWindowTextW(self.toolbar.zoom_input, &value);
     }
 
     pub(super) unsafe fn set_page_zoom(&mut self, factor: f64) {
-        let Some(current) = self.tabs.get(self.active) else {
-            return;
-        };
-        let site = preferences::site(&current.session_url());
-        if let Some(site) = &site {
-            if let Err(error) = preferences::save_zoom(&self.data_root, site.clone(), factor) {
-                show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
-                return;
+        if let Some(site) = self.current_zoom_site() {
+            match preferences::Preferences::update(&self.data_root, |prefs| {
+                prefs.site_zooms.insert(site, factor);
+                Ok(())
+            }) {
+                Ok(updated) => {
+                    let mut prefs = self.preferences.clone();
+                    prefs.site_zooms = updated.site_zooms;
+                    self.change_preferences(prefs);
+                }
+                Err(error) => {
+                    show_error(self.hwnd, &Error::new(E_FAIL, error.to_string()));
+                    return;
+                }
             }
-        }
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index == self.active
-                || (site.is_some() && preferences::site(&tab.session_url()) == site)
-            {
-                tab.zoom = factor;
-                tab.zoom_site = site.clone();
-                tab.apply_zoom(self.preferences.mobile);
-            }
+        } else if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.zoom = factor;
+            tab.apply_zoom(self.preferences.mobile);
         }
         self.update_zoom_input();
     }
@@ -797,34 +812,38 @@ impl App {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        let tab = &self.tabs[index];
+        let tab = &mut self.tabs[index];
         let view = tab.controller.as_ref().and_then(core);
-        if let Some(view) = &view {
-            let mut title = PWSTR::null();
-            if view.DocumentTitle(&mut title).is_ok() {
-                let title = CoTaskMemPWSTR::from(title).to_string();
-                let caption: String = title.chars().take(54).collect();
-                if !caption.is_empty() {
-                    let _ = SetWindowTextW(tab.button, &HSTRING::from(caption));
-                    let _ = InvalidateRect(Some(tab.button), None, false);
-                }
-            }
+        let (url, title) = view.as_ref().map_or_else(
+            || (tab.target.clone(), String::new()),
+            |view| page_details(view),
+        );
+        if !title.is_empty() {
+            let caption: String = title.chars().take(54).collect();
+            let _ = SetWindowTextW(tab.button, &HSTRING::from(caption));
+            let _ = InvalidateRect(Some(tab.button), None, false);
+        }
+        let tooltip_url = if url.is_empty() { &tab.target } else { &url };
+        let tip = tab_tooltip(&title, tooltip_url);
+        if tab.tooltip_text != tip {
+            ui::tooltip_tool(
+                tab.tooltip,
+                TTM_UPDATETIPTEXTW,
+                self.hwnd,
+                tab.button,
+                PCWSTR(tip.as_ptr()),
+            );
+            tab.tooltip_text = tip;
         }
         if index == self.active {
-            let mut source = PWSTR::null();
-            let url = match view {
-                Some(view) if view.Source(&mut source).is_ok() => {
-                    CoTaskMemPWSTR::from(source).to_string()
-                }
-                _ => tab.target.clone(),
-            };
+            let url = if url.is_empty() { &tab.target } else { &url };
             let displayed = if matches!(
                 url.as_str(),
                 "about:blank" | preferences::START_PAGE | preferences::BLANK_PAGE
             ) {
                 ""
             } else {
-                &url
+                url
             };
             // Page title changes and a background tab load must not overwrite typed text.
             if selected || GetFocus() != self.toolbar.address {
@@ -1306,6 +1325,7 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("关闭其他标签页"));
     let _ = AppendMenuW(menu, MF_STRING, 5, w!("用新窗口打开"));
     let _ = AppendMenuW(menu, MF_STRING, 6, w!("关闭右侧标签页"));
+    let dark = menu_theme::begin(hwnd, menu);
     let action = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -1317,6 +1337,9 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
     )
     .0;
     let _ = DestroyMenu(menu);
+    if dark {
+        menu_theme::end();
+    }
     mutate(|app| {
         let Some(index) = app.tabs.iter().position(|tab| tab.id == id) else {
             return;
@@ -1364,6 +1387,15 @@ impl Tab {
         }
         if let Some(controller) = self.controller {
             let _ = controller.Close();
+        }
+        if let Ok(parent) = GetParent(self.button) {
+            ui::tooltip_tool(
+                self.tooltip,
+                TTM_DELTOOLW,
+                parent,
+                self.button,
+                PCWSTR::null(),
+            );
         }
         let _ = DestroyWindow(self.button);
     }
@@ -1427,6 +1459,20 @@ impl Tab {
         } else {
             "about:blank".into()
         }
+    }
+}
+
+fn tab_tooltip(title: &str, url: &str) -> HSTRING {
+    let title = title.split('\0').next().unwrap_or_default();
+    let title = if title.is_empty() {
+        "新标签页"
+    } else {
+        title
+    };
+    if data::is_http_url(url) && url != preferences::START_PAGE {
+        HSTRING::from(format!("{title}\r\n{url}"))
+    } else {
+        HSTRING::from(title)
     }
 }
 

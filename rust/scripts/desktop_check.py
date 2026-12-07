@@ -428,7 +428,13 @@ def smoke(exe, root):
             env["WEBVIEW2_USER_DATA_FOLDER"] = str(profile)
             env["TRAYCHROME_STATE_DIR"] = str(profile.parent / f"{profile.name}-state")
             proc = subprocess.Popen([str(exe), *test_shortcuts], cwd=exe.parent, env=env)
-            hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype"), "restarted browser", pump=backdrop.update)
+            hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype", shown=False),
+                            "restarted browser window", pump=backdrop.update)
+            wait_for(lambda: (state_dir / "instances" / f"{proc.pid}.json").is_file(),
+                     "restarted tray instance ready", pump=backdrop.update)
+            assert not visible(hwnd), "ordinary restart should stay in the tray"
+            press(0x11, 0x12, 0x10, 0x78)
+            wait_for(lambda: visible(hwnd), "boss key reveals the restored session", pump=backdrop.update)
             lift(hwnd, -1)
             foreground(hwnd)
             wait_for(lambda: fixture.seen("ready", "third", 4), "active tab restored on restart", pump=backdrop.update)
@@ -453,7 +459,7 @@ def smoke(exe, root):
                 "HTML audio paused and could be played again", "Ctrl+L/T/Tab/Shift+Tab/W operated without reloading inactive tab",
                 "Alt+Left/Right, Ctrl+R, and middle-click tab close worked",
                 "Ctrl+Shift+T reopened a closed tab",
-                "Graceful restart restored opacity, bounds, ordered tabs and active selection",
+                "Tray-first restart restored opacity, bounds, ordered tabs and active selection",
                 "An explicit URL launch left the saved session intact",
                 "Address/navigation layout, automatic tab row, tab dragging, Clean mode and keyboard opacity slider"
             ]}

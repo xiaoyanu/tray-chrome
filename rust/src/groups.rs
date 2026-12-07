@@ -114,6 +114,21 @@ impl Entry {
 pub(crate) fn handle(root: &Path, op: &str, args: &Value) -> io::Result<Value> {
     match op {
         "list" => list(root),
+        "selection" => {
+            let selected: Option<String> = read_json(&root.join("app-group-selection.json"))?;
+            Ok(json!(selected.filter(|id| {
+                group_path(root, id).is_ok_and(|path| path.is_file())
+            })))
+        }
+        "select" => {
+            let _lock = lock_groups(root)?;
+            let selection = args["id"].as_str().filter(|id| !id.is_empty());
+            if let Some(id) = selection {
+                let _ = fs::metadata(group_path(root, id)?)?;
+            }
+            write_json(&root.join("app-group-selection.json"), &selection)?;
+            Ok(Value::Null)
+        }
         "create" => {
             let _lock = lock_groups(root)?;
             let apps = args
@@ -191,6 +206,37 @@ pub(crate) fn handle(root: &Path, op: &str, args: &Value) -> io::Result<Value> {
             }
             create(root, group)
         }
+        "export_file" => {
+            let _lock = lock_groups(root)?;
+            let path = Path::new(field(args, "path")?);
+            if !path.is_absolute()
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                return Err(invalid("请选择本地 JSON 文件作为另存位置。"));
+            }
+            let mut group = if let Some(id) = args["id"].as_str() {
+                let source = group_path(root, id)?;
+                let mut group = read_group(&source)?;
+                if let Some(base) = source.parent() {
+                    resolve_icons(&mut group, base)?;
+                }
+                group
+            } else {
+                Group {
+                    name: path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("App 组")
+                        .into(),
+                    apps: serde_json::from_value(args["entries"].clone()).map_err(invalid)?,
+                }
+            };
+            validate(&mut group)?;
+            write_json(path, &group)?;
+            Ok(json!(path))
+        }
         "export" => {
             let group = read_group(&group_path(root, field(args, "id")?)?)?;
             serde_json::to_value(group).map_err(invalid)
@@ -239,7 +285,7 @@ fn lock_groups(root: &Path) -> io::Result<fs::File> {
     }
 }
 
-fn group_path(root: &Path, id: &str) -> io::Result<PathBuf> {
+pub(super) fn group_path(root: &Path, id: &str) -> io::Result<PathBuf> {
     if id.encode_utf16().count() > 250
         || id
             .chars()
@@ -601,7 +647,11 @@ pub(crate) fn launch_file(root: &Path, path: &Path, exe: &Path) -> io::Result<()
 }
 
 pub(crate) fn launch(root: &Path, id: &str, exe: &Path) -> io::Result<()> {
-    launch_group(root, id, None, exe)
+    launch_group(root, id, None, exe)?;
+    if let Err(error) = handle(root, "select", &json!({"id":id})) {
+        crate::diagnostics::write(format_args!("Could not remember the App group: {error}"));
+    }
+    Ok(())
 }
 
 pub(crate) fn launch_entry(root: &Path, id: &str, index: usize, exe: &Path) -> io::Result<()> {
@@ -1137,6 +1187,12 @@ mod tests {
             picked["id"]
         );
         let id = picked["id"].as_str().unwrap();
+        assert_eq!(
+            handle(&root, "selection", &Value::Null).unwrap(),
+            Value::Null
+        );
+        handle(&root, "select", &json!({"id":id})).unwrap();
+        assert_eq!(handle(&root, "selection", &Value::Null).unwrap(), id);
         assert!(handle(
             &root,
             "create",
@@ -1182,7 +1238,13 @@ mod tests {
         );
         handle(&root, "delete", &json!({"id": id})).unwrap();
         assert_eq!(handle(&root, "list", &Value::Null).unwrap(), json!([]));
+        assert_eq!(
+            handle(&root, "selection", &Value::Null).unwrap(),
+            Value::Null
+        );
         let directory = groups_directory(&root);
+        fs::remove_file(root.join("app-group-selection.json")).unwrap();
+        fs::remove_file(root.join("app-group-selection.json.lock")).unwrap();
         fs::remove_file(directory.join(".catalog.lock")).unwrap();
         fs::remove_file(directory.join(id).with_extension("json.lock")).unwrap();
         fs::remove_dir(directory).unwrap();

@@ -149,10 +149,10 @@ unsafe fn pick_themed(
     point: POINT,
     flags: TRACK_POPUP_MENU_FLAGS,
 ) -> usize {
-    let theme = bookmark_menu_theme::begin(hwnd, themed_menu);
+    let theme = menu_theme::begin(hwnd, themed_menu);
     let command = pick(hwnd, menu, point, flags);
     if theme {
-        bookmark_menu_theme::end();
+        menu_theme::end();
     }
     command
 }
@@ -234,7 +234,8 @@ unsafe fn bookmark_gesture(
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
     ) == IDYES
     {
-        match bookmarks::handle(root, "delete", &json!({"id": id})) {
+        let expected = json!({"id":id,"type":"url","name":item.name,"url":item.url});
+        match bookmarks::handle(root, "delete", &json!({"id":id,"expected":expected})) {
             Ok(_) => manager::bookmarks_changed(root),
             Err(error) => show_error(hwnd, &Error::new(E_FAIL, error.to_string())),
         }

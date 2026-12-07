@@ -116,7 +116,35 @@ pub(super) struct Toolbar {
     reload: HWND,
     pub pin: HWND,
     bottom_drag: HWND,
+    pub(super) tooltip: HWND,
     fonts: RefCell<Fonts>,
+}
+
+pub(super) unsafe fn tooltip_tool(
+    tip: HWND,
+    message: u32,
+    parent: HWND,
+    button: HWND,
+    label: PCWSTR,
+) {
+    if tip.is_invalid() {
+        return;
+    }
+    let tool = TTTOOLINFOW {
+        // Comctl32 v5 accepts TOOLINFO through lParam, before the v6 reserved field.
+        cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+        uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+        hwnd: parent,
+        uId: button.0 as usize,
+        lpszText: windows::core::PWSTR(label.0.cast_mut()),
+        ..Default::default()
+    };
+    SendMessageW(
+        tip,
+        message,
+        None,
+        Some(LPARAM((&tool as *const TTTOOLINFOW) as isize)),
+    );
 }
 
 impl Toolbar {
@@ -138,7 +166,7 @@ impl Toolbar {
         });
         let button =
             |label, id| control(hwnd, instance, w!("BUTTON"), label, id, BS_OWNERDRAW as u32);
-        let toolbar = Self {
+        let mut toolbar = Self {
             address: control(
                 hwnd,
                 instance,
@@ -221,6 +249,7 @@ impl Toolbar {
             external: button(w!("用默认浏览器打开"), OPEN_EXTERNAL)?,
             mobile: button(w!("手机 / 桌面模式"), MOBILE)?,
             theme: button(w!("黑白模式"), DARK_THEME)?,
+            tooltip: HWND::default(),
             fonts: RefCell::new(Fonts::default()),
         };
         let _ = SetWindowSubclass(toolbar.drag, Some(drag_proc), DRAG, hwnd.0 as usize);
@@ -260,16 +289,16 @@ impl Toolbar {
             Some(WPARAM(0)),
             Some(LPARAM(10)),
         );
-        toolbar.add_tooltips(hwnd, instance);
+        toolbar.tooltip = toolbar.add_tooltips(hwnd, instance);
         Ok(toolbar)
     }
 
-    unsafe fn add_tooltips(&self, parent: HWND, instance: HINSTANCE) {
+    unsafe fn add_tooltips(&self, parent: HWND, instance: HINSTANCE) -> HWND {
         let Ok(tip) = CreateWindowExW(
             WS_EX_TOPMOST,
             TOOLTIPS_CLASSW,
             None,
-            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP),
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
             0,
             0,
             0,
@@ -279,8 +308,10 @@ impl Toolbar {
             Some(instance),
             None,
         ) else {
-            return;
+            return HWND::default();
         };
+        let width = GetDpiForWindow(parent).max(96) * 480 / 96;
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(width as isize)));
         for (button, label) in [
             (self.drag, w!("拖动窗口")),
             (self.find, w!("页内查找 (Ctrl+F)")),
@@ -309,21 +340,9 @@ impl Toolbar {
             (self.settings, w!("设置 (Ctrl+Shift+,)")),
             (self.bottom_drag, w!("拖动窗口")),
         ] {
-            let tool = TTTOOLINFOW {
-                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                hwnd: parent,
-                uId: button.0 as usize,
-                lpszText: windows::core::PWSTR(label.0.cast_mut()),
-                ..Default::default()
-            };
-            SendMessageW(
-                tip,
-                TTM_ADDTOOLW,
-                None,
-                Some(LPARAM((&tool as *const TTTOOLINFOW) as isize)),
-            );
+            tooltip_tool(tip, TTM_ADDTOOLW, parent, button, label);
         }
+        tip
     }
 
     pub unsafe fn update_fonts(&self, dpi: i32) {

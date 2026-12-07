@@ -2,7 +2,6 @@
 
 mod adblock;
 mod basic_auth;
-mod bookmark_menu_theme;
 mod bookmarks;
 mod browser;
 mod browser_status;
@@ -14,10 +13,13 @@ mod history;
 mod instances;
 mod library;
 mod manager;
+mod menu_theme;
+mod migration;
 mod navigation_history;
 mod page_display;
 mod preferences;
 mod proxy;
+mod release;
 mod state;
 mod ui;
 mod userscripts;
@@ -215,14 +217,18 @@ fn main() {
     }));
     match unsafe { run() } {
         Ok(()) => diagnostics::write(format_args!("Exit")),
-        Err(error) => unsafe { show_error(HWND::default(), &error) },
+        Err(error) => unsafe {
+            eprintln!("{error}");
+            show_error(HWND::default(), &error);
+            std::process::exit(1);
+        },
     }
 }
 
 unsafe fn run() -> Result<()> {
     let mut url = None;
     let mut extra_tabs = Vec::new();
-    let mut visible = true;
+    let mut visibility = None;
     let mut clean = None;
     let mut boss_key = None;
     let mut lock_key = None;
@@ -235,6 +241,8 @@ unsafe fn run() -> Result<()> {
     let mut selected_tab = None;
     let mut startup_opacity = None;
     let mut directory_override = None;
+    let mut import_csharp = None;
+    let mut import_webview2 = None;
     let mut icon_path = None;
     let mut group_size = None;
     let mut group_position = None;
@@ -269,13 +277,24 @@ unsafe fn run() -> Result<()> {
                     position = Some(pair);
                 }
             }
-            "--hidden" => visible = false,
-            "--open" => visible = true,
+            "--hidden" => visibility = Some(false),
+            "--open" => visibility = Some(true),
             "--clean" => clean = Some(true),
             "--unclean" => clean = Some(false),
             "--no-instance-hotkey" => disable_boss = true,
             "--group-ready" => group_ready = args.next().map(PathBuf::from),
             "--data-directory" => directory_override = args.next().map(PathBuf::from),
+            "--import-csharp" | "--import-webview2" => {
+                let path = args
+                    .next()
+                    .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                    .ok_or_else(|| Error::new(E_INVALIDARG, format!("{arg} 需要指定目录")))?;
+                if arg == "--import-csharp" {
+                    import_csharp = Some(PathBuf::from(path));
+                } else {
+                    import_webview2 = Some(PathBuf::from(path));
+                }
+            }
             "--launch-app-group" => launch_group = args.next(),
             "--app-group" => {
                 app_group = Some(
@@ -326,7 +345,7 @@ unsafe fn run() -> Result<()> {
     }
 
     if help {
-        MessageBoxW(None, w!("--url <网址>、--tab <网址>（可重复）\n--open / --hidden 显示或收起窗口\n--clean / --unclean 启用或关闭极简模式\n--size 宽x高、--position X,Y\n--icon <PNG / ICO 路径>\n--app-group <JSON 文件>\n--instance-hotkey <组合>、--lock-hotkey <组合>"),
+        MessageBoxW(None, w!("--url <网址>、--tab <网址>（可重复）\n--open / --hidden 显示或收起窗口\n--clean / --unclean 启用或关闭极简模式\n--size 宽x高、--position X,Y\n--icon <PNG / ICO 路径>\n--app-group <JSON 文件>\n--import-csharp <旧版目录> --data-directory <新目录>\n--import-webview2 <旧版 WebView2 目录> 可选，随迁移使用\n--instance-hotkey <组合>、--lock-hotkey <组合>"),
             w!("TrayChrome 命令行帮助"), MB_OK | MB_ICONINFORMATION);
         return Ok(());
     }
@@ -341,6 +360,16 @@ unsafe fn run() -> Result<()> {
         .unwrap_or(directory);
     let data_root =
         std::path::absolute(data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    if let Some(source) = import_csharp {
+        return migration::import(&source, &data_root, import_webview2.as_deref())
+            .map_err(|error| Error::new(E_FAIL, format!("迁移旧版数据失败：{error}")));
+    }
+    if import_webview2.is_some() {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "--import-webview2 需要配合 --import-csharp 使用",
+        ));
+    }
     diagnostics::start(&data_root);
     if let Some(id) = launch_group {
         return std::env::current_exe()
@@ -368,6 +397,7 @@ unsafe fn run() -> Result<()> {
     }
     let store = Store::new(data_root.clone());
     let restore = url.is_none() && extra_tabs.is_empty();
+    let visible = visibility.unwrap_or(!restore);
     let session_lock = if restore {
         match store.lock() {
             Ok(file) => Some(file),
@@ -854,14 +884,14 @@ unsafe extern "system" fn window_proc(
         }
         WM_MEASUREITEM if wparam.0 == 0 && lparam.0 != 0 => {
             let item = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
-            if item.CtlType == ODT_MENU && bookmark_menu_theme::measure(hwnd, item) {
+            if item.CtlType == ODT_MENU && menu_theme::measure(hwnd, item) {
                 return LRESULT(1);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_DRAWITEM if wparam.0 == 0 && lparam.0 != 0 => {
             let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
-            if item.CtlType == ODT_MENU && bookmark_menu_theme::draw(item) {
+            if item.CtlType == ODT_MENU && menu_theme::draw(item) {
                 return LRESULT(1);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);

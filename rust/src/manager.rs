@@ -499,7 +499,11 @@ pub(super) unsafe fn hotkeys_changed(app: &App) {
 unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, request: Request) {
     let Request { id, op, args } = request;
     if (panel == Panel::Settings && op == "pick_icon")
-        || (panel == Panel::Groups && matches!(op.as_str(), "pick_icon" | "read_group_file"))
+        || (panel == Panel::Groups
+            && matches!(
+                op.as_str(),
+                "pick_icon" | "read_group_file" | "save_group_file"
+            ))
     {
         let hwnd = HWND(window as *mut _);
         FILE_REQUESTS.with(|queue| {
@@ -542,17 +546,18 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         (Panel::Settings, "ad_defaults") => {
             Some(Ok(json!(adblock::Config::default().rules.join("\n"))))
         }
-        (Panel::Settings, "current_zoom") => Some(
-            args["zoom"]
-                .as_str()
-                .and_then(preferences::parse_zoom)
-                .ok_or_else(|| invalid("请输入 30–300 之间的缩放百分比"))
-                .map(|zoom| {
-                    mutate(|app| app.set_page_zoom(zoom));
-                    json!(preferences::zoom_text(zoom))
-                }),
-        ),
         (Panel::Settings, "about") => Some(Ok(json!({"version":env!("CARGO_PKG_VERSION")}))),
+        (Panel::Settings, "download_update") => Some(
+            args["version"]
+                .as_str()
+                .and_then(release::asset_url)
+                .ok_or_else(|| invalid("Rust 发行版本无效"))
+                .and_then(|url| {
+                    super::window_settings::open_external(HWND(window as *mut _), &url)
+                        .map_err(io::Error::other)
+                })
+                .map(|_| Value::Null),
+        ),
         (Panel::Settings, "project_page" | "release_page") => {
             let address = if op == "project_page" {
                 "https://github.com/xiaoyanu/tray-chrome"
@@ -603,6 +608,12 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         }
         (Panel::Settings, "open_folder") => Some(open_folder(&root.join("userscripts"))),
         (Panel::Groups, "open_folder") => Some(open_folder(&root.join("app-groups"))),
+        (Panel::Groups, "reveal_group") => Some(
+            group_id(&args)
+                .and_then(|id| groups::group_path(&root, id))
+                .and_then(|path| reveal_file(&path).map_err(io::Error::other))
+                .map(|()| Value::Null),
+        ),
         _ => None,
     };
     if let Some(result) = local {
@@ -623,9 +634,17 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
                 (Panel::Bookmarks, "open_config") => open_bookmark_config(&root),
                 (Panel::Bookmarks, _) => bookmarks::handle(&root, &op, &args),
                 (Panel::History, _) => history::handle(&root, &op, &args),
-                (Panel::Settings, "check_update") => check_update(),
+                (Panel::Settings, "check_update") => release::check(),
                 (Panel::Settings, _) => userscripts::handle(&root, &op, &args),
                 (Panel::Groups, "current") => instances::current(&root),
+                (Panel::Groups, "export_file") if args["id"].is_null() => instances::capture(&root)
+                    .and_then(|entries| {
+                        groups::handle(
+                            &root,
+                            "export_file",
+                            &json!({"entries":entries, "path":args["path"]}),
+                        )
+                    }),
                 (
                     Panel::Groups,
                     "show_instance" | "close_instance" | "apply_instance" | "change_instance_icon",
@@ -739,7 +758,8 @@ fn settings_snapshot(app: &App) -> Value {
         "hotkeys": hotkeys(app),
         "browser": {
             "mobile":prefs.mobile, "zoom":preferences::zoom_text(prefs.default_zoom),
-            "currentZoom":preferences::zoom_text(app.page_zoom()), "home":prefs.home,
+            "currentZoom":preferences::zoom_text(app.page_zoom()), "currentSite":app.current_zoom_site(),
+            "home":prefs.home,
             "enabled":prefs.proxy.enabled, "address":prefs.proxy.address, "pending":app.proxy_pending(),
         },
         "ads": {
@@ -757,6 +777,15 @@ fn update_settings_fields(prefs: &mut preferences::Preferences, args: &Value) ->
     if let Some(zoom) = browser["zoom"].as_str() {
         prefs.default_zoom = preferences::parse_zoom(zoom)
             .ok_or_else(|| invalid("请输入 30–300 之间的缩放百分比"))?;
+    }
+    if let Some(zoom) = browser["currentZoom"].as_str() {
+        let site = browser["currentSite"]
+            .as_str()
+            .filter(|host| preferences::site(&format!("http://{host}/")).as_deref() == Some(*host))
+            .ok_or_else(|| invalid("当前页面没有可保存缩放的网站"))?;
+        let zoom = preferences::parse_zoom(zoom)
+            .ok_or_else(|| invalid("网站缩放请输入 30–300 之间的百分比"))?;
+        prefs.site_zooms.insert(site.into(), zoom);
     }
     if let Some(home) = browser["home"].as_str() {
         prefs.home = preferences::homepage(home)?;
@@ -907,38 +936,6 @@ unsafe fn apply_settings(app: &mut App, args: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn check_update() -> io::Result<Value> {
-    let bytes = userscripts::download(
-        "https://api.github.com/repos/xiaoyanu/tray-chrome/releases?per_page=40",
-        3 * 1024 * 1024,
-        std::time::Duration::from_secs(15),
-    )?;
-    let releases: Vec<Value> = serde_json::from_slice(&bytes)?;
-    let version = |s: &str| -> Option<[u64; 3]> {
-        let mut parts = s.split('.');
-        let parsed = [
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        ];
-        parts.next().is_none().then_some(parsed)
-    };
-    let latest = releases
-        .iter()
-        .filter(|release| release["draft"] == false && release["prerelease"] == false)
-        .filter_map(|release| {
-            let tag = release["tag_name"].as_str()?.strip_prefix("rust-v")?;
-            Some((version(tag)?, tag))
-        })
-        .max_by_key(|(version, _)| *version);
-    Ok(match latest {
-        Some((number, tag)) => {
-            json!({"tag":tag, "newer":Some(number) > version(env!("CARGO_PKG_VERSION"))})
-        }
-        None => json!({"tag":null,"newer":false}),
-    })
-}
-
 fn open_folder(path: &Path) -> io::Result<Value> {
     std::fs::create_dir_all(path)?;
     let exe = std::env::var_os("WINDIR")
@@ -963,6 +960,18 @@ fn open_bookmark_config(root: &Path) -> io::Result<Value> {
         .map(|_| Value::Null)
 }
 
+unsafe fn reveal_file(path: &Path) -> Result<()> {
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+
+    let mut item: *mut ITEMIDLIST = std::ptr::null_mut();
+    let path = HSTRING::from(path.as_os_str());
+    SHParseDisplayName(&path, None, &mut item, 0, None)?;
+    // With no child list, Explorer opens the parent and selects this item.
+    let result = SHOpenFolderAndSelectItems(item, None, 0);
+    CoTaskMemFree(Some(item.cast()));
+    result
+}
+
 unsafe fn open_file_dialog(hwnd: HWND) {
     let request = FILE_REQUESTS.with(|queue| {
         let mut queue = queue.borrow_mut();
@@ -976,12 +985,16 @@ unsafe fn open_file_dialog(hwnd: HWND) {
         return;
     }
     let icon = request.op == "pick_icon";
-    let result = choose_file(hwnd, icon)
+    let save = request.op == "save_group_file";
+    let result = choose_file(hwnd, icon, save)
         .map_err(io::Error::other)
         .and_then(|path| {
             let Some(path) = path else {
                 return Ok(Value::Null);
             };
+            if save {
+                return Ok(json!(path));
+            }
             if request.panel == Panel::Settings
                 && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
                 use std::io::Read;
@@ -1028,10 +1041,24 @@ fn path_root() -> io::Result<PathBuf> {
     })
 }
 
-unsafe fn choose_file(hwnd: HWND, icon: bool) -> Result<Option<PathBuf>> {
+unsafe fn choose_file(hwnd: HWND, icon: bool, save: bool) -> Result<Option<PathBuf>> {
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-    dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM)?;
+    let dialog: IFileDialog = if save {
+        let save: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        save.SetTitle(w!("另存 App 组"))?;
+        save.SetFileName(w!("apps.json"))?;
+        save.SetDefaultExtension(w!("json"))?;
+        save.cast()?
+    } else {
+        let open: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        open.cast()?
+    };
+    let file_option = if save {
+        FOS_OVERWRITEPROMPT
+    } else {
+        FOS_FILEMUSTEXIST
+    };
+    dialog.SetOptions(file_option | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM)?;
     let filter = if icon {
         COMDLG_FILTERSPEC {
             pszName: w!("图标 (PNG / ICO)"),

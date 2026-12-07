@@ -26,7 +26,7 @@ nav .chosen { background:var(--hover); border-color:var(--border) }
 .settings-form label { display:flex; gap:8px; align-items:center }
 .settings-form textarea { width:100%; min-height:110px; resize:vertical; font-family:Consolas,monospace }
 #ad-rules { min-height:150px }
-#default-zoom { width:72px }
+#default-zoom, #current-zoom { width:72px }
 #proxy-address { flex:1; min-width:100px }
 #icon-crop { justify-self:center; max-width:100%; height:auto; touch-action:none; cursor:move }
 .crop-preview { width:64px; height:64px; border:1px solid var(--border) }
@@ -124,8 +124,7 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
    </div>
    <label>默认缩放 <input id="default-zoom" inputmode="decimal" maxlength="10" required> %（30–300）</label>
    <div class="choices">
-    <label>当前网站缩放 <input id="current-zoom" inputmode="decimal" maxlength="10"> %</label>
-    <button type="button" id="apply-current-zoom">应用到当前网站</button>
+    <label><span id="current-zoom-label">当前网站缩放</span> <input id="current-zoom" inputmode="decimal" maxlength="10"> %</label>
    </div>
   </fieldset>
   <fieldset>
@@ -235,6 +234,7 @@ pre { margin:0; color:var(--muted); white-space:pre-wrap; max-height:160px; over
     <button type="button" id="release-page">查看发行版本</button>
    </div>
    <div id="about-status" class="settings-status" role="status"></div>
+   <button type="button" id="download-update" hidden>下载新版</button>
   </fieldset>
   <fieldset><legend>命令行</legend>
    <pre>traychrome-rust.exe --url https://example.com --open
@@ -460,14 +460,15 @@ function bookmarkManager() {
     if (kind === 'url') { url.required = true; controls.push(field('网址', url)); }
     editDialog(item ? '编辑书签' : (kind === 'url' ? '添加收藏' : '新建文件夹'), controls, async () => {
       const saved = await request(item ? 'edit' : 'add', {
-        id:item?.id, parent:parent || null, name:name.value, url:kind === 'url' ? url.value.trim() : undefined
+        id:item?.id, parent:parent || null, name:name.value, url:kind === 'url' ? url.value.trim() : undefined,
+        expected:item ? {name:item.name, url:item.url} : undefined
       });
       if (saved?.id) selected = saved.id;
       if (parent) expanded.add(parent);
       await reload();
     });
   }
-  function remove(item) { return request('delete', {id:item.id}).then(reload); }
+  function remove(item) { return request('delete', {id:item.id, expected:item}).then(reload); }
   function move(item, parent) {
     const isDescendant = id => {
       for (let own = id; own; own = byId.get(own)?.parent) if (own === item.id) return true;
@@ -699,20 +700,20 @@ function scriptManager() {
     } catch (err) { settingsStatus('settings-status', err.message, true); }
   };
   $('home-choice').onchange = () => { $('home-url-row').hidden = $('home-choice').value !== 'custom'; };
-  $('apply-current-zoom').onclick = async () => {
-    try {
-      const currentZoom = await request('current_zoom', {zoom:$('current-zoom').value});
-      updateSettingPage('browser', {currentZoom}, false);
-      browserStatus('已应用当前网站缩放。');
-    } catch (err) { browserStatus(err.message, true); }
-  };
   $('project-page').onclick = () => request('project_page').catch(err => settingsStatus('about-status', err.message, true));
   $('release-page').onclick = () => request('release_page').catch(err => settingsStatus('about-status', err.message, true));
+  $('download-update').onclick = () => request('download_update', {version:$('download-update').dataset.version})
+    .catch(err => settingsStatus('about-status', err.message, true));
   $('check-update').onclick = async () => {
     $('check-update').disabled = true;
+    $('download-update').hidden = true;
     settingsStatus('about-status', '正在检查更新…');
     try {
       const update = await request('check_update');
+      if (update.newer) {
+        $('download-update').dataset.version = update.tag;
+        $('download-update').hidden = false;
+      }
       settingsStatus('about-status', update.newer ? '发现 Rust 版 ' + update.tag :
         update.tag ? '当前已是最新的 Rust 版。' : 'GitHub 暂无 Rust 版发行包。');
     } catch (err) { settingsStatus('about-status', '检查更新失败，' + err.message, true); }
@@ -850,7 +851,8 @@ const settingsFields = {
     mobile:{read:() => $('mobile-mode').checked, write: value => {
       $(value ? 'mobile-mode' : 'desktop-mode').checked = true;
     }},
-    zoom:settingControl('default-zoom'), home:{read:readHome, write:showHome},
+    zoom:settingControl('default-zoom'), currentZoom:settingControl('current-zoom'),
+    home:{read:readHome, write:showHome},
     enabled:checkbox('proxy-enabled'), address:settingControl('proxy-address'),
   },
   appearance: {
@@ -890,10 +892,9 @@ function updateSettingPage(tab, values, keepEdits = true) {
     $('active-hotkeys').textContent = '本实例显示 / 隐藏 ' + next.actualBoss + '，锁定 / 解锁 ' + next.actualLock + override;
   }
   if (tab === 'browser') {
-    if (values.currentZoom !== undefined &&
-        (!keepEdits || $('current-zoom').value === previous.currentZoom)) {
-      $('current-zoom').value = values.currentZoom;
-    }
+    $('current-zoom').disabled = !next.currentSite;
+    $('current-zoom-label').textContent = next.currentSite === 'traychrome.invalid' ? '起始页缩放'
+      : next.currentSite ? next.currentSite + ' 网站缩放' : '当前网站缩放';
     browserStatus(next.pending ? '代理设置已保存，重启后生效。' : '修改代理后请重启浏览器。');
   }
 }
@@ -928,6 +929,9 @@ async function saveAllSettings(close = false) {
     for (const [key, control] of Object.entries(fields)) {
       const value = control.read();
       if (!sameSetting(value, savedSettings[tab][key])) draft[key] = value;
+    }
+    if (tab === 'browser' && Object.hasOwn(draft, 'currentZoom')) {
+      draft.currentSite = savedSettings.browser.currentSite;
     }
     if (Object.hasOwn(draft, 'icon')) {
       const {name, path, crop} = draft.icon;
@@ -998,14 +1002,16 @@ function groupManager() {
     showIcon(img, icon);
     return img;
   }
-  async function load(selectedGroup = group) {
+  async function load(selectedGroup = group, remember = false) {
     const ticket = ++generation;
-    loading = loadButton.disabled = captureButton.disabled = true;
+    loading = choices.disabled = loadButton.disabled = captureButton.disabled = true;
     try {
       const list = await request('list');
       if (ticket !== generation) return;
       const selection = list.some(item => item.id === selectedGroup) ? selectedGroup : '';
       const data = selection ? await request('get',{id:selection}) : await request('current');
+      if (ticket !== generation) return;
+      if (remember && selection) await request('select', {id:selection});
       if (ticket !== generation) return;
       if (group !== selection) selected = '';
       group = selection;
@@ -1018,7 +1024,7 @@ function groupManager() {
     } finally {
       if (ticket === generation) {
         choices.value = group;
-        loading = captureButton.disabled = false;
+        loading = choices.disabled = captureButton.disabled = false;
         loadButton.disabled = !group;
       }
     }
@@ -1030,7 +1036,7 @@ function groupManager() {
     const name = input('text','组名'); name.required=true;
     editDialog('新建 App 组',[field('组名',name)],async () => {
       const added = await request('create',{name:name.value});
-      await load(added.id || added);
+      await load(added.id, true);
     });
   }
   async function changeGroup(newEntries) { await request('save',{id:group,entries:newEntries,expected:entries}); await load(); }
@@ -1115,7 +1121,7 @@ function groupManager() {
   }
   choices.onchange=() => {
     if (choices.value === '@create') { choices.value = group; newGroup(); }
-    else run(() => load(choices.value));
+    else run(() => load(choices.value, true));
   };
   const loadButton=button('加载组',async () => {
     loadButton.disabled=true;
@@ -1144,7 +1150,7 @@ function groupManager() {
     const name=input('text','新组名称'); name.required=true;
     editDialog('保存当前全部 App',[field('组名',name)],async () => {
       const result=await request('capture',{name:name.value});
-      await load(result.id);
+      await load(result.id, true);
     });
   });
   tools.append(button('添加 App', () => entryEditor()),button('刷新', () => load()),
@@ -1152,23 +1158,27 @@ function groupManager() {
   tools.lastChild.onclick=event => context({clientX:event.currentTarget.getBoundingClientRect().left,clientY:event.currentTarget.getBoundingClientRect().bottom},[
     ['导入组文件',async () => {
       const source=await request('read_group_file');
-      if (source) { const added=await request('import',source); await load(added.id); }
+      if (source) { const added=await request('import',source); await load(added.id, true); }
     }],
-    ['在资源管理器中打开', () => request('open_folder')],
-    ...(group ? [['导出当前组',async () => download('apps.json',JSON.stringify(await request('export',{id:group}),null,2),'application/json')],
-      ['创建桌面快捷方式',async () => { const path=await request('shortcut',{id:group}); status('已创建 '+path); }],
-      ['另存为…',() => {
+    ['在资源管理器中打开', () => group ? request('reveal_group',{id:group}) : request('open_folder')],
+    ['另存组文件…',async () => {
+      const id = group || null;
+      const path = await request('save_group_file');
+      if (path) { await request('export_file',{id,path}); status('已保存 ' + path); }
+    }],
+    ...(group ? [['创建桌面快捷方式',async () => { const path=await request('shortcut',{id:group}); status('已创建 '+path); }],
+      ['复制为新组…',() => {
         const name=input('text','新组名称'); name.required=true;
-        editDialog('另存 App 组',[field('组名',name)],async () => {
+        editDialog('复制 App 组',[field('组名',name)],async () => {
           const copy=await request('create',{name:name.value,entries});
-          await load(copy.id);
+          await load(copy.id, true);
         });
       }],
       ['移除配置',() => editDialog('移除组配置',[node('p','将移除选中的组文件。运行中的 App 会继续运行。')],async () => {
         await request('delete',{id:group}); await load('');
       },'移除')]] : [])
   ]);
-  return load('');
+  return request('selection').then(id => load(id || ''));
 }
 
 run(async () => {

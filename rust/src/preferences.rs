@@ -6,7 +6,7 @@ use url::Url;
 pub const START_PAGE: &str = "https://traychrome.invalid/";
 pub const BLANK_PAGE: &str = "traychrome:blank";
 pub const DEFAULT_ICON: &str = "pack://application:,,,/Resources/Ampeross-Ampola-Chrome.ico";
-const FILE_NAME: &str = "browser-settings.json";
+pub(super) const FILE_NAME: &str = "browser-settings.json";
 pub(super) const TIMER: usize = 82;
 pub const ICONS: [(&str, &str); 5] = [
     ("default", DEFAULT_ICON),
@@ -94,6 +94,8 @@ pub fn invalid(message: &str) -> io::Error {
 pub(super) struct Preferences {
     pub mobile: bool,
     pub default_zoom: f64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub site_zooms: BTreeMap<String, f64>,
     pub proxy: Proxy,
     pub dark_theme: bool,
     pub adblock: crate::adblock::Config,
@@ -116,6 +118,7 @@ impl Default for Preferences {
         Self {
             mobile: true,
             default_zoom: 0.8,
+            site_zooms: BTreeMap::new(),
             proxy: Proxy::default(),
             dark_theme: false,
             adblock: crate::adblock::Config::default(),
@@ -245,22 +248,21 @@ pub(super) fn site(url: &str) -> Option<String> {
     Some(url.host_str()?.to_owned())
 }
 
-pub(super) fn site_zoom(root: &Path, site: &str, default: f64) -> f64 {
-    data::read_json::<BTreeMap<String, f64>>(&root.join("site-zoom.json"))
-        .ok()
-        .and_then(|map| map.get(site).copied())
-        .filter(|value| (0.3..=3.0).contains(value))
-        .unwrap_or(default)
-}
-
-pub(super) fn save_zoom(root: &Path, site: String, factor: f64) -> io::Result<()> {
-    data::update_json(
-        &root.join("site-zoom.json"),
-        |map: &mut BTreeMap<String, f64>| {
-            map.insert(site, factor);
-            Ok(())
-        },
-    )
+impl Preferences {
+    pub fn zoom_for(&self, root: &Path, site: &str) -> f64 {
+        self.site_zooms
+            .get(site)
+            .copied()
+            .or_else(|| {
+                // Existing Rust profiles stored overrides in a separate file.
+                data::read_json::<BTreeMap<String, f64>>(&root.join("site-zoom.json"))
+                    .ok()?
+                    .get(site)
+                    .copied()
+            })
+            .filter(|value| (0.3..=3.0).contains(value))
+            .unwrap_or(self.default_zoom)
+    }
 }
 
 pub(super) fn parse_zoom(input: &str) -> Option<f64> {

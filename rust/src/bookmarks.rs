@@ -354,6 +354,16 @@ fn change(doc: &mut Document, op: &str, args: &Value) -> io::Result<Value> {
                 .values_mut()
                 .find_map(|root| root.find_mut(id))
                 .ok_or_else(|| invalid("书签不存在。"))?;
+            if let Some(expected) = args.get("expected") {
+                if expected["name"].as_str() != Some(&entry.name)
+                    || expected["url"].as_str() != entry.url()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "此书签已在别处修改，请关闭编辑框后重新打开。",
+                    ));
+                }
+            }
             if let Some(url) = read_url(args)? {
                 let Kind::Url { url: stored } = &mut entry.kind else {
                     return Err(invalid("文件夹没有网址。"));
@@ -364,6 +374,20 @@ fn change(doc: &mut Document, op: &str, args: &Value) -> io::Result<Value> {
             visible_entry(entry)
         }
         "delete" => {
+            if let Some(expected) = args.get("expected") {
+                if doc
+                    .roots
+                    .values()
+                    .find_map(|root| root.find(id)?.ui(""))
+                    .as_ref()
+                    != Some(expected)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "此书签或其内容已在别处修改，请刷新后重新删除。",
+                    ));
+                }
+            }
             let deleted = doc.roots.values_mut().any(|root| root.remove(id).is_some());
             Ok(Value::Bool(deleted))
         }
@@ -693,6 +717,41 @@ fn import_html(html: &str) -> io::Result<(Vec<Entry>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_edit_preserves_a_newer_bookmark() {
+        let mut doc = Document::default();
+        let added = change(
+            &mut doc,
+            "add",
+            &json!({"name":"Original", "url":"https://example.test/"}),
+        )
+        .unwrap();
+        let id = &added["id"];
+        let expected = json!({"name":"Original", "url":"https://example.test/"});
+        change(
+            &mut doc,
+            "edit",
+            &json!({"id":id, "expected":expected, "name":"Newer"}),
+        )
+        .unwrap();
+        let stale = change(
+            &mut doc,
+            "edit",
+            &json!({
+                "id":id, "expected":expected, "name":"Draft", "url":"https://other.test/"
+            }),
+        );
+        assert!(stale.is_err());
+        assert!(change(&mut doc, "delete", &json!({"id":id, "expected":added})).is_err());
+        let entry = doc
+            .roots
+            .values()
+            .find_map(|root| root.find(id.as_str().unwrap()))
+            .unwrap();
+        assert_eq!(entry.name, "Newer");
+        assert_eq!(entry.url(), Some("https://example.test/"));
+    }
 
     #[test]
     fn html_round_trip_retains_nested_folders_and_decodes_entities() {

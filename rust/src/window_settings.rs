@@ -212,6 +212,7 @@ impl App {
         shared.boss_hotkey = updated.boss_hotkey;
         shared.lock_hotkey = updated.lock_hotkey;
         shared.pause_on_boss = updated.pause_on_boss;
+        shared.site_zooms = updated.site_zooms;
         self.apply_preferences(shared);
     }
 
