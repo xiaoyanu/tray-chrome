@@ -12,10 +12,10 @@ import time
 from urllib.parse import urlsplit
 
 from desktop_check import (
-    bounds, center, click, drag, element, find_main, foreground, lift,
-    native_text, press, send_message, set_text, stop, visible, wait_for,
+    bounds, center, click, drag, find_main, foreground, lift,
+    press, send_message, stop, wait_for,
 )
-from library_check import ACTION, ask, capture, click_label, devtools, eval_js, panel
+from library_check import ACTION, ChromeUI, ask, capture, click_label, devtools, eval_js, fill_control, panel, set_checked
 
 PAGE = b"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Display fixture</title><style>body{min-height:140vh;background:#eaeffc}</style>
@@ -127,17 +127,16 @@ def check(exe, output):
             assert eval_js(first, "input.some(([type, pointer]) => type === 'pointerdown' && pointer === 'touch')")
             print("Mobile: iPhone request UA, live viewport and real mouse-to-touch drag", flush=True)
 
-            button = element(hwnd, "缩放")
-            assert button and visible(button)
-            click(center(button))
-            zoom = wait_for(lambda: (edit := element(hwnd, "80")) and visible(edit) and edit, "zoom editor")
-            set_text(zoom, "125.5%")
+            ui = ChromeUI(port, hwnd)
+            ui.more("zoom")
+            wait_for(lambda: ui.shown("#zoom-input"), "zoom editor")
+            ui.fill("#zoom-input", "125.5%")
             press(0x0D)
             same = loaded(base + "/same", lambda d: d["zoom"] == 1.255)
             other = loaded(other_url, lambda d: d["zoom"] == 0.8)
             first = loaded(base + "/first", lambda d: d["zoom"] == 1.255)
             action(hwnd, 32)
-            assert visible(zoom) and native_text(zoom) == "125.5"
+            wait_for(lambda: ui.shown("#zoom-input") and ui.value("#zoom-input") == "125.5", "updated zoom editor")
             capture(output, first, "mobile-page")
             press(0x1B)
             action(hwnd, 31)
@@ -156,16 +155,19 @@ def check(exe, output):
             eval_js(desktop, "localStorage.displayCheck='same-profile'")
             settings = open_settings(hwnd)
             capture(output, settings, "browser-settings")
-            eval_js(settings, f"""document.getElementById('default-zoom').value='90';
-                document.getElementById('current-zoom').value='150';
-                document.getElementById('proxy-enabled').checked=true;
-                document.getElementById('proxy-address').value='127.0.0.1:{server.server_port}';""")
+            fill_control(settings, "#default-zoom", "90")
+            fill_control(settings, "#current-zoom", "150")
+            set_checked(settings, "#proxy-enabled", True)
+            fill_control(settings, "#proxy-address", f"127.0.0.1:{server.server_port}")
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "browser_get")["pending"], "proxy settings saved")
             assert ask(settings, "browser_get")["currentZoom"] == "150", "应用 saves the current website zoom"
             browser_id = desktop["id"]
+            toolbar_id = ui.target["id"]
             click_label(settings, "重启实例（使代理生效）")
             wait_for(lambda: (view := target(base + "/first")) and view["id"] != browser_id, "same-profile restart", 28)
+            ui = ChromeUI(port, hwnd)
+            assert ui.target["id"] != toolbar_id, "toolbar shares the restarted browser process"
             restarted = loaded(base + "/first", lambda d: not d["mobile"] and d["dpr"] > 1.1)
             assert eval_js(restarted, "localStorage.displayCheck") == "same-profile"
             assert current(base + "/same") and current(other_url)

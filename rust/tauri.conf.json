@@ -1,0 +1,15 @@
+{
+  "productName": "TrayChrome",
+  "identifier": "com.traychrome.browser",
+  "build": { "frontendDist": "frontend/dist" },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../Resources/Ampeross-Ampola-Chrome.ico"]
+  }
+}

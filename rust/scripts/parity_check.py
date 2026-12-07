@@ -1,7 +1,6 @@
 """Check Rust tray, settings, and browser controls on a live Windows desktop."""
 
 import argparse
-import base64
 from contextlib import contextmanager
 import ctypes as C
 import ctypes.wintypes as W
@@ -18,11 +17,14 @@ import time
 import zlib
 
 from desktop_check import (
-    GDI, USER, bounds, center, class_name, click, collect_windows, drag, element,
+    GDI, USER, bounds, center, class_name, click, collect_windows, drag,
     find_main, foreground, key_event, lift, native_text, press, send_message,
-    set_cursor, set_text, signature, stop, text, visible, wait_for, window_pid,
+    set_cursor, signature, stop, text, visible, wait_for, window_pid,
 )
-from library_check import ACTION, ask, capture, click_label, current_rows, devtools, eval_js, panel
+from library_check import (
+    ACTION, ChromeUI, ask, capture, checked, click_label, current_rows, devtools,
+    eval_js, fill_control, panel, select_icon_file, set_checked,
+)
 
 MAIN_CLASS = "TrayChromeRustPrototype"
 PAGE = b"""<!doctype html><meta name=viewport content="width=device-width, initial-scale=1">
@@ -127,10 +129,6 @@ def check(exe, output):
         def target(path):
             return next((view for view in devtools(port) if view["url"] == base + path), None)
 
-        def control(hwnd, control_id):
-            read_id = signature(USER, "GetDlgCtrlID", C.c_int, W.HWND)
-            return next((child for child in collect_windows(hwnd) if read_id(child) == control_id), None)
-
         def action(hwnd, code):
             send_message(hwnd, ACTION, code, 0)
 
@@ -140,13 +138,16 @@ def check(exe, output):
                     return child
             return None
 
-        def tab_label(hwnd, title):
-            return next((child for child in collect_windows(hwnd) if visible(child)
-                         and text(child, class_name) == "Button" and native_text(child) == title), None)
+        def tab_label(title):
+            selector = ui.eval("""(() => {
+                const tab = [...document.querySelectorAll('.tab')].find(
+                    tab => tab.checkVisibility() && tab.querySelector('.tab-title').textContent === TITLE);
+                return tab ? '[data-tab="' + Number(tab.dataset.tab) + '"]' : null;
+            })()""".replace("TITLE", json.dumps(title)))
+            return ui.rect(selector) if selector else None
 
-        def link_status(hwnd, destination):
-            return next((child for child in collect_windows(hwnd) if visible(child)
-                         and text(child, class_name) == "Static" and native_text(child) == destination), None)
+        def link_status(destination):
+            return ui.shown("#status") and ui.eval("document.querySelector('#status').textContent") == destination
 
         def launch(*args):
             process = subprocess.Popen([str(exe), *args], env=env, cwd=exe.parent)
@@ -179,7 +180,7 @@ def check(exe, output):
         proc = launch("--open", "--size=500x580", "--position", "55,65")
         try:
             hwnd = wait_for(lambda: find_main(proc.pid, MAIN_CLASS), "browser window")
-            wait_for(lambda: devtools(port), "WebView2 is ready", 25)
+            ui = ChromeUI(port, hwnd)
             action(hwnd, 26)
             settings = wait_for(lambda: panel(port, "scripts"), "settings window")
             assert wait_for(lambda: eval_js(settings, """[...document.querySelectorAll('#nav button')]
@@ -187,43 +188,44 @@ def check(exe, output):
             click_label(settings, "窗口设置")
             dpi = signature(USER, "GetDpiForWindow", W.UINT, W.HWND)(hwnd)
             wait_for(lambda: eval_js(settings, f"document.getElementById('window-width').value === '{500 * 96 // dpi}'"), "current window size")
-            eval_js(settings, """document.getElementById('window-width').value = '620';
-                document.getElementById('window-height').value = '510';
-                document.getElementById('window-animation').checked = false;""")
+            fill_control(settings, "#window-width", "620")
+            fill_control(settings, "#window-height", "510")
+            set_checked(settings, "#window-animation", False)
             click_label(settings, "应用")
             resized = (55, 65, 55 + 620 * dpi // 96, 65 + 510 * dpi // 96)
             wait_for(lambda: bounds(hwnd) == resized, "saved window dimensions")
             results.append("Window options apply at the active monitor DPI")
 
             click_label(settings, "外观设置")
-            wait_for(lambda: eval_js(settings, "document.getElementById('toolbar-back').checked"), "default toolbar")
-            click_label(settings, "隐藏底部栏（清空选择）")
+            wait_for(lambda: checked(settings, "#toolbar-bookmarks"), "default quick actions")
+            click_label(settings, "清空")
             click_label(settings, "应用")
-            more = element(hwnd, "更多")
-            back = element(hwnd, "后退")
-            wait_for(
-                lambda: more and visible(more) and back and not visible(back)
-                and bounds(more)[1] - bounds(hwnd)[1] < 34 * dpi // 96,
-                "More moved to top",
-            )
-            click_label(settings, "全部勾选")
+            wait_for(lambda: ask(settings, "appearance_get")["toolbar"] == [], "quick actions clear")
+            wait_for(lambda: ui.point("#address")[1] > bounds(hwnd)[3] - 75 * dpi // 96, "default bottom navigation")
+            set_checked(settings, "#address-at-top", True)
             click_label(settings, "应用")
-            wait_for(lambda: visible(back) and not visible(more), "all toolbar buttons remove More")
-            click_label(settings, "恢复默认底栏")
-            eval_js(settings, """document.getElementById('rounded-corners').checked=false;
-                  document.querySelector('input[name="icon"][value="feishu"]').checked=true;""")
+            wait_for(lambda: ui.point("#address")[1] < bounds(hwnd)[1] + 75 * dpi // 96, "navigation moves to top")
+            click_label(settings, "全选")
+            click_label(settings, "应用")
+            wait_for(lambda: "opacity" in ask(settings, "appearance_get")["toolbar"], "quick actions enabled")
+            click_label(settings, "恢复默认")
+            set_checked(settings, "#address-at-top", False)
+            set_checked(settings, "#rounded-corners", False)
+            set_checked(settings, "#feishu", True)
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "appearance_get")["icon"] == "feishu", "built-in icon applied")
             region = signature(GDI, "CreateRectRgn", W.HANDLE, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, 1, 1)
             get_region = signature(USER, "GetWindowRgn", C.c_int, W.HWND, W.HANDLE)
             assert get_region(hwnd, region) == 0, "disabling corners should remove the window region"
-            eval_js(settings, """document.getElementById('rounded-corners').checked=true;
-                  document.getElementById('corner-radius').value = '18';""")
+            set_checked(settings, "#rounded-corners", True)
+            fill_control(settings, "#corner-radius", "18")
             click_label(settings, "应用")
             wait_for(lambda: get_region(hwnd, region) > 0, "rounded region restored")
             signature(GDI, "DeleteObject", W.BOOL, W.HANDLE)(region)
-            data_uri = "data:image/png;base64," + base64.b64encode(png_image()).decode()
-            eval_js(settings, f"cropIcon({json.dumps({'path': str(temp / 'fixture.png'), 'image': data_uri})})")
+            fixture_icon = temp / "fixture.png"
+            fixture_icon.write_bytes(png_image())
+            click_label(settings, "选择自定义图标")
+            select_icon_file(proc.pid, fixture_icon)
             click_label(settings, "使用裁剪图标")
             click_label(settings, "应用")
             icon = wait_for(lambda: (app := ask(settings, "appearance_get"))["icon"] == "custom" and app["customIcon"], "cropped icon saved")
@@ -233,10 +235,10 @@ def check(exe, output):
             results.append("Toolbar presets, live placement, rounded region, built-in and cropped PNG icons")
 
             click_label(settings, "快捷键")
-            wait_for(lambda: eval_js(settings, "document.getElementById('boss-enabled').checked"), "hotkey settings")
-            eval_js(settings, """document.getElementById('boss-hotkey').value='Ctrl+Alt+Shift+F7';
-                document.getElementById('lock-hotkey').value='';
-                document.getElementById('hotkey-media').checked=false;""")
+            wait_for(lambda: checked(settings, "#boss-enabled"), "hotkey settings")
+            fill_control(settings, "#boss-hotkey", "Ctrl+Alt+Shift+F7")
+            fill_control(settings, "#lock-hotkey", "")
+            set_checked(settings, "#hotkey-media", False)
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "hotkeys_get")["actualBoss"] == "Ctrl+Alt+Shift+F7", "boss key updated")
             assert ask(settings, "hotkeys_get")["actualLock"] == "未绑定"
@@ -254,10 +256,9 @@ def check(exe, output):
 
             click_label(settings, "浏览器设置")
             wait_for(lambda: eval_js(settings, "document.getElementById('home-choice').value === 'start'"), "browser settings")
-            eval_js(settings, f"""document.getElementById('home-choice').value='custom';
-                document.getElementById('home-choice').onchange();
-                document.getElementById('home-url').value={json.dumps(base + '/home')};
-                document.getElementById('desktop-mode').checked=true;""")
+            fill_control(settings, "#home-choice", "custom")
+            fill_control(settings, "#home-url", base + "/home")
+            set_checked(settings, "#desktop-mode", True)
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "browser_get")["home"] == base + "/home", "saved custom homepage")
             assert not ask(settings, "browser_get")["mobile"]
@@ -267,17 +268,17 @@ def check(exe, output):
             wait_for(lambda: eval_js(page, "document.title === 'Parity fixture'"), "home page loaded")
             lift(hwnd, -1)
             foreground(hwnd)
-            home_tab = wait_for(lambda: tab_label(hwnd, "Parity fixture"), "homepage tab caption")
-            top_link = (resized[0] + 36 * dpi // 96, bounds(home_tab)[3] + 19 * dpi // 96)
+            home_tab = wait_for(lambda: tab_label("Parity fixture"), "homepage tab caption")
+            top_link = (resized[0] + 36 * dpi // 96, home_tab[3] + 19 * dpi // 96)
             wait_for(lambda: eval_js(page, "document.visibilityState") == "visible", "homepage tab is active")
             set_cursor(*center(hwnd))
             set_cursor(*top_link)
             host = base.removeprefix("http://")
-            wait_for(lambda: link_status(hwnd, host + "/popup"), "hover shows link destination")
+            wait_for(lambda: link_status(host + "/popup"), "hover shows link destination")
             set_cursor(*center(hwnd))
-            wait_for(lambda: not link_status(hwnd, host + "/popup"), "link status clears when the mouse leaves")
+            wait_for(lambda: not link_status(host + "/popup"), "link status clears when the mouse leaves")
             set_cursor(*top_link)
-            wait_for(lambda: link_status(hwnd, host + "/popup"), "pointer returns to the popup link")
+            wait_for(lambda: link_status(host + "/popup"), "pointer returns to the popup link")
             click(top_link)
             try:
                 popup = wait_for(lambda: target("/popup"), "ordinary popup opens in a new WebView")
@@ -293,10 +294,10 @@ def check(exe, output):
                 if (child) setTimeout(() => { child.location.href = '/script-popup'; }, 100);
             }, 0); true""")
             script_popup = wait_for(lambda: target("/script-popup"), "script opens a blank popup and navigates it")
-            wait_for(lambda: tab_label(hwnd, "Script popup"), "script popup is a tab in the TrayChrome window")
+            wait_for(lambda: tab_label("Script popup"), "script popup is a tab in the TrayChrome window")
             assert eval_js(script_popup, "window.opener.location.pathname") == "/popup"
             eval_js(script_popup, "setTimeout(() => window.close(), 0); true")
-            wait_for(lambda: not target("/script-popup") and not tab_label(hwnd, "Script popup"), "script popup closes its tab")
+            wait_for(lambda: not target("/script-popup") and not tab_label("Script popup"), "script popup closes its tab")
             assert target("/popup")["id"] == popup["id"]
             results.append("A script popup opens as a tab, keeps its opener and can close itself")
 
@@ -314,13 +315,13 @@ def check(exe, output):
                     link.removeAttribute('target');
                     link.href = {json.dumps(external_path)};
                 }})()""")
-                popup_tab = wait_for(lambda: tab_label(hwnd, "Parity fixture"), "popup tab caption")
-                top_link = (top_link[0], bounds(popup_tab)[3] + 19 * dpi // 96)
+                popup_tab = wait_for(lambda: tab_label("Parity fixture"), "popup tab caption")
+                top_link = (top_link[0], popup_tab[3] + 19 * dpi // 96)
                 set_cursor(*center(hwnd))
                 if mode == "desktop":
-                    wait_for(lambda: not link_status(hwnd, host + "/popup"), "prior link status clears")
+                    wait_for(lambda: not link_status(host + "/popup"), "prior link status clears")
                     set_cursor(*top_link)
-                    wait_for(lambda: link_status(hwnd, host + external_path), "external URL hover")
+                    wait_for(lambda: link_status(host + external_path), "external URL hover")
                 external_requested.clear()
                 key_event(0x11, 0, 0, 0)
                 key_event(0x10, 0, 0, 0)
@@ -376,38 +377,28 @@ def check(exe, output):
             foreground(hwnd)
             results.append("F12 opens DevTools for the active WebView")
 
-            action(hwnd, 7)
-            address = control(hwnd, 7)
-            set_text(address, base + "/slow")
-            action(hwnd, 8)
-            wait_for(lambda: displayed(hwnd, "正在加载…"), "loading indicator")
-            try:
-                wait_for(lambda: displayed(hwnd, "网站响应较慢"), "slow-site hint", 8)
-            except AssertionError as error:
-                captions = [native_text(child) for child in collect_windows(hwnd) if visible(child)]
-                raise AssertionError(f"{error}; foreground={text(focused())!r}, captions={captions}") from error
+            ui.navigate(base + "/slow")
+            status = lambda: ui.eval("document.querySelector('#status').textContent")
+            wait_for(lambda: "正在加载" in status(), "loading indicator")
+            wait_for(lambda: "网站响应较慢" in status(), "slow-site hint", 8)
             respond_to_slow.set()
             page = wait_for(lambda: target("/slow"), "slow page")
-            wait_for(lambda: not displayed(hwnd, "正在加载…") and not displayed(hwnd, "正在显示网页…"), "loading row collapses")
-            results.append("Loading row and slow-site hint collapse after page presentation")
+            wait_for(lambda: not ui.shown("#status"), "loading caption disappears")
+            results.append("Loading and slow-site feedback disappear after page presentation")
 
             lift(hwnd, -1)
             foreground(hwnd)
             action(hwnd, 17)
-            search = wait_for(lambda: (edit := control(hwnd, 52)) and visible(edit) and edit, "inline find row")
-            click(center(search))
-            set_text(search, "Fixture match")
-            wait_for(lambda: displayed(hwnd, "1/2"), "inline match count")
+            wait_for(lambda: ui.shown("#find"), "inline find row")
+            ui.click("#find")
+            ui.fill("#find", "Fixture match")
+            wait_for(lambda: ui.value("#find-count") == "1/2", "inline match count")
             press(0x72)
-            try:
-                wait_for(lambda: displayed(hwnd, "2/2"), "F3 moves to next result")
-            except AssertionError as error:
-                captions = [native_text(child) for child in collect_windows(hwnd) if visible(child)]
-                raise AssertionError(f"{error}; foreground={text(focused())!r}, captions={captions}") from error
+            wait_for(lambda: ui.value("#find-count") == "2/2", "F3 moves to next result")
             press(0x10, 0x72)
-            wait_for(lambda: displayed(hwnd, "1/2"), "Shift+F3 moves to previous result")
+            wait_for(lambda: ui.value("#find-count") == "1/2", "Shift+F3 moves to previous result")
             press(0x1B)
-            wait_for(lambda: not visible(search), "Escape closes inline find")
+            wait_for(lambda: not ui.shown("#find"), "Escape closes inline find")
             results.append("Inline find highlights matches and responds to F3, Shift+F3 and Escape")
 
             action(hwnd, 16)

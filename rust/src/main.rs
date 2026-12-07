@@ -5,6 +5,7 @@ mod basic_auth;
 mod bookmarks;
 mod browser;
 mod browser_status;
+mod chrome;
 mod data;
 mod diagnostics;
 mod find;
@@ -32,9 +33,8 @@ use serde_json::{json, Value};
 use state::{State, Store};
 use std::{cell::RefCell, os::windows::ffi::OsStrExt, rc::Rc};
 use std::{fs::File, path::PathBuf};
-use ui::Toolbar;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
-use window_settings::OpacityPreview;
+use window_settings::{OpacityPreview, VisibilityFade};
 use windows::{
     core::{w, Error, Result, HSTRING, PCWSTR},
     Win32::{
@@ -45,16 +45,13 @@ use windows::{
     },
 };
 
-const CLASS: PCWSTR = w!("TrayChromeRustPrototype");
+const CLASS: &str = "TrayChromeRustPrototype";
 const TITLE: PCWSTR = w!("TrayChrome");
-const TBM_GETPOS: u32 = WM_USER;
 const TRAY: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
 const ACTION: u32 = WM_APP + 2;
 const TAB_DETAILS: u32 = WM_APP + 3;
 const TAB_POPUP: u32 = WM_APP + 4;
-const MORE_MENU: u32 = WM_APP + 5;
-const TAB_MENU: u32 = WM_APP + 6;
 const OPEN_PANEL: u32 = WM_APP + 7;
 const BOOKMARK_MENU: u32 = WM_APP + 8;
 const MANAGER_REPLY: u32 = WM_APP + 9;
@@ -65,7 +62,6 @@ const TAB_MODE_READY: u32 = WM_APP + 13;
 const TAB_PAGE_ZOOM: u32 = WM_APP + 14;
 const TAB_NATIVE_ZOOM: u32 = WM_APP + 15;
 const PROXY_EXITED: u32 = WM_APP + 16;
-const QUICK_FOCUS_CHANGED: u32 = WM_APP + 17;
 const PAGE_STATUS_CHANGED: u32 = WM_APP + 18;
 const TAB_POPUP_READY: u32 = WM_APP + 19;
 const TAB_WEB_CLOSE: u32 = WM_APP + 22;
@@ -77,7 +73,6 @@ const OPACITY: usize = 4;
 const NEW: usize = 5;
 const CLOSE: usize = 6;
 const ADDRESS: usize = 7;
-const GO: usize = 8;
 const BACK: usize = 9;
 const FORWARD: usize = 10;
 const RELOAD: usize = 11;
@@ -89,10 +84,7 @@ const CLEAN: usize = 16;
 const FIND: usize = 17;
 const MORE: usize = 18;
 const HIDE: usize = 19;
-const DRAG: usize = 20;
 const PIN: usize = 21;
-const SLIDER: usize = 22;
-const END_PREVIEW: usize = 23;
 const BOOKMARKS: usize = 24;
 const HISTORY: usize = 25;
 const SETTINGS: usize = 26;
@@ -105,7 +97,6 @@ const ZOOM: usize = 32;
 const ZOOM_DOWN: usize = 33;
 const ZOOM_UP: usize = 34;
 const ZOOM_RESET: usize = 35;
-const ZOOM_INPUT: usize = 36;
 const PROXY_TOGGLE: usize = 37;
 const PROXY_RESTART: usize = 38;
 const SCRIPT_SETTINGS: usize = 39;
@@ -119,9 +110,7 @@ const SHORTCUT: usize = 46;
 const ADD_INSTANCE: usize = 47;
 const RESTART_INSTANCE: usize = 48;
 const OPEN_EXTERNAL: usize = 49;
-const PROXY_MENU: usize = 50;
 const PROXY_SETTINGS: usize = 51;
-const FIND_INPUT: usize = 52;
 const FIND_PREVIOUS: usize = 53;
 const FIND_NEXT: usize = 54;
 const FIND_CLOSE: usize = 55;
@@ -132,6 +121,7 @@ const MIN_HEIGHT: i32 = 220;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static DEFERRED_COMMANDS: RefCell<Vec<(u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
     static SCRIPT_INSTALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static POPUPS: RefCell<Vec<browser::Popup>> = const { RefCell::new(Vec::new()) };
 }
@@ -139,7 +129,8 @@ thread_local! {
 struct App {
     hwnd: HWND,
     instance: HINSTANCE,
-    toolbar: Toolbar,
+    chrome: chrome::Chrome,
+    more_open: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_tab: usize,
@@ -154,6 +145,8 @@ struct App {
     running_proxy: preferences::Proxy,
     proxy_restart: Option<proxy::Restart>,
     visible: bool,
+    visibility_fade: Option<VisibilityFade>,
+    visibility_serial: u32,
     locked: bool,
     pinned: bool,
     clean: bool,
@@ -168,8 +161,6 @@ struct App {
     session_lock: Option<File>,
     normal_bounds: Option<[i32; 4]>,
     closed_tabs: Vec<(usize, String)>,
-    tab_drag: Option<(usize, i32)>,
-    tab_wheel: Option<std::time::Instant>,
     mouse: window_mouse::Mouse,
     data_root: PathBuf,
     boss_key: Option<Hotkey>,
@@ -350,7 +341,6 @@ unsafe fn run() -> Result<()> {
             w!("TrayChrome 命令行帮助"), MB_OK | MB_ICONINFORMATION);
         return Ok(());
     }
-    let instance = HINSTANCE(GetModuleHandleW(None)?.0);
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let local = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("TEMP"))
@@ -455,29 +445,26 @@ unsafe fn run() -> Result<()> {
     });
     let position = position.unwrap_or_else(|| default_position(work, dpi, size));
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-    let outcome = run_window(
-        instance,
-        Launch {
-            targets,
-            active,
-            visible,
-            clean,
-            position,
-            size,
-            profile: data_root.join("WebView2"),
-            preferences,
-            startup_opacity,
-            store,
-            saved,
-            session_lock,
-            boss_key,
-            lock_key,
-            data_root,
-            disable_boss,
-            group_ready: group_ready.clone(),
-            icon_path,
-        },
-    );
+    let outcome = run_window(Launch {
+        targets,
+        active,
+        visible,
+        clean,
+        position,
+        size,
+        profile: data_root.join("WebView2"),
+        preferences,
+        startup_opacity,
+        store,
+        saved,
+        session_lock,
+        boss_key,
+        lock_key,
+        data_root,
+        disable_boss,
+        group_ready: group_ready.clone(),
+        icon_path,
+    });
     manager::close_all();
     APP.with(|state| state.borrow_mut().take());
     if let (Some(marker), Err(error)) = (group_ready, &outcome) {
@@ -487,7 +474,33 @@ unsafe fn run() -> Result<()> {
     outcome
 }
 
-unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
+fn run_window(launch: Launch) -> Result<()> {
+    let host = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            chrome::chrome,
+            manager::manager_request
+        ])
+        .build(tauri::generate_context!())
+        .map_err(chrome::error)?;
+    let failure = Rc::new(RefCell::new(None));
+    let startup_failure = failure.clone();
+    let mut launch = Some(launch);
+    host.run_return(move |handle, event| {
+        if let tauri::RunEvent::Ready = event {
+            if let Some(launch) = launch.take() {
+                if let Err(error) = unsafe { create_window(handle, launch) } {
+                    startup_failure.replace(Some(error));
+                    handle.exit(1);
+                }
+            }
+        }
+    });
+    let outcome = failure.borrow_mut().take().map_or(Ok(()), Err);
+    outcome
+}
+
+unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()> {
+    let instance = HINSTANCE(GetModuleHandleW(None)?.0);
     let Launch {
         targets,
         active,
@@ -546,31 +559,36 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         Some(icon) => icon,
         None => LoadIconW(None, IDI_APPLICATION)?,
     };
-    if RegisterClassW(&WNDCLASSW {
-        lpfnWndProc: Some(window_proc),
-        hInstance: instance,
-        hIcon: icon,
-        hCursor: LoadCursorW(None, IDC_ARROW)?,
-        lpszClassName: CLASS,
-        ..Default::default()
-    }) == 0
-    {
+    let chrome = chrome::Chrome::new(handle)?;
+    let hwnd = chrome.hwnd()?;
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(
+        hwnd,
+        GWL_EXSTYLE,
+        style | (WS_EX_LAYERED | WS_EX_TOOLWINDOW).0 as isize,
+    );
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    let style = (style & !WS_OVERLAPPEDWINDOW.0 as isize)
+        | (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_CLIPCHILDREN).0 as isize;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    if !SetWindowSubclass(hwnd, Some(window_proc), 1, 0).as_bool() {
         return Err(Error::from_thread());
     }
-    let hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-        CLASS,
-        TITLE,
-        WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_CLIPCHILDREN,
+    SetWindowPos(
+        hwnd,
+        None,
         position.0,
         position.1,
         size.0,
         size.1,
-        None,
-        None,
-        Some(instance),
-        None,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     )?;
+    SendMessageW(
+        hwnd,
+        WM_SETICON,
+        Some(WPARAM(ICON_SMALL as usize)),
+        Some(LPARAM(icon.0 as isize)),
+    );
     instances::register(hwnd, &data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     SetLayeredWindowAttributes(hwnd, COLORREF(0), window_alpha(opacity), LWA_ALPHA)?;
     let mut tray = NOTIFYICONDATAW {
@@ -582,12 +600,6 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         hIcon: icon,
         ..Default::default()
     };
-    let toolbar = Toolbar::create(hwnd, instance)?;
-    SetWindowTextW(toolbar.opacity, &HSTRING::from(format!("{opacity}%")))?;
-    SetWindowTextW(
-        toolbar.slider_label,
-        &HSTRING::from(format!("不透明度 {opacity}%")),
-    )?;
     let boss_override = if disable_boss {
         Some(None)
     } else {
@@ -637,7 +649,8 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         *state.borrow_mut() = Some(App {
             hwnd,
             instance,
-            toolbar,
+            chrome,
+            more_open: false,
             tabs: Vec::new(),
             active: 0,
             next_tab: TAB_BUTTON,
@@ -652,6 +665,8 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             running_proxy: running_proxy.clone(),
             proxy_restart: None,
             visible,
+            visibility_fade: None,
+            visibility_serial: 0,
             locked: false,
             pinned,
             clean,
@@ -669,8 +684,6 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
             session_lock,
             normal_bounds: None,
             closed_tabs: Vec::new(),
-            tab_drag: None,
-            tab_wheel: None,
             mouse: window_mouse::Mouse::default(),
             data_root,
             boss_key,
@@ -706,88 +719,6 @@ unsafe fn run_window(instance: HINSTANCE, launch: Launch) -> Result<()> {
         return Err(Error::from_thread());
     }
 
-    let mut message = MSG::default();
-    loop {
-        let status = GetMessageW(&mut message, None, 0, 0).0;
-        if status == -1 {
-            return Err(Error::from_thread());
-        }
-        if status == 0 {
-            break;
-        }
-        if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)
-            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd).as_bool())
-        {
-            let action = shortcut(message.wParam.0 as u32);
-            if let Some(action) = action {
-                if message.lParam.0 & (1 << 30) == 0 {
-                    mutate(|app| app.action(action));
-                }
-                continue;
-            }
-            let enter_address = APP.with(|state| {
-                state
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|app| app.toolbar.address == message.hwnd)
-            });
-            let zoom_open =
-                APP.with(|state| state.borrow().as_ref().is_some_and(|app| app.zoom_open));
-            if zoom_open && message.wParam.0 as u16 == VK_ESCAPE.0 {
-                mutate(|app| app.close_zoom());
-                continue;
-            }
-            if message.wParam.0 as u16 == VK_RETURN.0
-                && APP.with(|state| {
-                    state
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|app| app.toolbar.find_input == message.hwnd)
-                })
-            {
-                let action = if GetKeyState(VK_SHIFT.0.into()) < 0 {
-                    FIND_PREVIOUS
-                } else {
-                    FIND_NEXT
-                };
-                mutate(|app| app.find_action(action));
-                continue;
-            }
-            if message.wParam.0 as u16 == VK_RETURN.0 {
-                let enter_zoom = APP.with(|state| {
-                    state
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|app| app.toolbar.zoom_input == message.hwnd)
-                });
-                if enter_zoom {
-                    mutate(|app| app.commit_zoom());
-                    continue;
-                }
-            }
-            let key = message.wParam.0 as u16;
-            if key == VK_ESCAPE.0 || key == VK_RETURN.0 {
-                let slider_open = APP.with(|state| {
-                    state.borrow().as_ref().is_some_and(|app| {
-                        app.opacity_preview.is_some() && message.hwnd == app.toolbar.slider
-                    })
-                });
-                if slider_open {
-                    mutate(|app| app.action(END_PREVIEW));
-                    continue;
-                }
-            }
-            if enter_address && message.wParam.0 as u16 == VK_RETURN.0 {
-                mutate(|app| app.action(GO));
-                continue;
-            }
-            if message.wParam.0 as u16 == VK_TAB.0 && IsDialogMessageW(hwnd, &message).as_bool() {
-                continue;
-            }
-        }
-        let _ = TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
     Ok(())
 }
 
@@ -858,10 +789,17 @@ unsafe fn register_hotkey(
 
 fn mutate(action: impl FnOnce(&mut App)) {
     APP.with(|cell| {
-        if let Ok(mut state) = cell.try_borrow_mut() {
-            if let Some(app) = state.as_mut() {
-                action(app);
-            }
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = state.as_mut() else { return };
+        let hwnd = app.hwnd;
+        action(app);
+        drop(state);
+
+        let commands = DEFERRED_COMMANDS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+        for (msg, wparam, lparam) in commands {
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) };
         }
     });
 }
@@ -871,20 +809,32 @@ unsafe extern "system" fn window_proc(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    _id: usize,
+    _data: usize,
 ) -> LRESULT {
+    // Win32 and WebView2 can dispatch commands while a window update is in progress.
+    // Replay those commands when the update releases App.
+    if matches!(
+        msg,
+        ACTION
+            | WM_HOTKEY
+            | WM_CLOSE
+            | TRAY
+            | chrome::REQUEST
+            | chrome::PAGE_CLICKED
+            | chrome::EXIT_WINDOW
+            | manager::REQUEST
+    ) && APP.with(|state| state.try_borrow_mut().is_err())
+    {
+        DEFERRED_COMMANDS.with(|queue| queue.borrow_mut().push((msg, wparam, lparam)));
+        return LRESULT(0);
+    }
+
     match msg {
         WM_NCCALCSIZE | WM_NCPAINT => return LRESULT(0),
-        WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)),
         WM_NCHITTEST => return ui::hit_test(hwnd, lparam),
         WM_ERASEBKGND => {
             ui::erase(hwnd, HDC(wparam.0 as *mut _));
-            return LRESULT(1);
-        }
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-            return ui::control_colors(HDC(wparam.0 as *mut _), msg == WM_CTLCOLOREDIT);
-        }
-        WM_DRAWITEM if wparam.0 != 0 => {
-            ui::draw(&*(lparam.0 as *const DRAWITEMSTRUCT));
             return LRESULT(1);
         }
         WM_MEASUREITEM if wparam.0 == 0 && lparam.0 != 0 => {
@@ -892,30 +842,34 @@ unsafe extern "system" fn window_proc(
             if item.CtlType == ODT_MENU && menu_theme::measure(hwnd, item) {
                 return LRESULT(1);
             }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
         WM_DRAWITEM if wparam.0 == 0 && lparam.0 != 0 => {
             let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
             if item.CtlType == ODT_MENU && menu_theme::draw(item) {
                 return LRESULT(1);
             }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
         WM_MENUCHAR => {
             if let Some(result) = menu_theme::mnemonic(HMENU(lparam.0 as *mut _), wparam.0 as u16) {
                 return result;
             }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
-        WM_HSCROLL => mutate(|app| {
-            if lparam.0 == app.toolbar.slider.0 as isize {
-                app.preview_opacity((wparam.0 & 0xffff) as u32);
+        chrome::INITIALIZE => browser::finish_begin(hwnd),
+        chrome::REQUEST => chrome::dispatch(hwnd),
+        manager::REQUEST => manager::dispatch_requests(),
+        chrome::PAGE_CLICKED => mutate(|app| app.dismiss_chrome()),
+        chrome::PAGE_FOCUSED => mutate(|app| {
+            if app.active_tab_id() == Some(wparam.0) && !app.chrome.has_focus() {
+                app.chrome.cancel_focus();
+                app.address_focus = false;
+                app.dismiss_chrome();
             }
         }),
-        MORE_MENU => more_menu(hwnd, wparam.0 == PROXY_MENU),
         BOOKMARK_MENU => library::bookmark_menu(hwnd),
         history::WRITE_FAILED => history::dispatch_failure(hwnd),
-        navigation_history::REQUEST => navigation_history::request(hwnd, wparam.0),
         navigation_history::READY => navigation_history::show(hwnd),
         basic_auth::PROMPT => basic_auth::dispatch(hwnd),
         userscripts::XHR_STEP => userscripts::dispatch_http(hwnd),
@@ -934,6 +888,9 @@ unsafe extern "system" fn window_proc(
         }
         SCRIPTS_CHANGED => mutate(|app| app.refresh_user_scripts()),
         WM_TIMER if instances::timer(hwnd, wparam.0) => {}
+        WM_TIMER if wparam.0 == window_settings::VISIBILITY_TIMER => {
+            mutate(|app| app.check_visibility_timeout());
+        }
         WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| {
             app.sync_preferences();
             manager::bookmarks_changed(&app.data_root);
@@ -962,16 +919,16 @@ unsafe extern "system" fn window_proc(
             },
             None,
         ),
-        TAB_MENU => browser::tab_menu(hwnd, wparam.0),
-        QUICK_FOCUS_CHANGED => mutate(|app| app.quick_focus_changed()),
         TAB_MODE_READY => mutate(|app| app.finish_mode(wparam.0, lparam.0)),
         TAB_PAGE_ZOOM => mutate(|app| app.refresh_zoom(wparam.0, lparam.0 != 0)),
         TAB_NATIVE_ZOOM => mutate(|app| app.native_zoom_changed(wparam.0)),
-        WM_COMMAND => {
-            if wparam.0 >> 16 == 0 {
-                mutate(|app| app.action(wparam.0 & 0xffff));
-            } else if wparam.0 & 0xffff == FIND_INPUT && wparam.0 >> 16 == EN_CHANGE as usize {
-                SetTimer(Some(hwnd), find::TIMER, 200, None);
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if let Some(action) = shortcut(wparam.0 as u32) {
+                if lparam.0 & (1 << 30) == 0 {
+                    mutate(|app| app.action(action));
+                }
+            } else {
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
             }
         }
         ACTION => mutate(|app| app.action(wparam.0)),
@@ -987,7 +944,7 @@ unsafe extern "system" fn window_proc(
             }
         }),
         TAB_DETAILS => mutate(|app| {
-            app.refresh_tab(wparam.0, false);
+            app.refresh_tab(wparam.0);
             instances::schedule(app.hwnd);
         }),
         TAB_POPUP => {
@@ -1013,7 +970,6 @@ unsafe extern "system" fn window_proc(
                 app.layout();
             }
         }),
-        WM_MOUSEWHEEL if browser::scroll_tabs_at_cursor(hwnd, wparam, lparam) => {}
         window_mouse::BEGIN => mutate(|app| app.begin_clean_drag(lparam)),
         WM_MOUSEMOVE if window_mouse::moving() => mutate(|app| app.move_clean_drag()),
         WM_LBUTTONUP | WM_CAPTURECHANGED if window_mouse::moving() => {
@@ -1028,45 +984,52 @@ unsafe extern "system" fn window_proc(
             let _ = KillTimer(Some(hwnd), browser_status::SLOW_TIMER);
             mutate(|app| app.layout());
         }
-        WM_SIZE => mutate(|app| {
-            app.shape();
-            app.layout();
-            app.remember_bounds();
-            instances::schedule(app.hwnd);
-        }),
-        WM_MOVE => mutate(|app| {
-            app.clear_link_status();
-            app.on_move();
-            app.remember_bounds();
-            instances::schedule(app.hwnd);
-        }),
+        WM_SIZE => {
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            mutate(|app| {
+                app.shape();
+                app.layout();
+                app.remember_bounds();
+                instances::schedule(app.hwnd);
+            });
+            return result;
+        }
+        WM_MOVE => {
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            mutate(|app| {
+                app.clear_link_status();
+                app.on_move();
+                app.layout();
+                app.remember_bounds();
+                instances::schedule(app.hwnd);
+            });
+            return result;
+        }
         WM_ACTIVATE if wparam.0 & 0xffff != WA_INACTIVE as usize => {
             mutate(|app| {
                 if let Some(id) = app.active_tab_id() {
                     let _ = PostMessageW(Some(hwnd), TAB_PAGE_ZOOM, WPARAM(id), LPARAM(1));
                 }
             });
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
         WM_DPICHANGED => {
-            let area = &*(lparam.0 as *const RECT);
-            let _ = MoveWindow(
-                hwnd,
-                area.left,
-                area.top,
-                area.right - area.left,
-                area.bottom - area.top,
-                true,
-            );
-            mutate(|app| app.layout());
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            mutate(|app| {
+                app.shape();
+                app.layout();
+            });
+            return result;
         }
         WM_GETMINMAXINFO => {
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
             let minmax = &mut *(lparam.0 as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             minmax.ptMinTrackSize = POINT {
-                x: MIN_WIDTH * dpi / 96,
-                y: MIN_HEIGHT * dpi / 96,
+                x: ui::physical(MIN_WIDTH, dpi),
+                y: ui::physical(MIN_HEIGHT, dpi),
             };
+            return result;
         }
         WM_CLOSE => mutate(|app| app.hide(false)),
         TRAY if lparam.0 as u32 == WM_LBUTTONUP => mutate(|app| app.action(TRAY_SHOW)),
@@ -1078,11 +1041,18 @@ unsafe extern "system" fn window_proc(
                 EXIT
             });
         }),
+        chrome::EXIT_WINDOW => {
+            manager::close_all();
+            mutate(|app| {
+                app.chrome.close_view();
+                let _ = app.chrome.window.destroy();
+            });
+        }
         WM_DESTROY => {
             mutate(|app| app.shutdown());
-            PostQuitMessage(0);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
-        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => return DefSubclassProc(hwnd, msg, wparam, lparam),
     }
     LRESULT(0)
 }
@@ -1091,79 +1061,16 @@ unsafe fn tray_menu(hwnd: HWND) {
     library::tray_menu(hwnd);
 }
 
-unsafe fn more_menu(hwnd: HWND, only_proxy: bool) {
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let anchor = APP.with(|state| {
-        let state = state.borrow();
-        let app = state.as_ref()?;
-        let toolbar = &app.toolbar;
-        let button = if only_proxy {
-            toolbar.proxy
-        } else {
-            toolbar.more
-        };
-        let place_above = only_proxy || !app.bottom_toolbar().is_empty();
-        if only_proxy {
-            append_proxy_menu(menu, app.preferences.proxy.enabled);
-        } else {
-            for ((_, command), (label, checked)) in preferences::TOOLBAR_ITEMS.into_iter().zip([
-                (w!("后退"), false),
-                (w!("前进"), false),
-                (w!("刷新"), false),
-                (w!("收藏夹"), false),
-                (w!("历史记录"), false),
-                (w!("置顶"), app.pinned),
-                (w!("缩放"), false),
-                (w!("窗口透明度"), false),
-                (w!("用默认浏览器打开"), false),
-                (w!("手机模式"), app.preferences.mobile),
-                (w!("暗色模式"), app.preferences.dark_theme),
-                (w!("代理"), false),
-                (w!("设置"), false),
-            ]) {
-                if app.bottom_toolbar().contains(&command) {
-                    continue;
-                }
-                if command == PROXY_MENU {
-                    if let Ok(child) = CreatePopupMenu() {
-                        append_proxy_menu(child, app.preferences.proxy.enabled);
-                        let label = if app.proxy_pending() {
-                            w!("代理（等待重启）")
-                        } else {
-                            label
-                        };
-                        if AppendMenuW(menu, MF_POPUP, child.0 as usize, label).is_err() {
-                            let _ = DestroyMenu(child);
-                        }
-                    }
-                } else {
-                    let _ = AppendMenuW(
-                        menu,
-                        MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
-                        command,
-                        label,
-                    );
-                }
-            }
-        }
-        Some((button, place_above))
+unsafe fn proxy_menu(hwnd: HWND, point: POINT, align: TRACK_POPUP_MENU_FLAGS) {
+    let enabled = APP.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|app| app.preferences.proxy.enabled)
     });
-    let Some((button, place_above)) = anchor else {
-        let _ = DestroyMenu(menu);
-        return;
-    };
-    let mut area = RECT::default();
-    if GetWindowRect(button, &mut area).is_err() {
-        let _ = DestroyMenu(menu);
-        return;
-    }
-    let y = if place_above { area.top } else { area.bottom };
-    let align = if place_above {
-        TPM_BOTTOMALIGN
-    } else {
-        TPM_TOPALIGN
-    };
-    let selection = library::pick_themed(hwnd, menu, POINT { x: area.left, y }, align);
+    let Ok(menu) = CreatePopupMenu() else { return };
+    append_proxy_menu(menu, enabled);
+    let selection = library::pick_themed(hwnd, menu, point, align);
     if selection != 0 {
         mutate(|app| app.action(selection));
     }
@@ -1181,14 +1088,6 @@ unsafe fn append_proxy_menu(menu: HMENU, enabled: bool) {
 }
 
 impl App {
-    fn bottom_toolbar(&self) -> Vec<usize> {
-        preferences::TOOLBAR_ITEMS
-            .iter()
-            .filter(|(name, _)| self.preferences.bottom_toolbar.iter().any(|id| id == name))
-            .map(|(_, command)| *command)
-            .collect()
-    }
-
     unsafe fn action(&mut self, action: usize) {
         match action {
             EXIT => {
@@ -1198,8 +1097,8 @@ impl App {
                         &Error::new(E_FAIL, format!("Unable to save session: {error}")),
                     );
                 }
-                self.shutdown();
-                let _ = DestroyWindow(self.hwnd);
+                // Native destruction sends WM_DESTROY synchronously.
+                let _ = PostMessageW(Some(self.hwnd), chrome::EXIT_WINDOW, WPARAM(0), LPARAM(0));
             }
             LOCK => self.toggle_lock(),
             FIND | FIND_PREVIOUS | FIND_NEXT | FIND_CLOSE => self.find_action(action),
@@ -1219,9 +1118,6 @@ impl App {
                 let _ = PostMessageW(Some(self.hwnd), OPEN_PANEL, WPARAM(action), LPARAM(0));
             }
             ADD_BOOKMARK => self.bookmark_current(),
-            PROXY_MENU => {
-                let _ = PostMessageW(Some(self.hwnd), MORE_MENU, WPARAM(PROXY_MENU), LPARAM(0));
-            }
             OPEN_EXTERNAL => {
                 if let Some(tab) = self.tabs.get(self.active) {
                     let url = tab.session_url();
@@ -1296,24 +1192,13 @@ impl App {
                         self.cancel_opacity_preview();
                     }
                     self.zoom_open = true;
-                    self.update_zoom_input();
                     self.layout();
-                    let _ = SetFocus(Some(self.toolbar.zoom_input));
-                    SendMessageW(
-                        self.toolbar.zoom_input,
-                        EM_SETSEL,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(-1)),
-                    );
+                    self.chrome.focus("zoom-input");
                 }
             }
             ZOOM_DOWN | ZOOM_UP => {
                 let step = if action == ZOOM_UP { 0.1 } else { -0.1 };
-                let current = if self.zoom_open {
-                    self.zoom_input_value().unwrap_or_else(|| self.page_zoom())
-                } else {
-                    self.page_zoom()
-                };
+                let current = self.page_zoom();
                 self.set_page_zoom(((current + step) * 100.0).round().clamp(30.0, 300.0) / 100.0);
             }
             ZOOM_RESET => self.set_page_zoom(self.preferences.default_zoom),
@@ -1328,14 +1213,19 @@ impl App {
                 }
             }
             HIDE => self.hide(false),
-            MORE => {
-                let _ = PostMessageW(Some(self.hwnd), MORE_MENU, WPARAM(0), LPARAM(0));
+            MORE if self.visible && !self.clean && !self.locked => {
+                let opening = !self.more_open;
+                self.dismiss_chrome();
+                if opening {
+                    self.more_open = true;
+                    self.layout();
+                    self.chrome.focus("more");
+                }
             }
             CLEAN => {
                 self.clean = !self.clean;
                 self.sync_mouse_hook();
-                self.cancel_opacity_preview();
-                self.zoom_open = false;
+                self.dismiss_chrome();
                 self.address_focus = false;
                 self.layout();
                 self.restore_focus();
@@ -1343,31 +1233,16 @@ impl App {
             PIN => {
                 self.pinned = !self.pinned;
                 self.sync_topmost();
+                self.layout();
             }
             OPACITY if self.visible && !self.clean && !self.locked => {
-                self.zoom_open = false;
-                if self.opacity_preview.is_some() {
-                    self.commit_opacity_preview();
-                    self.cancel_opacity_preview();
-                    self.layout();
-                } else {
+                let was_open = self.opacity_preview.is_some();
+                self.dismiss_chrome();
+                if !was_open {
                     self.opacity_preview = Some(OpacityPreview::new(self.opacity));
-                    SendMessageW(
-                        self.toolbar.slider,
-                        TBM_SETPOS,
-                        Some(WPARAM(1)),
-                        Some(LPARAM(self.opacity.into())),
-                    );
                     self.layout();
-                    let _ = SetFocus(Some(self.toolbar.slider));
+                    self.chrome.focus("opacity-slider");
                 }
-            }
-            END_PREVIEW if self.opacity_preview.is_some() => {
-                self.commit_opacity_preview();
-                self.cancel_opacity_preview();
-                self.layout();
-                let anchor = self.toolbar.quick_anchor(OPACITY, &self.bottom_toolbar());
-                let _ = SetFocus(Some(anchor));
             }
             _ => self.browser_action(action),
         }
@@ -1385,58 +1260,23 @@ impl App {
         Ok(())
     }
 
-    unsafe fn zoom_input_value(&self) -> Option<f64> {
-        let mut input = [0u16; 64];
-        let length = GetWindowTextW(self.toolbar.zoom_input, &mut input) as usize;
-        preferences::parse_zoom(&String::from_utf16_lossy(&input[..length]))
-    }
-
-    unsafe fn commit_zoom(&mut self) {
-        if let Some(factor) = self.zoom_input_value() {
-            self.set_page_zoom(factor);
-            self.close_zoom();
-        } else {
-            self.update_zoom_input();
-            SendMessageW(
-                self.toolbar.zoom_input,
-                EM_SETSEL,
-                Some(WPARAM(0)),
-                Some(LPARAM(-1)),
-            );
-        }
-    }
-
     unsafe fn close_zoom(&mut self) {
         self.zoom_open = false;
         self.layout();
         self.restore_focus();
     }
 
-    unsafe fn quick_focus_changed(&mut self) {
-        let action = if self.zoom_open {
-            ZOOM
-        } else if self.opacity_preview.is_some() {
-            OPACITY
-        } else {
-            return;
-        };
-        let anchor = self.toolbar.quick_anchor(action, &self.bottom_toolbar());
-        if self.toolbar.quick_panel_has_focus(anchor) {
-            return;
-        }
-        if self.zoom_open {
-            self.zoom_open = false;
-            if let Some(factor) = self
-                .zoom_input_value()
-                .filter(|factor| *factor != self.page_zoom())
-            {
-                self.set_page_zoom(factor);
-            }
-        } else {
+    unsafe fn dismiss_chrome(&mut self) {
+        let open = self.more_open || self.zoom_open || self.opacity_preview.is_some();
+        self.more_open = false;
+        self.zoom_open = false;
+        if self.opacity_preview.is_some() {
             self.commit_opacity_preview();
             self.cancel_opacity_preview();
         }
-        self.layout();
+        if open {
+            self.layout();
+        }
     }
 
     unsafe fn hide(&mut self, boss: bool) {
@@ -1448,42 +1288,54 @@ impl App {
     }
 
     unsafe fn hide_with_animation(&mut self, boss: bool, animate: bool) {
+        if !self.visible && animate {
+            return;
+        }
         basic_auth::cancel(self.hwnd);
         if self.visible {
-            self.address_focus = GetFocus() == self.toolbar.address;
+            self.address_focus = self.chrome.address_has_focus();
         }
         let _ = EndMenu();
         let _ = ReleaseCapture();
-        self.cancel_opacity_preview();
-        self.zoom_open = false;
-        self.visible = false;
-        self.sync_mouse_hook();
-        self.clear_link_status();
-        instances::schedule(self.hwnd);
         self.boss_hidden = boss && self.preferences.pause_on_boss;
         if self.boss_hidden {
             self.mute_tabs(true);
         }
-        if !animate || !self.show_animation(true) {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        self.visible = false;
+        self.sync_mouse_hook();
+        instances::schedule(self.hwnd);
+        if !animate || !self.begin_visibility_fade(0) {
+            self.finish_visibility_fade();
         }
-        self.layout();
+    }
+
+    unsafe fn finish_hide(&mut self) {
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
+        self.zoom_open = false;
+        self.more_open = false;
+        self.clear_link_status();
+        self.cancel_opacity_preview();
     }
 
     unsafe fn show(&mut self) {
-        let animate = !self.visible && !IsIconic(self.hwnd).as_bool();
+        let was_visible = self.visible;
         self.visible = true;
         self.sync_mouse_hook();
         instances::schedule(self.hwnd);
         self.boss_hidden = false;
+        if !was_visible && !self.begin_visibility_fade(u8::MAX) {
+            self.apply_opacity();
+        }
         self.layout();
-        if !animate || !self.show_animation(false) {
+        if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
             let _ = ShowWindow(
                 self.hwnd,
                 if self.locked {
                     SW_SHOWNOACTIVATE
-                } else {
+                } else if IsIconic(self.hwnd).as_bool() {
                     SW_RESTORE
+                } else {
+                    SW_SHOW
                 },
             );
         }
@@ -1495,13 +1347,15 @@ impl App {
     }
 
     unsafe fn toggle_lock(&mut self) {
+        if self.visibility_fade.is_some() {
+            self.finish_visibility_fade();
+        }
         self.locked = !self.locked;
         self.sync_mouse_hook();
         if self.locked {
             self.clear_link_status();
             let _ = EndMenu();
             let _ = ReleaseCapture();
-            self.tab_drag = None;
         }
         let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
         let mask = WS_EX_TRANSPARENT.0 as isize;
@@ -1513,14 +1367,9 @@ impl App {
         SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
         self.cancel_opacity_preview();
         self.zoom_open = false;
+        self.more_open = false;
         self.apply_opacity();
         self.layout();
-        let button = if self.locked {
-            w!("解除锁定")
-        } else {
-            w!("锁定窗口")
-        };
-        let _ = SetWindowTextW(self.toolbar.lock, button);
         self.sync_topmost();
     }
 
@@ -1539,18 +1388,19 @@ impl App {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        let _ = InvalidateRect(Some(self.toolbar.lock), None, false);
-        let _ = InvalidateRect(Some(self.toolbar.pin), None, false);
         let _ = InvalidateRect(Some(self.hwnd), None, true);
     }
 
     unsafe fn apply_opacity(&self) {
-        if let Err(error) = SetLayeredWindowAttributes(
-            self.hwnd,
-            COLORREF(0),
-            window_alpha(self.displayed_opacity()),
-            LWA_ALPHA,
-        ) {
+        let opacity = u16::from(window_alpha(self.displayed_opacity()));
+        let alpha = self.visibility_fade.as_ref().map_or(opacity, |fade| {
+            let blended = (opacity * u16::from(fade.level) + 127) / 255;
+            // Keep the WebViews painting while the first frame is effectively transparent.
+            blended.max(u16::from(opacity > 0))
+        });
+        if let Err(error) =
+            SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha as u8, LWA_ALPHA)
+        {
             show_error(self.hwnd, &error);
         }
     }
@@ -1585,6 +1435,7 @@ impl App {
     unsafe fn shutdown(&mut self) {
         self.mouse.stop();
         let _ = KillTimer(Some(self.hwnd), preferences::TIMER);
+        self.cancel_visibility_fade();
         self.reset_find();
         basic_auth::cancel(self.hwnd);
         instances::remove(self.hwnd, &self.data_root);
@@ -1719,7 +1570,10 @@ unsafe fn shortcut(key: u32) -> Option<usize> {
             if APP.with(|state| {
                 state.try_borrow().ok().is_some_and(|state| {
                     state.as_ref().is_some_and(|app| {
-                        app.find.open && !app.zoom_open && app.opacity_preview.is_none()
+                        app.find.open
+                            && !app.more_open
+                            && !app.zoom_open
+                            && app.opacity_preview.is_none()
                     })
                 })
             }) =>

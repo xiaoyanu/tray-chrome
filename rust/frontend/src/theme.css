@@ -1,0 +1,81 @@
+@import "tailwindcss" source("./");
+@import "tw-animate-css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: "Inter", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-popover: var(--card);
+  --color-popover-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--muted);
+  --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--border);
+  --color-ring: var(--primary);
+  --color-chrome: var(--chrome);
+  --color-tint: var(--tint);
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+}
+
+:root {
+  color-scheme: light;
+  --background: #f8f9fc;
+  --foreground: #202537;
+  --card: #fff;
+  --chrome: #f0f3f6;
+  --primary: #3658c6;
+  --primary-foreground: #fff;
+  --muted: #edf0f7;
+  --muted-foreground: #596376;
+  --accent: #e8edfb;
+  --accent-foreground: #293d83;
+  --border: #dce1ed;
+  --destructive: #b02d3c;
+  --tint: #e8edff;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #151a22;
+  --foreground: #edf0f9;
+  --card: #222936;
+  --chrome: #1b2029;
+  --primary: #a4b7ff;
+  --primary-foreground: #16224b;
+  --muted: #2b3343;
+  --muted-foreground: #aab5cb;
+  --accent: #303e60;
+  --accent-foreground: #cfdaff;
+  --border: #373f50;
+  --destructive: #ff9da7;
+  --tint: #202c53;
+}
+
+@layer base {
+  * { @apply border-border; }
+  html, body, #root { height: 100%; }
+  body { @apply overflow-hidden bg-background font-sans text-sm text-foreground antialiased; }
+  button:not(:disabled), select:not(:disabled) { cursor: pointer; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

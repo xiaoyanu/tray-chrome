@@ -3,7 +3,6 @@ use serde::Deserialize;
 use std::cell::Cell;
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 
-pub(super) const REQUEST: u32 = WM_APP + 23;
 pub(super) const READY: u32 = WM_APP + 24;
 const MAX_ENTRIES: usize = 100;
 
@@ -49,25 +48,25 @@ impl Entry {
 struct HistoryMenu {
     request_id: u64,
     tab: usize,
-    anchor: HWND,
+    point: POINT,
+    align: TRACK_POPUP_MENU_FLAGS,
     entries: Vec<Entry>,
 }
 
-pub(super) unsafe fn request(hwnd: HWND, direction: usize) {
+pub(super) unsafe fn request(
+    hwnd: HWND,
+    direction: usize,
+    point: POINT,
+    align: TRACK_POPUP_MENU_FLAGS,
+) {
     let request_id = REQUEST_ID.with(|value| {
         value.set(value.get().wrapping_add(1));
         value.get()
     });
-    let Some((tab, anchor, view)) = APP.with(|state| {
+    let Some((tab, view)) = APP.with(|state| {
         let state = state.try_borrow().ok()?;
         let app = state.as_ref().filter(|app| app.visible && !app.locked)?;
-        let anchor = match direction {
-            BACK => app.toolbar.back,
-            FORWARD => app.toolbar.forward,
-            _ => return None,
-        };
-        IsWindowVisible(anchor).as_bool().then_some(())?;
-        Some((app.active_tab_id()?, anchor, app.active_core()?))
+        Some((app.active_tab_id()?, app.active_core()?))
     }) else {
         return;
     };
@@ -99,7 +98,8 @@ pub(super) unsafe fn request(hwnd: HWND, direction: usize) {
                     *pending.borrow_mut() = Some(HistoryMenu {
                         request_id,
                         tab,
-                        anchor,
+                        point,
+                        align,
                         entries,
                     })
                 });
@@ -114,7 +114,8 @@ pub(super) unsafe fn show(hwnd: HWND) {
     let Some(HistoryMenu {
         request_id,
         tab,
-        anchor,
+        point,
+        align,
         entries,
     }) = MENU.with(|pending| pending.borrow_mut().take())
     else {
@@ -134,23 +135,11 @@ pub(super) unsafe fn show(hwnd: HWND) {
     }) {
         return;
     }
-    let mut bounds = RECT::default();
-    if !IsWindowVisible(anchor).as_bool() || GetWindowRect(anchor, &mut bounds).is_err() {
-        return;
-    }
     let Ok(menu) = CreatePopupMenu() else { return };
     for (index, entry) in entries.iter().enumerate() {
         let _ = AppendMenuW(menu, MF_STRING, index + 1, &entry.label());
     }
-    let command = library::pick(
-        hwnd,
-        menu,
-        POINT {
-            x: bounds.left,
-            y: bounds.bottom,
-        },
-        TPM_TOPALIGN,
-    );
+    let command = library::pick(hwnd, menu, point, align);
     let Some(entry) = command.checked_sub(1).and_then(|index| entries.get(index)) else {
         return;
     };

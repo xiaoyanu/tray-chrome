@@ -12,7 +12,7 @@ import time
 from urllib.request import urlopen
 
 from desktop_check import (
-    C, Fixture, W, collect_windows, element, find_main, native_text, send_message, set_text,
+    C, Fixture, W, collect_windows, find_main, send_message,
     signature, stop, text, visible, wait_for, window_pid, USER, class_name,
 )
 
@@ -91,9 +91,74 @@ def devtools(port):
         return []
 
 
+class ChromeUI:
+    def __init__(self, port, hwnd):
+        self.hwnd = hwnd
+        self.target = wait_for(lambda: next(
+            (target for target in devtools(port) if target.get("url") == "http://tauri.localhost/"), None
+        ), "Tauri toolbar")
+        wait_for(lambda: self.eval("document.documentElement.dataset.ready"), "Tauri toolbar ready")
+
+    def eval(self, code):
+        return eval_js(self.target, code)
+
+    def shown(self, selector):
+        return self.eval(f"document.querySelector({json.dumps(selector)})?.checkVisibility()")
+
+    def value(self, selector):
+        return self.eval(f"document.querySelector({json.dumps(selector)})?.value")
+
+    def fill(self, selector, value):
+        fill_control(self.target, selector, value)
+
+    def activate(self, selector):
+        return self.eval(f"""(() => {{
+            const node = document.querySelector({json.dumps(selector)});
+            if (!node?.checkVisibility() || node.disabled) return false;
+            node.click();
+            return true;
+        }})()""")
+
+    def navigate(self, value):
+        self.fill("#address", value)
+        self.eval("document.querySelector('#address-form').requestSubmit()")
+
+    def rect(self, selector):
+        from desktop_check import bounds
+
+        rect = self.eval(f"""(() => {{
+            const node = document.querySelector({json.dumps(selector)});
+            if (!node?.checkVisibility()) return null;
+            const r = node.getBoundingClientRect();
+            return [r.left, r.top, r.right, r.bottom].map(value => value * devicePixelRatio);
+        }})()""")
+        if rect is None:
+            return None
+        left, top, _, _ = bounds(self.hwnd)
+        return tuple(round(value) + (left if index % 2 == 0 else top)
+                     for index, value in enumerate(rect))
+
+    def point(self, selector):
+        left, top, right, bottom = wait_for(lambda: self.rect(selector), f"visible {selector}")
+        return (left + right) // 2, (top + bottom) // 2
+
+    def click(self, selector):
+        from desktop_check import click
+
+        click(self.point(selector))
+
+    def more(self, name):
+        if not self.shown("#menu"):
+            self.click("#more")
+        selector = f'#menu [data-action="{name}"]'
+        wait_for(lambda: self.shown(selector), f"menu action {name}")
+        self.eval(f"document.querySelector({json.dumps(selector)}).scrollIntoView({{block: 'nearest'}})")
+        self.click(selector)
+
+
 def panel(port, name):
     for target in devtools(port):
-        if target.get("url") != "https://library.traychrome.invalid/":
+        if target.get("url") != "http://tauri.localhost/manager.html":
             continue
         try:
             if eval_js(target, "document.documentElement.dataset.panel") == name:
@@ -109,7 +174,46 @@ def ask(target, op, args=None):
 
 def click_label(target, label):
     value = json.dumps(label)
-    assert eval_js(target, f"(() => {{const b=[...document.querySelectorAll('button')].find(b=>b.textContent==={value} && b.checkVisibility()); if(!b) return false; b.click(); return true}})()"), label
+    wait_for(lambda: eval_js(target, f"""(() => {{
+        const node = [...document.querySelectorAll('button, [role=menuitem]')]
+            .find(node => node.textContent === {value} && node.checkVisibility() && !node.disabled);
+        if (!node) return false;
+        if (node.getAttribute('aria-haspopup') === 'menu') {{
+            node.dispatchEvent(new PointerEvent('pointerdown', {{bubbles: true, button: 0, pointerType: 'mouse'}}));
+        }} else node.click();
+        return true;
+    }})()"""), "click " + label)
+
+
+def fill_control(target, selector, value):
+    eval_js(target, f"""(() => {{
+        const node = document.querySelector({json.dumps(selector)});
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set;
+        setter.call(node, {json.dumps(value)});
+        node.dispatchEvent(new Event(node.matches('select') ? 'change' : 'input', {{bubbles: true}}));
+    }})()""")
+
+
+def checked(target, selector):
+    return eval_js(target, f"document.querySelector({json.dumps(selector)})?.getAttribute('aria-checked') === 'true'")
+
+
+def set_checked(target, selector, value):
+    if checked(target, selector) != value:
+        eval_js(target, f"document.querySelector({json.dumps(selector)}).click()")
+
+
+def select_icon_file(pid, path):
+    from desktop_check import collect_windows, set_text, visible
+
+    find_item = signature(USER, "GetDlgItem", W.HWND, W.HWND, C.c_int)
+    dialog = wait_for(lambda: find_owned(pid, "打开"), "native file picker")
+    filename = wait_for(lambda: find_item(dialog, 1148), "file name control")
+    editor = wait_for(lambda: next((c for c in collect_windows(filename) if text(c, class_name) == "Edit"), None),
+                      "file name editor")
+    set_text(editor, str(path))
+    send_message(wait_for(lambda: find_item(dialog, 1), "open file button"), 0xF5, 0, 0)
+    wait_for(lambda: not visible(dialog), "file dialog closes")
 
 
 def current_rows(root):
@@ -170,8 +274,8 @@ def feature_check(exe, output):
         bookmarks = wait_for(lambda: panel(port, "bookmarks"), "bookmark manager WebView")
         wait_for(lambda: "Browser fixture" in eval_js(bookmarks, "document.getElementById('rows').innerText"), "bookmark rendered")
         click_label(bookmarks, "新建文件夹")
-        assert eval_js(bookmarks, "document.querySelector('dialog').open")
-        eval_js(bookmarks, "document.querySelector('dialog input').value='迁移目录'")
+        wait_for(lambda: eval_js(bookmarks, "document.querySelector('[role=dialog]')?.checkVisibility()"), "folder editor")
+        fill_control(bookmarks, "#bookmark-name", "迁移目录")
         click_label(bookmarks, "保存")
         wait_for(lambda: "迁移目录" in eval_js(bookmarks, "document.getElementById('rows').innerText"), "created folder rendered")
         bookmark_tree = ask(bookmarks, "list")
@@ -185,26 +289,23 @@ def feature_check(exe, output):
         wait_for(lambda: fixture.seen("ready", "bookmarked"), "bookmark opened in browser")
         check.append("bookmark save, manager tree/folder, HTML import/export, and current-tab navigation")
 
-        clock = element(hwnd, "历史记录")
-        assert clock and visible(clock)
-        send_message(clock, 0x00F5, 0, 0)
-        wait_for(lambda: find_owned(proc.pid, "历史记录"), "clock opened history")
+        ui = ChromeUI(port, hwnd)
+        assert ui.activate("#more")
+        wait_for(lambda: ui.activate('#menu [data-action="history"]'), "history button")
+        wait_for(lambda: find_owned(proc.pid, "历史记录"), "toolbar opened history")
         history = wait_for(lambda: panel(port, "history"), "history WebView")
         wait_for(lambda: "/bookmarked" in eval_js(history, "document.getElementById('rows').innerText"), "record rendered")
         capture(output, history, "history")
         click_label(history, "清空历史")
-        assert eval_js(history, "document.querySelector('dialog').open")
+        wait_for(lambda: eval_js(history, "document.querySelector('[role=dialog]')?.checkVisibility()"), "clear history dialog")
         click_label(history, "确认清空")
         wait_for(lambda: json.loads((root / "history.json").read_text(encoding="utf-8")) == [], "history clear")
-        check.append("successful website visits, bottom history button, confirmation and clearing")
+        check.append("successful website visits, history button, confirmation and clearing")
 
-        editor = next(child for child in collect_windows(hwnd)
-                      if visible(child) and text(child, class_name) == "Edit")
-        set_text(editor, fixture.url + "/migration.user.js")
-        send_message(hwnd, ACTION, 8, 0)
+        ui.navigate(fixture.url + "/migration.user.js")
         wait_for(lambda: find_owned(proc.pid, "设置"), "script install opens settings")
         scripts = wait_for(lambda: panel(port, "scripts"), "scripts settings WebView")
-        wait_for(lambda: eval_js(scripts, "document.querySelector('dialog h2')?.textContent") == "确认安装用户脚本", "script preview")
+        wait_for(lambda: eval_js(scripts, "document.querySelector('[role=dialog] h2')?.textContent") == "确认安装用户脚本", "script preview")
         click_label(scripts, "安装")
         wait_for(lambda: "TrayChrome migration check" in eval_js(scripts, "document.getElementById('rows').innerText"), "script saved")
         capture(output, scripts, "scripts")
@@ -229,8 +330,8 @@ def feature_check(exe, output):
         wait_for(lambda: eval_js(browser, "document.visibilityState") == "visible", "original tab active again")
         send_message(hwnd, ACTION, 26, 0)
         scripts = wait_for(lambda: panel(port, "scripts"), "scripts settings reopened")
-        wait_for(lambda: eval_js(scripts, "document.querySelector('#rows input[type=checkbox]') != null"), "script row ready")
-        eval_js(scripts, "document.querySelector('#rows input[type=checkbox]').click()")
+        wait_for(lambda: eval_js(scripts, "document.querySelector('#rows [role=switch]') != null"), "script row ready")
+        set_checked(scripts, "#rows [role=switch]", False)
         wait_for(lambda: ask(scripts, "list")[0]["enabled"] is False, "disabled script persisted")
         send_message(hwnd, ACTION, 11, 0)
         wait_for(lambda: fixture.seen("ready", "bookmarked", 3), "disabled script page reloaded")
@@ -250,7 +351,7 @@ def feature_check(exe, output):
         assert ask(groups, "get", {"id": copied["id"]})[0]["url"] == url
         click_label(groups, "刷新")
         wait_for(lambda: eval_js(groups, f"[...document.querySelector('select').options].some(o=>o.value==={json.dumps(group['id'])})"), "App group listed")
-        eval_js(groups, f"(() => {{const s=document.querySelector('select'); s.value={json.dumps(group['id'])}; s.dispatchEvent(new Event('change'))}})()")
+        fill_control(groups, "#app-group", group["id"])
         wait_for(lambda: "/app-two" in eval_js(groups, "document.getElementById('rows').innerText"), "group row rendered")
         capture(output, groups, "app-groups")
         click_label(groups, "加载组")

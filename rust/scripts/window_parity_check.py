@@ -1,6 +1,7 @@
 """Exercise native history and bookmark menus and settings shared by running instances."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,14 @@ import tempfile
 import time
 
 from desktop_check import (
-    C, W, USER, Fixture, bounds, center, class_name, click, collect_windows, element,
+    C, W, USER, Fixture, bounds, center, class_name, click, collect_windows,
     find_main, foreground, get_cursor, layer, lift, native_text, press, rgb, send_message, set_cursor, signature, stop,
     set_text, text, visible, wait_for, window_pid,
 )
-from library_check import ACTION, ask, click_label, current_rows, devtools, eval_js, find_owned, panel
+from library_check import (
+    ACTION, ChromeUI, ask, cdp, checked, click_label, current_rows, devtools, eval_js,
+    fill_control, find_owned, panel, select_icon_file, set_checked,
+)
 from parity_check import check_shortcut_icon, png_image
 
 MAIN_CLASS = "TrayChromeRustPrototype"
@@ -48,15 +52,6 @@ def open_menus(pid):
 
 def active_menu(pid):
     return next(open_menus(pid), None)
-
-
-def visible_tooltip(pid):
-    for popup in collect_windows():
-        owner = W.DWORD()
-        window_pid(popup, C.byref(owner))
-        if owner.value == pid and visible(popup) and text(popup, class_name) == "tooltips_class32":
-            return popup
-    return None
 
 
 def labels(menu):
@@ -103,8 +98,10 @@ def activate(hwnd):
     foreground(hwnd)
     if get_foreground() != hwnd:
         lift(hwnd, -1)
-        left, top, _, _ = bounds(hwnd)
-        click((left + 20, top + 20))
+        send_message(hwnd, ACTION, 30, 0)  # Show and focus through TrayChrome.
+    if get_foreground() != hwnd:
+        left, _, right, bottom = bounds(hwnd)
+        click(((left + right) // 2, bottom - 27))
     wait_for(lambda: get_foreground() == hwnd, "activate TrayChrome window", 4)
 
 
@@ -116,15 +113,6 @@ def dismiss_dialog(dialog, answer=None):
 
     send_message(wait_for(button, "confirmation button", 4), 0xF5, 0, 0)  # BM_CLICK
     wait_for(lambda: not visible(dialog), "confirmation closes", 4)
-
-
-def select_icon_file(pid, path):
-    dialog = wait_for(lambda: find_owned(pid, "打开"), "native file picker")
-    filename = wait_for(lambda: find_item(dialog, 1148), "file name control")
-    editor = wait_for(lambda: next((c for c in collect_windows(filename) if text(c, class_name) == "Edit"), None),
-                      "file name editor")
-    set_text(editor, str(path))
-    dismiss_dialog(dialog, 1)
 
 
 def opacity_is(hwnd, percent):
@@ -144,12 +132,11 @@ def check_tray_and_more(pid, hwnd, port, base):
     folder = ask(manager, "add", {"name": "Theme & folder"})
     ask(manager, "add", {"parent": folder["id"], "name": "Tray & bookmark", "url": base + "/menu"})
     send_message(wait_for(lambda: find_owned(pid, "书签管理器"), "bookmarks window"), 0x0010, 0, 0)
-    more = find_item(hwnd, 18)
-    proxy = find_item(hwnd, 50)
+    ui = ChromeUI(port, hwnd)
 
     def open_tray():
         activate(hwnd)
-        assert set_cursor(*center(more))
+        assert set_cursor(*ui.point("#more"))
         post_message(hwnd, 0x8001, 0, 0x0205)  # Tray callback / WM_RBUTTONUP
         return wait_for(lambda: active_menu(pid), "tray menu")
 
@@ -172,33 +159,17 @@ def check_tray_and_more(pid, hwnd, port, base):
         press(0x1B)
         close_menu()
         activate(hwnd)
-        click(center(more))
-        menu = wait_for(lambda: active_menu(pid), "more menu")
-        check_menu_theme(menu, dark)
-        item = labels(menu[1]).index("暗色模式")
-        assert bool(get_menu_state(menu[1], item, 0x0400) & 0x8) == dark
-        if dark:
-            rect = W.RECT()
-            assert get_menu_rect(None, menu[1], item, C.byref(rect))
-            assert any(min(rgb((x, y))) > 160 for x in range(rect.left + 5, rect.left + 22)
-                       for y in range(rect.top + 2, rect.bottom - 2)), "dark checked row draws its check mark"
-        close_menu()
-        click(center(proxy))
-        check_menu_theme(wait_for(lambda: active_menu(pid), "bottom proxy menu"), dark)
+        ui.click("#more")
+        wait_for(lambda: ui.shown("#menu"), "more menu")
+        assert ui.eval("document.querySelector('[data-action=theme]').getAttribute('aria-pressed')") == str(dark).lower()
+        ui.more("proxy")
+        check_menu_theme(wait_for(lambda: active_menu(pid), "proxy menu"), dark)
         close_menu()
 
     open_tray()
     press(0x53)  # S, Settings mnemonic
     settings = wait_for(lambda: panel(port, "scripts"), "dark tray mnemonic opens Settings")
-    ask(settings, "settings_save", {"appearance": {"toolbar": ["back"]}})
     send_message(wait_for(lambda: find_owned(pid, "设置"), "settings window"), 0x0010, 0, 0)
-    activate(hwnd)
-    click(center(more))
-    menu = wait_for(lambda: active_menu(pid), "more menu with nested proxy")
-    proxy_menu = submenu(menu, "代理", "启用代理")
-    check_menu_theme(proxy_menu, True)
-    press(0x1B)
-    close_menu()
 
     def bookmark_submenu():
         tray = open_tray()
@@ -242,21 +213,22 @@ def check_config_button(bookmarks, root):
 
 def check_drafts(settings, root, proc, hwnd, port):
     click_label(settings, "外观设置")
-    wait_for(lambda: eval_js(settings, "$('toolbar-back').checked"), "appearance controls loaded")
-    eval_js(settings, "$('dark-theme').checked = true; $('corner-radius').value = '17'")
+    wait_for(lambda: checked(settings, "#toolbar-bookmarks"), "appearance controls loaded")
+    set_checked(settings, "#dark-theme", True)
+    fill_control(settings, "#corner-radius", "17")
     click_label(settings, "浏览器设置")
-    wait_for(lambda: eval_js(settings, "$('default-zoom').value"), "browser controls loaded")
-    eval_js(settings, "$('default-zoom').value = '125'")
+    wait_for(lambda: eval_js(settings, "document.getElementById('default-zoom')?.value"), "browser controls loaded")
+    fill_control(settings, "#default-zoom", "125")
     click_label(settings, "外观设置")
-    wait_for(lambda: eval_js(settings, "$('dark-theme').checked && $('corner-radius').value === '17'"),
+    wait_for(lambda: checked(settings, "#dark-theme") and eval_js(settings, "document.getElementById('corner-radius')?.value") == "17",
              "appearance draft survives a tab switch", 3)
     click_label(settings, "快捷键")
-    wait_for(lambda: eval_js(settings, "$('boss-hotkey').value"), "hotkey controls loaded")
+    wait_for(lambda: eval_js(settings, "document.getElementById('boss-hotkey')?.value"), "hotkey controls loaded")
     assert register_hotkey(None, 3, 0x0007, 0x7A), "reserve Ctrl+Alt+Shift+F11"
     try:
-        eval_js(settings, "$('boss-hotkey').value = 'Ctrl+Alt+Shift+F11'")
+        fill_control(settings, "#boss-hotkey", "Ctrl+Alt+Shift+F11")
         click_label(settings, "应用")
-        wait_for(lambda: eval_js(settings, "$('settings-status')?.textContent.includes('快捷键已被占用')"),
+        wait_for(lambda: eval_js(settings, "document.getElementById('settings-status')?.textContent.includes('快捷键已被占用')"),
                  "batch apply reports a conflicting shortcut")
         stored = json.loads((root / "browser-settings.json").read_text(encoding="utf-8"))
         assert not stored.get("dark_theme") and stored.get("default_zoom", 0.8) == 0.8, stored
@@ -267,14 +239,14 @@ def check_drafts(settings, root, proc, hwnd, port):
              "one apply saves drafts from multiple tabs")
     assert ask(settings, "hotkeys_get")["actualBoss"] == "Ctrl+Alt+Shift+F11"
     click_label(settings, "外观设置")
-    eval_js(settings, "$('corner-radius').value = '21'")
+    fill_control(settings, "#corner-radius", "21")
     click_label(settings, "保存并关闭")
     wait_for(lambda: not find_owned(proc.pid, "设置"), "save and close dismisses settings")
     send_message(hwnd, ACTION, 26, 0)
     settings = wait_for(lambda: panel(port, "scripts"), "settings reopened")
     click_label(settings, "外观设置")
-    wait_for(lambda: eval_js(settings, "$('corner-radius').value === '21'"), "reopen reads the saved change")
-    eval_js(settings, "$('corner-radius').value = '22'")
+    wait_for(lambda: eval_js(settings, "document.getElementById('corner-radius')?.value === '21'"), "reopen reads the saved change")
+    fill_control(settings, "#corner-radius", "22")
     click_label(settings, "关闭")
     wait_for(lambda: not find_owned(proc.pid, "设置"), "close dismisses settings")
     stored = json.loads((root / "browser-settings.json").read_text(encoding="utf-8"))
@@ -296,6 +268,8 @@ def check(exe, only):
                 prefs.update(opacity=100, bottom_toolbar=["zoom", "opacity"])
             if only == "menus":
                 prefs.update(opacity=100, bottom_toolbar=["proxy"])
+            if only == "visibility":
+                prefs.update(opacity=60)
             (root / "browser-settings.json").write_text(json.dumps(prefs), encoding="utf-8")
             (root / "session.json").write_text(json.dumps({"opacity": 73, "tabs": [base + "/first"]}), encoding="utf-8")
 
@@ -318,11 +292,38 @@ def check(exe, only):
                 target = wait_for(lambda: page(port, path), f"navigate to {path}")
                 eval_js(target, f"document.title = {json.dumps(title or path)}")
 
-            proc, hwnd, port = launch()
+            boss = ("--instance-hotkey", "Ctrl+Alt+Shift+F9") if only == "visibility" else ()
+            proc, hwnd, port = launch(*boss)
             wait_for(lambda: page(port, "/first"), "initial page")
             eval_js(page(port, "/first"), "document.title = '/first'")
+            ui = ChromeUI(port, hwnd)
             if only == "menus":
                 check_tray_and_more(proc.pid, hwnd, port, base)
+
+            if only == "visibility":
+                # Observe the native hide before the main thread has finished its WebView2 updates.
+                def restore(message, wparam, lparam):
+                    deadline = time.monotonic() + 3
+                    while visible(hwnd):
+                        assert time.monotonic() < deadline, "0% did not hide the window"
+                        time.sleep(0.001)
+                    send_message(hwnd, message, wparam, lparam)
+
+                commands = (
+                    (ACTION, 30, 0),  # Show instance
+                    (0x0312, 0x1778, 0),  # WM_HOTKEY, Ctrl+Alt+Shift+F9
+                    (0x8001, 1, 0x0202),  # Tray left-button release
+                )
+                with ThreadPoolExecutor(max_workers=1) as input_thread:
+                    for attempt in range(12):
+                        send_message(hwnd, ACTION, 4, 0)
+                        wait_for(lambda: ui.shown("#opacity-slider"), "opacity slider opens")
+                        pending = input_thread.submit(restore, *commands[attempt % len(commands)])
+                        ui.eval("document.getElementById('opacity-slider').dispatchEvent(new KeyboardEvent('keydown', {key:'Home', bubbles:true}))")
+                        pending.result(timeout=5)
+                        wait_for(lambda: visible(hwnd) and opacity_is(hwnd, 60),
+                                 f"restore saved opacity after 0% (attempt {attempt + 1})", 3)
+                print("Visibility: 12 immediate restores via instance action, boss key, and tray callback", flush=True)
 
             if only == "history-write":
                 history = root / "history.json"
@@ -345,68 +346,45 @@ def check(exe, only):
                 target = page(port, "/first")
                 wait_for(lambda: fixture.seen("loaded", "first"), "page has settled")
                 activate(hwnd)
-                zoom = find_item(hwnd, 32)
-                opacity = find_item(hwnd, 4)
-
                 def viewport():
                     return eval_js(target, "[window.innerWidth, window.innerHeight]")
 
-                def control(caption):
-                    return next((child for child in collect_windows(hwnd)
-                                 if visible(child) and text(child, class_name) == caption), None)
-
-                def zoom_edit():
-                    return next((child for child in collect_windows(hwnd)
-                                 if visible(child) and text(child, class_name) == "Edit" and child != find_item(hwnd, 7)), None)
-
-                def check_overlay(getter, anchor, above):
-                    popup = wait_for(getter, "quick control is visible")
-                    x, y = center(popup)
-                    assert window_from_point(W.POINT(x, y)) == popup, "quick control must be above the WebView"
-                    if above:
-                        assert bounds(popup)[3] <= bounds(anchor)[1]
-                    else:
-                        assert bounds(popup)[1] >= bounds(anchor)[3]
-                    return popup
+                def check_overlay(selector, above):
+                    popup = wait_for(lambda: ui.rect(selector), "quick control is visible")
+                    point = ui.point(selector)
+                    container = next(child for child in collect_windows(hwnd) if text(child, class_name) == "WRY_WEBVIEW")
+                    hit = window_from_point(W.POINT(*point))
+                    assert hit == container or (hit and hit in collect_windows(container)), "quick control must be above the WebView"
+                    nav = ui.rect("#navigation")
+                    assert popup[3] <= nav[1] if above else popup[1] >= nav[3]
 
                 before = viewport()
-                set_cursor(*center(zoom))
-                tip = wait_for(lambda: visible_tooltip(proc.pid), "zoom button hover")
-                assert "80%" in native_text(tip)
-                click(center(zoom))
-                editor = check_overlay(zoom_edit, zoom, above=True)
-                assert viewport() == before, "opening zoom must preserve webpage dimensions"
-                press(0x1B)
-                wait_for(lambda: not visible(editor), "Escape dismisses zoom")
-                click(center(opacity))
-                slider = check_overlay(lambda: control("msctls_trackbar32"), opacity, above=True)
-                assert viewport() == before, "opening opacity must preserve webpage dimensions"
+                for action, selector in (("zoom", "#zoom-input"), ("opacity", "#opacity-slider")):
+                    ui.more(action)
+                    check_overlay(selector, above=True)
+                    assert viewport() == before, f"{action} keeps the viewport"
+                    press(0x1B)
+                    wait_for(lambda: not ui.shown(selector), "Escape dismisses quick control")
+                ui.more("opacity")
+                wait_for(lambda: ui.shown("#opacity-slider"), "opacity reopened")
                 x, y, _, _ = bounds(hwnd)
                 click((x + 25, y + 145))
-                wait_for(lambda: not visible(slider), "clicking the WebView dismisses opacity")
-                send_message(hwnd, ACTION, 26, 0)
-                settings = wait_for(lambda: panel(port, "scripts"), "appearance settings")
-                ask(settings, "settings_save", {"appearance": {"toolbar": []}})
-                settings_hwnd = wait_for(lambda: find_owned(proc.pid, "设置"), "native settings window")
-                send_message(settings_hwnd, 0x0010, 0, 0)
-                more = find_item(hwnd, 18)
-                activate(hwnd)
+                wait_for(lambda: not ui.shown("#opacity-slider"), "clicking the WebView dismisses opacity")
+                ui.more("address_position")
+                wait_for(lambda: ui.eval("!!document.querySelector('[data-dock=top]')"), "toolbar at top")
                 before = viewport()
-                for label, getter in (("缩放", zoom_edit), ("窗口透明度", lambda: control("msctls_trackbar32"))):
-                    click(center(more))
-                    menu = wait_for(lambda: active_menu(proc.pid), "top more menu")
-                    click(highlight_item(menu, labels(menu[1]).index(label)))
-                    popup = check_overlay(getter, more, above=False)
-                    assert viewport() == before, f"{label} keeps the viewport from the top menu"
+                for action, selector in (("zoom", "#zoom-input"), ("opacity", "#opacity-slider")):
+                    ui.more(action)
+                    check_overlay(selector, above=False)
+                    assert viewport() == before, f"{action} keeps the viewport from the top"
                     press(0x1B)
-                    wait_for(lambda: not visible(popup), f"{label} closes")
+                    wait_for(lambda: not ui.shown(selector), f"{action} closes")
                 print("Quick controls: bottom and top placement, actual pointer hit testing, dismissal, and unchanged viewport", flush=True)
 
             if only == "reopen":
                 send_message(hwnd, ACTION, 5, 0)
-                address = find_item(hwnd, 7)
-                set_text(address, base + "/reopen")
-                send_message(hwnd, ACTION, 8, 0)
+                wait_for(lambda: ui.value("#address") == "", "new tab selected")
+                ui.navigate(base + "/reopen")
                 wait_for(lambda: fixture.seen("loaded", "reopen"), "tab is navigated before closing")
                 send_message(hwnd, ACTION, 6, 0)
                 wait_for(lambda: not page(port, "/reopen"), "initial tab closes")
@@ -423,17 +401,17 @@ def check(exe, only):
                     return None
 
                 dialog = wait_for(initialization_error, "both initialization attempts fail")
-                dismiss_dialog(dialog, 1)
+                dismiss_dialog(dialog)
                 assert not page(port, "/reopen"), "failed controller is disposed"
                 failure.write_text("retry\n" + base + "/reopen", encoding="utf-8")
                 post_message(hwnd, ACTION, 15, 0)
                 post_message(hwnd, ACTION, 15, 0)
                 wait_for(lambda: fixture.seen("loaded", "reopen", 2),
                          "the same closed tab is available after failure and recovers after retry")
-                assert len(devtools(port)) == 2, "repeat during initialization opens one tab"
+                assert len([view for view in devtools(port) if view["url"] != "http://tauri.localhost/"]) == 2, "repeat during initialization opens one tab"
                 send_message(hwnd, ACTION, 15, 0)
                 time.sleep(0.25)
-                assert len(devtools(port)) == 2, "successful restoration consumes the record"
+                assert len([view for view in devtools(port) if view["url"] != "http://tauri.localhost/"]) == 2, "successful restoration consumes the record"
                 print("Reopen: controller retry, final failure, repeated key and successful restoration", flush=True)
 
             if only in ("all", "history"):
@@ -441,22 +419,22 @@ def check(exe, only):
                 navigate(port, "/second", "/first", "Same URL & new entry")
                 navigate(port, "/first", "/third")
                 activate(hwnd)
-                right_click(center(element(hwnd, "后退")))
+                right_click(ui.point("#back"))
                 menu = wait_for(lambda: active_menu(proc.pid), "right-click Back opens native history", 4)
                 assert labels(menu[1]) == ["Same URL && new entry", "/second", "/first"]
                 click(highlight_item(menu, 2))
                 wait_for(lambda: page(port, "/first"), "jump past a duplicate URL")
-                right_click(center(element(hwnd, "前进")))
+                right_click(ui.point("#forward"))
                 menu = wait_for(lambda: active_menu(proc.pid), "right-click Forward opens native history", 4)
                 assert labels(menu[1]) == ["/second", "Same URL && new entry", "/third"]
                 click(highlight_item(menu, 2))
                 wait_for(lambda: page(port, "/third"), "multi-step forward preserves history")
-                right_click(center(element(hwnd, "前进")))
+                right_click(ui.point("#forward"))
                 time.sleep(0.25)
                 assert not active_menu(proc.pid), "no forward menu at the end of history"
                 send_message(hwnd, ACTION, 5, 0)  # new tab, with no back stack
-                wait_for(lambda: len(devtools(port)) == 2, "new tab WebView")
-                right_click(center(element(hwnd, "后退")))
+                wait_for(lambda: len([view for view in devtools(port) if view["url"] != "http://tauri.localhost/"]) == 2, "new tab WebView")
+                right_click(ui.point("#back"))
                 time.sleep(0.25)
                 assert not active_menu(proc.pid), "history must be scoped to the current tab"
                 send_message(hwnd, ACTION, 6, 0)
@@ -465,20 +443,15 @@ def check(exe, only):
             if only == "tabs":
                 long_title = "Complete tab title & " + "long title text " * 5 + "end"
                 send_message(hwnd, ACTION, 5, 0)
-                wait_for(lambda: len(devtools(port)) == 2, "second tab opened")
+                wait_for(lambda: len([view for view in devtools(port) if view["url"] != "http://tauri.localhost/"]) == 2, "second tab opened")
                 eval_js(page(port, "/first"), f"document.title = {json.dumps(long_title)}")
-                button = wait_for(lambda: (tab := element(hwnd, long_title[:54])) and visible(tab) and tab,
-                                  "updated tab title on the strip")
+                selector = ".tab:has(.tab-title)"
+                wait_for(lambda: ui.eval(f"[...document.querySelectorAll({json.dumps(selector)})].some(e => e.title === {json.dumps(long_title + chr(10) + base + '/first')})"),
+                         "updated tab title includes the full URL")
+                tab_id = ui.eval(f"[...document.querySelectorAll('.tab')].find(tab => tab.querySelector('.tab-title').textContent === {json.dumps(long_title)}).dataset.tab")
                 activate(hwnd)
-                x, y = center(button)
-                assert set_cursor(x - 2, y)
-                time.sleep(0.1)
-                assert set_cursor(x, y)
-                assert window_from_point(W.POINT(x, y)) == button, "cursor reached the tab button"
-                tip = wait_for(lambda: visible_tooltip(proc.pid), "hover opens native tab tooltip")
-                assert native_text(tip) == long_title + "\r\n" + base + "/first"
                 send_message(hwnd, ACTION, 40, 0)
-                right_click(center(button))
+                right_click(ui.point(f'[data-tab="{tab_id}"] .tab-select'))
                 tab_menu = wait_for(lambda: active_menu(proc.pid), "native tab right-click menu")
                 _, y = item_point(tab_menu, 0)
                 assert max(rgb((bounds(tab_menu[0])[0] + 8, y))) < 105
@@ -486,7 +459,7 @@ def check(exe, only):
                 wait_for(lambda: not active_menu(proc.pid), "dark tab menu closes")
                 send_message(hwnd, ACTION, 40, 0)
                 send_message(hwnd, ACTION, 6, 0)
-                print("Tabs: actual hover shows untruncated title and URL, with a dark native context menu", flush=True)
+                print("Tabs: title tooltip contains untruncated title and URL, with a dark native context menu", flush=True)
 
             if only in ("all", "bookmarks"):
                 send_message(hwnd, ACTION, 27, 0)
@@ -504,9 +477,10 @@ def check(exe, only):
                                 "bookmark right-click Edit", 4)
                 click(highlight_item(edit, 0))
                 bookmarks = wait_for(lambda: panel(port, "bookmarks"), "quick edit opens a fresh manager")
-                wait_for(lambda: eval_js(bookmarks, "document.querySelector('#dialog').open"), "editor prefilled")
-                eval_js(bookmarks, "document.querySelector('#edit input').value='Renamed bookmark'; saveEditor()")
-                wait_for(lambda: not eval_js(bookmarks, "document.querySelector('#dialog').open"), "bookmark saved")
+                wait_for(lambda: eval_js(bookmarks, "document.querySelector('[role=dialog]')?.checkVisibility()"), "editor prefilled")
+                fill_control(bookmarks, "#bookmark-name", "Renamed bookmark")
+                click_label(bookmarks, "保存")
+                wait_for(lambda: not eval_js(bookmarks, "document.querySelector('[role=dialog]')?.checkVisibility()"), "bookmark saved")
                 assert ask(bookmarks, "list")[0]["id"] == saved["id"]
                 assert ask(bookmarks, "list")[0]["name"] == "Renamed bookmark"
 
@@ -525,10 +499,10 @@ def check(exe, only):
                 folder = ask(bookmarks, "add", {"name": "Folder"})
                 ask(bookmarks, "add", {"name": "Inside", "url": base + "/inside", "parent": folder["id"]})
                 click_label(bookmarks, "刷新")
-                wait_for(lambda: eval_js(bookmarks, "!!document.querySelector('details')"), "refresh reads disk")
-                eval_js(bookmarks, "document.querySelector('details summary').click()")
+                wait_for(lambda: eval_js(bookmarks, "!!document.querySelector('#rows [aria-expanded=false]')"), "refresh reads disk")
+                eval_js(bookmarks, "document.querySelector('#rows [aria-expanded=false]').click()")
                 click_label(bookmarks, "刷新")
-                wait_for(lambda: eval_js(bookmarks, "document.querySelector('details[open] summary.selected')?.textContent === 'Folder'"),
+                wait_for(lambda: eval_js(bookmarks, "document.querySelector('#rows [data-selected=true] [aria-expanded=true]')?.textContent === 'Folder'"),
                          "refresh preserves tree and selection")
                 check_config_button(bookmarks, root)
                 activate(hwnd)
@@ -552,7 +526,7 @@ def check(exe, only):
                 wait_for(lambda: page(port, "/inside") and not page(port, "/first"), "bookmark opens in the current tab")
                 navigate(port, "/inside", "/quick-bookmark", "Quick bookmark fixture")
                 send_message(hwnd, ACTION, 29, 0)
-                wait_for(lambda: "Quick bookmark fixture" in eval_js(bookmarks, "$('rows').innerText"),
+                wait_for(lambda: "Quick bookmark fixture" in eval_js(bookmarks, "document.getElementById('rows').innerText"),
                          "quick bookmark refreshes an already-open manager", 5)
                 assert post_message(hwnd, ACTION, 29, 0)
                 duplicate = wait_for(lambda: find_owned(proc.pid, "提示"), "duplicate bookmark prompt", 4)
@@ -581,7 +555,7 @@ def check(exe, only):
                 click(highlight_item(dark_folder, 0))
                 wait_for(lambda: fixture.seen("loaded", "inside", previous_loads + 1), "mouse opens a nested dark bookmark")
                 activate(hwnd)
-                click(center(element(hwnd, "收藏夹")))
+                ui.more("bookmarks")
                 dark = wait_for(lambda: active_menu(proc.pid), "dark menu reopens for keyboard selection")
                 for index, label in enumerate(labels(dark[1])):
                     if label:
@@ -597,40 +571,41 @@ def check(exe, only):
                 groups = wait_for(lambda: panel(port, "groups"), "App group manager")
                 manager = wait_for(lambda: find_owned(proc.pid, "App 组管理"), "App group window")
                 wait_for(lambda: eval_js(groups, f"!!document.querySelector('[data-key=\"{proc.pid}\"]')"), "local instance")
-                assert eval_js(groups, "!!document.querySelector('#rows img')"), "App row has an icon preview"
+                wait_for(lambda: eval_js(groups, "!!document.querySelector('#rows img')"), "App row has an icon preview")
                 peer, other, other_port = launch("--hidden", "--url", base + "/group-peer",
                                                 "--instance-hotkey", "Ctrl+Alt+Shift+F12", shown=False)
                 wait_for(lambda: page(other_port, "/group-peer"), "hidden peer loaded")
                 wait_for(lambda: any(row["pid"] == peer.pid for row in current_rows(root)), "peer snapshot")
-                send_message(manager, 0x0006, 0, 0)  # WM_ACTIVATE / WA_INACTIVE
-                send_message(manager, 0x0006, 1, 0)  # WM_ACTIVATE / WA_ACTIVE
+                activate(hwnd)
+                send_message(hwnd, ACTION, 28, 0)  # Reactivate the existing group manager.
                 wait_for(lambda: eval_js(groups, f"!!document.querySelector('[data-key=\"{peer.pid}\"]')"),
                          "live view refreshes on activation")
-                eval_js(groups, f"document.querySelector('[data-key=\"{peer.pid}\"]').dispatchEvent(new MouseEvent('dblclick'))")
-                wait_for(lambda: eval_js(groups, "$('dialog').open"), "remote editor")
+                eval_js(groups, f"document.querySelector('[data-key=\"{peer.pid}\"]').dispatchEvent(new MouseEvent('dblclick', {{bubbles:true}}))")
+                dialog_open = lambda: eval_js(groups, "document.querySelector('[role=dialog]')?.checkVisibility()")
+                wait_for(dialog_open, "remote editor")
                 urls = [base + "/group-updated", base + "/group-extra-tab"]
-                eval_js(groups, f"$('edit').querySelector('textarea').value = {json.dumps(chr(10).join(urls))}")
+                fill_control(groups, "#group-entry-urls", "\n".join(urls))
                 assert register_hotkey(None, 3, 0x0007, 0x7A), "reserve Ctrl+Alt+Shift+F11"
                 try:
-                    eval_js(groups, """document.querySelector('#edit input[aria-label="快捷键"]').value='Ctrl+Alt+Shift+F11'""")
+                    fill_control(groups, "#group-entry-hotkey", "Ctrl+Alt+Shift+F11")
                     click_label(groups, "应用")
-                    wait_for(lambda: eval_js(groups, "$('dialog-error')?.textContent.includes('快捷键已被占用')"),
+                    wait_for(lambda: eval_js(groups, "document.getElementById('dialog-error')?.textContent.includes('快捷键已被占用')"),
                              "remote conflict stays in the originating dialog", 5)
-                    assert eval_js(groups, "$('dialog').open") and not find_owned(peer.pid, "错误")
+                    assert dialog_open() and not find_owned(peer.pid, "错误")
                     assert page(other_port, "/group-peer"), "conflicting edit keeps the original tab"
                 finally:
                     unregister_hotkey(None, 3)
                 click_label(groups, "应用")
-                wait_for(lambda: eval_js(groups, "!$('dialog').open"), "remote retry acknowledged")
+                wait_for(lambda: not dialog_open(), "remote retry acknowledged")
                 wait_for(lambda: page(other_port, "/group-updated") and page(other_port, "/group-extra-tab"),
                          "remote instance loads both updated tabs")
 
                 def edit_peer_tabs(targets):
-                    eval_js(groups, f"document.querySelector('[data-key=\"{peer.pid}\"]').dispatchEvent(new MouseEvent('dblclick'))")
-                    wait_for(lambda: eval_js(groups, "$('dialog').open"), "remote tab editor")
-                    eval_js(groups, f"$('edit').querySelector('textarea').value = {json.dumps(chr(10).join(targets))}")
+                    eval_js(groups, f"document.querySelector('[data-key=\"{peer.pid}\"]').dispatchEvent(new MouseEvent('dblclick', {{bubbles:true}}))")
+                    wait_for(dialog_open, "remote tab editor")
+                    fill_control(groups, "#group-entry-urls", "\n".join(targets))
                     click_label(groups, "应用")
-                    wait_for(lambda: eval_js(groups, "!$('dialog').open"), "tab edit acknowledged")
+                    wait_for(lambda: not dialog_open(), "tab edit acknowledged")
 
                 original = page(other_port, "/group-updated")
                 other_tab = page(other_port, "/group-extra-tab")
@@ -655,7 +630,7 @@ def check(exe, only):
 
                 icon = temp / "group-icon.png"
                 icon.write_bytes(png_image())
-                row = f"$('rows').querySelector('[data-key=\"{peer.pid}\"]')"
+                row = f"document.querySelector('#rows [data-key=\"{peer.pid}\"]')"
                 eval_js(groups, f"{row}.dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true}}))")
                 click_label(groups, "更换图标…")
                 select_icon_file(proc.pid, icon)
@@ -666,15 +641,15 @@ def check(exe, only):
                 group = ask(groups, "create", {"name": "Overwrite fixture"})["id"]
                 click_label(groups, "刷新")
                 wait_for(lambda: eval_js(groups, f"document.querySelector('select').querySelector('[value=\"{group}\"]') != null"), "fixture group listed")
-                eval_js(groups, f"document.querySelector('select').value={json.dumps(group)}; document.querySelector('select').onchange()")
-                wait_for(lambda: "组内没有 App" in eval_js(groups, "$('rows').innerText"), "empty group selected")
+                fill_control(groups, "#app-group", group)
+                wait_for(lambda: "组内没有 App" in eval_js(groups, "document.getElementById('rows').innerText"), "empty group selected")
                 group_path = root / "app-groups" / group
                 before = group_path.read_bytes()
                 click_label(groups, "把所有已开 App 保存成组")
                 snapshot_path = root / "instances" / f"{peer.pid}.json"
                 with snapshot_path.open("rb"):
                     click_label(groups, "覆盖")
-                    wait_for(lambda: eval_js(groups, "$('dialog-error').textContent.includes('的完整配置')"),
+                    wait_for(lambda: eval_js(groups, "document.getElementById('dialog-error')?.textContent.includes('的完整配置')"),
                              "overwrite reports an unwritable peer snapshot")
                     assert group_path.read_bytes() == before, "failed capture preserves the selected group"
                 click_label(groups, "覆盖")
@@ -683,7 +658,7 @@ def check(exe, only):
                 assert saved["tabs"] == urls[1:]
                 saved_icon = Path(saved["icon"])
                 assert saved_icon.parent == root / "custom-icons" and saved_icon.read_bytes() == icon.read_bytes()
-                wait_for(lambda: not eval_js(groups, "$('dialog').open"), "overwrite editor closes")
+                wait_for(lambda: not dialog_open(), "overwrite editor closes")
                 shortcut = Path(ask(groups, "shortcut", {"id": group}))
                 try:
                     check_shortcut_icon(shortcut, exe, "--launch-app-group")
@@ -752,7 +727,8 @@ def check(exe, only):
                 assert received["actualBoss"] == "Ctrl+Alt+Shift+F10"
                 assert received["actualLock"] == original["actualLock"], "keep lock binding when the new key is occupied"
                 click_label(peer_settings, "快捷键")
-                wait_for(lambda: eval_js(peer_settings, "$('lock-hotkey').value === 'Ctrl+Alt+Shift+F8' && !$('hotkey-media').checked"),
+                wait_for(lambda: eval_js(peer_settings, "document.getElementById('lock-hotkey')?.value === 'Ctrl+Alt+Shift+F8'")
+                         and not checked(peer_settings, "#hotkey-media"),
                          "peer settings form reflects the shared hotkeys")
                 eval_js(peer_page, "document.querySelector('audio').play(); true")
                 wait_for(lambda: eval_js(peer_page, "!document.querySelector('audio').paused"), "peer page plays audio")
@@ -767,21 +743,23 @@ def check(exe, only):
                 ask(settings, "settings_save", {"hotkeys": {"lock": ""}})
                 wait_for(lambda: ask(peer_settings, "hotkeys_get")["actualLock"] == "未绑定", "lock disable reaches peer", 6)
                 send_message(hwnd, ACTION, 4, 0)
-                slider = wait_for(lambda: next((c for c in collect_windows(hwnd) if visible(c) and text(c, class_name) == "msctls_trackbar32"), None), "opacity slider")
-                send_message(slider, 0x405, 1, 34)  # TBM_SETPOS
-                send_message(hwnd, 0x114, 5, slider)  # WM_HSCROLL / TB_THUMBTRACK
-                assert opacity_is(hwnd, 34) and opacity_is(other, 52), "drag previews locally"
+                wait_for(lambda: ui.shown("#opacity-slider"), "opacity slider")
+                x, y = ui.eval("""(() => {
+                    const r = document.querySelector('#opacity-control [data-slot=slider-track]').getBoundingClientRect();
+                    return [r.left + r.width * 0.34, r.top + r.height / 2];
+                })()""")
+                cdp(ui.target, "Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1})
+                wait_for(lambda: opacity_is(hwnd, 34) and opacity_is(other, 52), "drag previews locally")
                 ask(peer_settings, "settings_save", {"appearance": {"opacity": 45}})
                 wait_for(lambda: ask(settings, "appearance_get")["opacity"] == 45,
                          "peer save reaches the instance with an active preview", 4)
                 assert opacity_is(hwnd, 34) and opacity_is(other, 45), "peer save preserves local drag preview"
-                send_message(hwnd, 0x114, 8, slider)  # TB_ENDTRACK
+                cdp(ui.target, "Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
                 wait_for(lambda: opacity_is(other, 34), "completed slide reaches peer", 4)
-                send_message(slider, 0x405, 1, 0)
-                send_message(hwnd, 0x114, 5, slider)
-                assert not visible(hwnd) and opacity_is(other, 34)
+                ui.eval("document.getElementById('opacity-slider').dispatchEvent(new KeyboardEvent('keydown', {key:'Home', bubbles:true}))")
+                wait_for(lambda: not visible(hwnd) and opacity_is(other, 34), "zero hides this instance")
                 send_message(hwnd, ACTION, 30, 0)  # Show instance
-                assert visible(hwnd) and opacity_is(hwnd, 34)
+                wait_for(lambda: visible(hwnd) and opacity_is(hwnd, 34), "show restores the shared opacity")
                 ask(settings, "settings_save", {"hotkeys": {
                     "boss": "Ctrl+Alt+Shift+F6", "lock": "Ctrl+Alt+Shift+F9",
                 }})
@@ -804,7 +782,7 @@ def check(exe, only):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
-    sections = ("tabs", "reopen", "panels", "menus", "history", "history-write", "bookmarks", "groups", "drafts", "settings")
+    sections = ("tabs", "reopen", "panels", "menus", "history", "history-write", "bookmarks", "groups", "drafts", "settings", "visibility")
     parser.add_argument("--only", choices=("all", *sections), default="all")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)

@@ -4,6 +4,7 @@ from ctypes import wintypes as W
 import io
 import json
 import os
+import socket
 from pathlib import Path
 import struct
 import subprocess
@@ -42,7 +43,16 @@ set_cursor = signature(USER, "SetCursorPos", W.BOOL, C.c_int, C.c_int)
 get_dc = signature(USER, "GetDC", W.HDC, W.HWND)
 release_dc = signature(USER, "ReleaseDC", C.c_int, W.HWND, W.HDC)
 get_pixel = signature(GDI, "GetPixel", W.DWORD, W.HDC, C.c_int, C.c_int)
+create_dc = signature(GDI, "CreateCompatibleDC", W.HDC, W.HDC)
+create_bitmap = signature(GDI, "CreateCompatibleBitmap", W.HBITMAP, W.HDC, C.c_int, C.c_int)
+select_object = signature(GDI, "SelectObject", W.HANDLE, W.HDC, W.HANDLE)
+copy_pixels = signature(GDI, "BitBlt", W.BOOL, W.HDC, C.c_int, C.c_int, C.c_int, C.c_int,
+                        W.HDC, C.c_int, C.c_int, W.DWORD)
+delete_bitmap = signature(GDI, "DeleteObject", W.BOOL, W.HANDLE)
+delete_dc = signature(GDI, "DeleteDC", W.BOOL, W.HDC)
 get_style = signature(USER, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
+open_input_desktop = signature(USER, "OpenInputDesktop", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+close_desktop = signature(USER, "CloseDesktop", W.BOOL, W.HANDLE)
 layer = signature(USER, "GetLayeredWindowAttributes", W.BOOL, W.HWND, C.POINTER(W.DWORD), C.POINTER(W.BYTE), C.POINTER(W.DWORD))
 send_message = signature(USER, "SendMessageW", W.LPARAM, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
 ancestor = signature(USER, "GetAncestor", W.HWND, W.HWND, W.UINT)
@@ -51,6 +61,7 @@ double_click_ms = signature(USER, "GetDoubleClickTime", W.UINT)
 mouse_event = signature(USER, "mouse_event", None, W.DWORD, W.DWORD, W.DWORD, W.DWORD, W.WPARAM)
 key_event = signature(USER, "keybd_event", None, W.BYTE, W.BYTE, W.DWORD, W.WPARAM)
 scan_code = signature(USER, "MapVirtualKeyW", W.UINT, W.UINT, W.UINT)
+system_parameters = signature(USER, "SystemParametersInfoW", W.BOOL, W.UINT, W.UINT, C.c_void_p, W.UINT)
 
 
 def collect_windows(parent=None):
@@ -81,25 +92,14 @@ def bounds(hwnd):
 def rgb(point):
     dc = get_dc(None)
     try:
-        packed = get_pixel(dc, *point)
-        return tuple((packed >> shift) & 255 for shift in (0, 8, 16))
+        return pixel_rgb(dc, point)
     finally:
         release_dc(None, dc)
 
 
-def toolbar_glyph_size(hwnd):
-    left, top, right, bottom = bounds(hwnd)
-    dc = get_dc(None)
-    try:
-        background = get_pixel(dc, left + 4, top + 4) & 255
-        glyph = [(x, y) for y in range(top + 4, bottom - 4)
-                 for x in range(left + 4, right - 4)
-                 if abs((get_pixel(dc, x, y) & 255) - background) > 20]
-    finally:
-        release_dc(None, dc)
-    assert glyph, "toolbar glyph is visible"
-    x, y = zip(*glyph)
-    return max(x) - min(x) + 1, max(y) - min(y) + 1
+def pixel_rgb(dc, point):
+    packed = get_pixel(dc, *point)
+    return tuple((packed >> shift) & 255 for shift in (0, 8, 16))
 
 
 def press(*keys):
@@ -108,6 +108,52 @@ def press(*keys):
     time.sleep(0.04)
     for key in reversed(keys):
         key_event(key, scan_code(key, 0), 2 | int(key in (0x25, 0x27)), 0)
+
+
+def sample_fade(hwnd, points, foreground_colors, backdrop):
+    def alpha(pixel, color):
+        contrast = [front - back for front, back in zip(color, backdrop)]
+        return sum((value - back) * delta for value, back, delta in zip(pixel, backdrop, contrast)) / sum(
+            delta * delta for delta in contrast
+        )
+
+    stationary = bounds(hwnd)
+    xs, ys = zip(*points)
+    left, top = min(xs), min(ys)
+    width, height = max(xs) - left + 1, max(ys) - top + 1
+    screen = get_dc(None)
+    buffer = create_dc(screen)
+    bitmap = create_bitmap(screen, width, height)
+    old_bitmap = select_object(buffer, bitmap)
+    shortcut = threading.Thread(target=press, args=(0x11, 0x12, 0x10, 0x78))
+    samples = []
+    deadline = time.perf_counter() + 0.35
+    shortcut.start()
+    try:
+        while time.perf_counter() < deadline:
+            assert copy_pixels(buffer, 0, 0, width, height, screen, left, top, 0x40CC0020)
+            sample = tuple(round(alpha(pixel_rgb(buffer, (x - left, y - top)), color), 2)
+                           for (x, y), color in zip(points, foreground_colors))
+            if not samples or sample != samples[-1]:
+                samples.append(sample)
+            assert bounds(hwnd) == stationary, "window moved during the fade"
+            time.sleep(0.005)
+    finally:
+        shortcut.join()
+        select_object(buffer, old_bitmap)
+        delete_bitmap(bitmap)
+        delete_dc(buffer)
+        release_dc(None, screen)
+    return samples
+
+
+def check_fade(samples, showing):
+    assert all(-0.03 <= page <= 0.54 and -0.03 <= toolbar <= 0.54 for page, toolbar in samples), samples
+    assert all(abs(page - toolbar) <= 0.06 for page, toolbar in samples), samples
+    intermediate = {page for page, toolbar in samples if 0.04 < page < 0.46 and 0.04 < toolbar < 0.46}
+    assert len(intermediate) >= 2, f"missing intermediate fade frames: {samples}"
+    assert all((next_page - page) * (1 if showing else -1) >= -0.04
+               for (page, _), (next_page, _) in zip(samples, samples[1:])), samples
 
 
 def click(point, middle=False):
@@ -204,10 +250,12 @@ class Fixture:
         return values[count - 1] if len(values) >= count else None
 
 
-def launch(exe, profile, url, *, size="900x650", origin=None, tabs=(), switches=()):
+def launch(exe, profile, url, *, size="900x650", origin=None, tabs=(), switches=(), debug_port=None):
     env = os.environ.copy()
     env["WEBVIEW2_USER_DATA_FOLDER"] = str(profile)
     env["TRAYCHROME_STATE_DIR"] = str(profile.parent / f"{profile.name}-state")
+    if debug_port:
+        env["TRAYCHROME_DESKTOP_TEST_PORT"] = str(debug_port)
     args = [str(exe), "--open", "--size", size]
     if url:
         args.extend(["--url", url])
@@ -268,6 +316,15 @@ def stop(proc):
 
 
 def smoke(exe, root):
+    from library_check import ChromeUI
+
+    desktop = open_input_desktop(0, False, 0x0001)
+    if not desktop:
+        raise RuntimeError("The desktop test requires access to the unlocked Windows desktop.")
+    close_desktop(desktop)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
     cursor = W.POINT()
     get_cursor(C.byref(cursor))
     fixture = Fixture()
@@ -279,6 +336,10 @@ def smoke(exe, root):
     canvas.pack(fill="both", expand=True)
     received = []
     canvas.bind("<Button-1>", lambda event: received.append((event.x_root, event.y_root)))
+    right_clicks = []
+    motions = []
+    canvas.bind("<Button-3>", lambda event: right_clicks.append((event.x_root, event.y_root)))
+    canvas.bind("<B1-Motion>", lambda event: motions.append((event.x_root, event.y_root)))
     try:
         backdrop.update()
         backdrop_hwnd = ancestor(backdrop.winfo_id(), 2)
@@ -290,45 +351,52 @@ def smoke(exe, root):
         state_dir = profile.parent / f"{profile.name}-state"
         state_dir.mkdir()
         (state_dir / "session.json").write_text(json.dumps({"tabs": [fixture.url]}), encoding="utf-8")
-        (state_dir / "browser-settings.json").write_text(json.dumps({"bottom_toolbar": [
-            "back", "forward", "refresh", "bookmarks", "history", "pin", "zoom", "opacity", "settings",
-        ]}), encoding="utf-8")
-        proc = launch(exe, profile, None, size="700x480", origin=(160, 150), switches=test_shortcuts)
+        proc = launch(exe, profile, None, size="540x480", origin=(160, 150), switches=test_shortcuts, debug_port=port)
         try:
             hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype"), "prototype window", pump=backdrop.update)
             lift(hwnd, -1)
             foreground(hwnd)
             wait_for(lambda: fixture.seen("ready", "home"), "fixture loaded", pump=backdrop.update)
+            ui = ChromeUI(port, hwnd)
             lift(hwnd, -2)
             lift(hwnd, -1)
             left, top, right, bottom = bounds(hwnd)
             point = ((left + right) // 2, bottom - 170)
             full = wait_for(lambda: rgb(point) == (204, 48, 60) and rgb(point), "opaque webpage pixels", pump=backdrop.update)
-            new_tab = wait_for(lambda: element(hwnd, "新建标签页"), "new-tab control")
-            assert not visible(new_tab), "single-tab mode should hide the tab row"
-            address = next(child for child in collect_windows(hwnd)
-                           if visible(child) and text(child, class_name) == "Edit")
-            back = element(hwnd, "后退")
-            assert bounds(address)[1] < point[1] < bounds(back)[1], "address, page and navigation must be in separate bands"
-            opacity = wait_for(lambda: (button := element(hwnd, "100%")) and visible(button) and button,
-                               "visible opacity control")
-            lift(hwnd, -2)
-            lift(hwnd, -1)
-            click(center(opacity))
-            slider = wait_for(lambda: next((child for child in collect_windows(hwnd)
-                                  if text(child, class_name) == "msctls_trackbar32" and visible(child)), None),
-                                  "opacity slider opens", pump=backdrop.update)
-            for _ in range(5):
-                press(0x21)  # The horizontal Win32 trackbar uses Page Up to move left.
+            assert not ui.shown("#tabs"), "single-tab mode should hide the tab row"
+            address, back = "#address", "#back"
+            assert point[1] < ui.point(address)[1] < bottom
+            assert point[1] < ui.point(back)[1] < bottom
+            toolbar_point = (ui.rect("#address-form")[0] + 8, ui.rect("#address-form")[1] + 6)
+            toolbar_full = rgb(toolbar_point)
+            assert toolbar_full != blue and toolbar_full != full, toolbar_full
+            ui.more("opacity")
+            wait_for(lambda: ui.eval("document.activeElement.id === 'opacity-slider'"), "opacity slider opens", pump=backdrop.update)
+            def window_alpha():
+                alpha = W.BYTE()
+                return alpha.value if layer(hwnd, None, C.byref(alpha), None) else -1
+
+            for opacity in range(90, 49, -10):
+                press(0x22)  # Page Down lowers the range input by ten.
+                wait_for(lambda: window_alpha() == (opacity * 255 + 50) // 100,
+                         f"{opacity}% window alpha", pump=backdrop.update)
+                assert ui.eval("document.activeElement.id === 'opacity-slider'"), opacity
+
             def half_ready():
-                alpha, flags = W.BYTE(), W.DWORD()
-                return layer(hwnd, None, C.byref(alpha), C.byref(flags)) and abs(alpha.value - 128) <= 1
+                return window_alpha() == 128
             wait_for(half_ready, "50% window alpha", pump=backdrop.update)
             press(0x1B)
-            wait_for(lambda: not visible(slider), "Escape closes opacity slider", pump=backdrop.update)
-            time.sleep(double_click_ms() / 1000 + 0.05)
-            click(center(opacity))
-            wait_for(lambda: visible(slider), "opacity slider reopens", pump=backdrop.update)
+            wait_for(lambda: not ui.shown("#sheet"), "Escape closes opacity slider", pump=backdrop.update)
+            animation_enabled = W.BOOL()
+            fades = {}
+            if system_parameters(0x1042, 0, C.byref(animation_enabled), 0) and animation_enabled.value:
+                for showing in (False, True):
+                    label = "show" if showing else "hide"
+                    fades[label] = sample_fade(hwnd, (point, toolbar_point), (full, toolbar_full), blue)
+                    check_fade(fades[label], showing)
+                wait_for(lambda: visible(hwnd) and half_ready(), "fade restores 50% opacity", pump=backdrop.update)
+            ui.more("opacity")
+            wait_for(lambda: ui.eval("document.activeElement.id === 'opacity-slider'"), "opacity slider reopens", pump=backdrop.update)
             press(0x24)
             wait_for(lambda: not visible(hwnd), "0% hides the window", pump=backdrop.update)
             press(0x11, 0x12, 0x10, 0x78)
@@ -336,112 +404,107 @@ def smoke(exe, root):
             lift(hwnd, -1)
             half = wait_for(lambda: (p := rgb(point)) and all(abs(value - (front+back)/2) <= 8 for value, front, back in zip(p, full, blue)) and p, "webpage pixels blend with desktop", pump=backdrop.update)
 
+            assert all(abs(value - (front+backdrop_color)/2) <= 8
+                       for value, front, backdrop_color in zip(rgb(toolbar_point), toolbar_full, blue))
             click(point)
             wait_for(lambda: fixture.seen("click", "home"), "page receives click while unlocked", pump=backdrop.update)
             wait_for(lambda: fixture.seen("playing", "home"), "web audio playing", pump=backdrop.update)
-            def active_menu():
-                for popup in collect_windows():
-                    process = W.DWORD()
-                    window_pid(popup, C.byref(process))
-                    if process.value == proc.pid and visible(popup) and text(popup, class_name) == "#32768":
-                        return popup
-            click(center(element(hwnd, "更多")))
-            wait_for(active_menu, "more menu opens", pump=backdrop.update)
+            ui.click("#more")
+            wait_for(lambda: ui.shown("#menu"), "more menu opens", pump=backdrop.update)
             press(0x11, 0x12, 0x10, 0x79)
             wait_for(lambda: get_style(hwnd, -20) & 0x20, "global click-through shortcut", pump=backdrop.update)
-            wait_for(lambda: not active_menu(), "locking dismisses open browser menu", pump=backdrop.update)
+            wait_for(lambda: not ui.shown("#menu"), "locking dismisses open browser menu", pump=backdrop.update)
             desktop_before_lock_click = len(received)
             click(point)
             wait_for(lambda: received[desktop_before_lock_click:] == [point],
                      "click crosses webpage to another process", pump=backdrop.update)
+            click_count = len(received)
+            drag(point, (point[0] + 35, point[1] + 25))
+            wait_for(lambda: motions and motions[-1][0] >= point[0] + 25,
+                     "left drag crosses the locked webpage", pump=backdrop.update)
+            assert len(received) == click_count + 1
+            set_cursor(*toolbar_point)
+            mouse_event(0x08, 0, 0, 0, 0)
+            mouse_event(0x10, 0, 0, 0, 0)
+            wait_for(lambda: right_clicks == [toolbar_point],
+                     "right click crosses the locked toolbar", pump=backdrop.update)
             assert not fixture.seen("click", "home", 2)
             press(0x11, 0x12, 0x10, 0x79)
             wait_for(lambda: not get_style(hwnd, -20) & 0x20, "unlock globally", pump=backdrop.update)
             lift(hwnd, -1)
             click(point)
             wait_for(lambda: fixture.seen("click", "home", 2), "web input restored", pump=backdrop.update)
-            assert received[desktop_before_lock_click:] == [point], "unlocked click leaked to desktop"
+            assert len(received) == click_count + 1, "unlocked click leaked to desktop"
 
-            back_size = toolbar_glyph_size(back)
+            back_size = ui.rect(back)
             press(0x11, 0x12, 0x10, 0x78)
             wait_for(lambda: not visible(hwnd), "boss key hides browser", pump=backdrop.update)
             wait_for(lambda: fixture.seen("pause", "home"), "boss key pauses web audio", pump=backdrop.update)
             wait_for(lambda: rgb(point) == blue, "hidden window leaves desktop visible", pump=backdrop.update)
             press(0x11, 0x12, 0x10, 0x78)
             wait_for(lambda: visible(hwnd) and half_ready(), "boss key restores previous opacity", pump=backdrop.update)
-            time.sleep(0.2)  # The window can become visible before its 150 ms slide ends.
-            restored_size = toolbar_glyph_size(back)
-            assert restored_size == back_size, (f"Back glyph changed after the show animation: "
-                                                f"{back_size} -> {restored_size}")
+            restored_size = ui.rect(back)
+            assert restored_size == back_size, f"Back button moved after show: {back_size} -> {restored_size}"
             press(ord("K"))
             wait_for(lambda: fixture.seen("key", "home"), "boss key restores webpage keyboard focus", pump=backdrop.update)
             click(point)
             wait_for(lambda: fixture.seen("playing", "home", 2), "web audio can play again", pump=backdrop.update)
 
             press(0x11, 0x10, ord("B"))
-            wait_for(lambda: not visible(address) and not visible(back), "Clean mode hides both toolbars", pump=backdrop.update)
+            wait_for(lambda: not ui.shown(address) and not ui.shown(back), "Clean mode hides both toolbars", pump=backdrop.update)
             clean_left, clean_top, clean_right, _ = bounds(hwnd)
             grip = ((clean_left + clean_right) // 2, clean_top + 4)
             drag(grip, (grip[0] + 45, grip[1] + 24))
             wait_for(lambda: bounds(hwnd)[0] >= clean_left + 30, "Clean mode top edge moves window", pump=backdrop.update)
             press(0x11, ord("L"))
-            wait_for(lambda: visible(address) and visible(back), "Ctrl+L restores chrome from Clean mode", pump=backdrop.update)
-            address = next(child for child in collect_windows(hwnd)
-                           if visible(child) and text(child, class_name) == "Edit")
-            set_text(address, fixture.url + "/second")
+            wait_for(lambda: ui.shown(address) and ui.shown(back), "Ctrl+L restores chrome from Clean mode", pump=backdrop.update)
+            wait_for(lambda: ui.eval("document.activeElement.id === 'address'"), "Ctrl+L focuses address")
+            ui.fill(address, fixture.url + "/second")
             press(0x0D)
             wait_for(lambda: fixture.seen("ready", "second"), "Ctrl+L and Enter navigate", pump=backdrop.update)
             press(0x11, ord("T"))
-            wait_for(lambda: visible(new_tab), "second tabs reveals the tab row", pump=backdrop.update)
-            wait_for(lambda: native_text(address) in ("", "about:blank"), "Ctrl+T opens a new tab", pump=backdrop.update)
-            set_text(address, fixture.url + "/third")
+            wait_for(lambda: ui.shown("#tabs"), "second tabs reveals the tab row", pump=backdrop.update)
+            wait_for(lambda: ui.value(address) in ("", "about:blank"), "Ctrl+T opens a new tab", pump=backdrop.update)
+            wait_for(lambda: ui.eval("document.activeElement.id === 'address'"), "Ctrl+T focuses address")
+            ui.fill(address, fixture.url + "/third")
             press(0x0D)
             wait_for(lambda: fixture.seen("ready", "third"), "new tab opens its own page", pump=backdrop.update)
-            read_id = signature(USER, "GetDlgCtrlID", C.c_int, W.HWND)
-            tab_buttons = sorted(
-                (child for child in collect_windows(hwnd)
-                 if read_id(child) >= 100 and text(child, class_name) == "Button" and visible(child)),
-                key=read_id,
-            )
-            first, second = tab_buttons
-            original = [center(first), center(second)]
-            drag(original[1], original[0])
-            wait_for(lambda: center(second)[0] < center(first)[0], "drag reorders tabs", pump=backdrop.update)
-            drag(center(second), center(first))
-            wait_for(lambda: center(first)[0] < center(second)[0], "drag moves tab back", pump=backdrop.update)
+            ids = lambda: ui.eval("[...document.querySelectorAll('.tab')].map(e => e.dataset.tab)")
+            first, second = ids()
+            tab = lambda id: f'[data-tab="{id}"] .tab-select'
+            drag(ui.point(tab(second)), ui.point(tab(first)))
+            wait_for(lambda: ids() == [second, first], "drag reorders tabs", pump=backdrop.update)
+            drag(ui.point(tab(second)), ui.point(tab(first)))
+            wait_for(lambda: ids() == [first, second], "drag moves tab back", pump=backdrop.update)
             press(0x11, 0x09)
-            wait_for(lambda: native_text(address).endswith("/second"), "Ctrl+Tab switches back", pump=backdrop.update)
+            wait_for(lambda: ui.value(address).endswith("/second"), "Ctrl+Tab switches back", pump=backdrop.update)
             press(0x11, 0x10, 0x09)
-            wait_for(lambda: native_text(address).endswith("/third"), "Ctrl+Shift+Tab switches forward", pump=backdrop.update)
+            wait_for(lambda: ui.value(address).endswith("/third"), "Ctrl+Shift+Tab switches forward", pump=backdrop.update)
             press(0x11, ord("W"))
-            wait_for(lambda: native_text(address).endswith("/second"), "Ctrl+W closes current tab", pump=backdrop.update)
-            wait_for(lambda: not visible(new_tab), "last tab hides the tab row again", pump=backdrop.update)
+            wait_for(lambda: ui.value(address).endswith("/second"), "Ctrl+W closes current tab", pump=backdrop.update)
+            wait_for(lambda: not ui.shown("#tabs"), "last tab hides the tab row again", pump=backdrop.update)
             assert not fixture.seen("ready", "second", 2), "tab switch must keep the original document"
             press(0x11, 0x10, ord("T"))
             wait_for(lambda: fixture.seen("ready", "third", 2), "Ctrl+Shift+T reopens the last closed tab", pump=backdrop.update)
             press(0x11, ord("W"))
-            wait_for(lambda: native_text(address).endswith("/second"), "return to original tab", pump=backdrop.update)
+            wait_for(lambda: ui.value(address).endswith("/second"), "return to original tab", pump=backdrop.update)
             press(0x12, 0x25)
-            wait_for(lambda: native_text(address).rstrip("/") == fixture.url, "Alt+Left navigates back", pump=backdrop.update)
+            wait_for(lambda: ui.value(address).rstrip("/") == fixture.url, "Alt+Left navigates back", pump=backdrop.update)
             press(0x12, 0x27)
-            wait_for(lambda: native_text(address).endswith("/second"), "Alt+Right navigates forward", pump=backdrop.update)
+            wait_for(lambda: ui.value(address).endswith("/second"), "Alt+Right navigates forward", pump=backdrop.update)
             previous_reads = len(fixture.events.get("/signal/ready/second", []))
             press(0x11, ord("R"))
             wait_for(lambda: fixture.seen("ready", "second", previous_reads + 1), "Ctrl+R reloads", pump=backdrop.update)
-            before_new_tab = set(collect_windows(hwnd))
             press(0x11, ord("T"))
-            def laid_out_new_tab():
-                read_id = signature(USER, "GetDlgCtrlID", C.c_int, W.HWND)
-                for button in collect_windows(hwnd):
-                    if button not in before_new_tab and read_id(button) >= 100 and text(button, class_name) == "Button" and visible(button):
-                        left, _, right, _ = bounds(button)
-                        if right - left > 20:
-                            return button
-            new_button = wait_for(laid_out_new_tab, "new tab button is laid out", pump=backdrop.update)
-            click(center(new_button), middle=True)
-            wait_for(lambda: native_text(address).endswith("/second"), "middle-click closes a tab", pump=backdrop.update)
+            wait_for(lambda: ui.shown("#tabs"), "new tab row is visible")
+            click(ui.point(".tab.active .tab-select"), middle=True)
+            wait_for(lambda: ui.value(address).endswith("/second"), "middle-click closes a tab", pump=backdrop.update)
             press(0x11, 0x10, ord("T"))
             wait_for(lambda: fixture.seen("ready", "third", 3), "second tab is active before exit", pump=backdrop.update)
+            ui.more("theme")
+            wait_for(lambda: ui.eval("document.documentElement.classList.contains('dark')"), "dark toolbar")
+            ui.more("address_position")
+            wait_for(lambda: ui.point(address)[1] < center(hwnd)[1], "address can move to the top")
             saved_bounds = bounds(hwnd)
             # Route the exact command selected by Exit in the native tray menu.
             send_message(hwnd, 0x8002, 3, 0)
@@ -449,6 +512,7 @@ def smoke(exe, root):
             env = os.environ.copy()
             env["WEBVIEW2_USER_DATA_FOLDER"] = str(profile)
             env["TRAYCHROME_STATE_DIR"] = str(profile.parent / f"{profile.name}-state")
+            env["TRAYCHROME_DESKTOP_TEST_PORT"] = str(port)
             proc = subprocess.Popen([str(exe), *test_shortcuts], cwd=exe.parent, env=env)
             hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype", shown=False),
                             "restarted browser window", pump=backdrop.update)
@@ -462,11 +526,11 @@ def smoke(exe, root):
             wait_for(lambda: fixture.seen("ready", "third", 4), "active tab restored on restart", pump=backdrop.update)
             assert bounds(hwnd) == saved_bounds, (bounds(hwnd), saved_bounds)
             assert half_ready(), "saved 50% transparency did not restore"
-            address = next(child for child in collect_windows(hwnd)
-                           if visible(child) and text(child, class_name) == "Edit")
-            wait_for(lambda: native_text(address).endswith("/third"), "saved active tab is selected", pump=backdrop.update)
+            ui = ChromeUI(port, hwnd)
+            assert ui.eval("document.documentElement.classList.contains('dark') && !!document.querySelector('[data-dock=top]')")
+            wait_for(lambda: ui.value(address).endswith("/third"), "saved active tab is selected", pump=backdrop.update)
             press(0x11, 0x09)
-            wait_for(lambda: native_text(address).endswith("/second"), "background tab restored in order", pump=backdrop.update)
+            wait_for(lambda: ui.value(address).endswith("/second"), "background tab restored in order", pump=backdrop.update)
             send_message(hwnd, 0x8002, 3, 0)
             assert proc.wait(timeout=10) == 0
             before = (state_dir / "session.json").read_bytes()
@@ -476,10 +540,11 @@ def smoke(exe, root):
             send_message(hwnd, 0x8002, 3, 0)
             assert proc.wait(timeout=10) == 0
             assert (state_dir / "session.json").read_bytes() == before, "temporary launch changed saved session"
-            result = {"opaque_rgb": full, "at_50_percent_rgb": half, "backdrop_rgb": blue, "locked_clicks_received_by_desktop": 1, "checks": [
-                "WebView2 rendered and pixel alpha blended", "click reached another process through the webpage area",
+            result = {"opaque_rgb": full, "at_50_percent_rgb": half, "backdrop_rgb": blue,
+                      "fade_samples_page_and_toolbar": fades, "locked_clicks_received_by_desktop": 1, "checks": [
+                "WebView2 rendered and pixel alpha blended", "click and drag reached the backdrop through the webpage, and right click through the toolbar",
                 "global lock dismissed the open menu and unlock restored webpage input", "boss key hid/restored prior opacity and focus",
-                "Toolbar glyph size stayed the same after the show animation",
+                "Toolbar geometry and pixel blending persisted through hide/show", "Theme and address position persisted",
                 "HTML audio paused and could be played again", "Ctrl+L/T/Tab/Shift+Tab/W operated without reloading inactive tab",
                 "Alt+Left/Right, Ctrl+R, and middle-click tab close worked",
                 "Ctrl+Shift+T reopened a closed tab",

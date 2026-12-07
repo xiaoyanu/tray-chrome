@@ -28,36 +28,24 @@ pub const ICONS: [(&str, &str); 5] = [
     ),
 ];
 
-pub const TOOLBAR_ITEMS: [(&str, usize); 13] = [
-    ("back", crate::BACK),
-    ("forward", crate::FORWARD),
-    ("refresh", crate::RELOAD),
-    ("bookmarks", crate::BOOKMARKS),
-    ("history", crate::HISTORY),
-    ("pin", crate::PIN),
-    ("zoom", crate::ZOOM),
-    ("opacity", crate::OPACITY),
-    ("browser", crate::OPEN_EXTERNAL),
-    ("ua", crate::MOBILE),
-    ("theme", crate::DARK_THEME),
-    ("proxy", crate::PROXY_MENU),
-    ("settings", crate::SETTINGS),
+pub const QUICK_ACTIONS: [&str; 10] = [
+    "bookmarks",
+    "history",
+    "pin",
+    "zoom",
+    "opacity",
+    "browser",
+    "ua",
+    "theme",
+    "proxy",
+    "settings",
 ];
 
 pub fn default_toolbar() -> Vec<String> {
-    [
-        "back",
-        "forward",
-        "refresh",
-        "bookmarks",
-        "history",
-        "pin",
-        "zoom",
-        "settings",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    ["bookmarks", "history", "pin", "zoom", "settings"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn homepage(value: &str) -> io::Result<String> {
@@ -101,6 +89,7 @@ pub(super) struct Preferences {
     pub adblock: crate::adblock::Config,
     pub home: String,
     pub bottom_toolbar: Vec<String>,
+    pub address_at_top: bool,
     pub rounded: bool,
     pub radius: u8,
     pub icon: String,
@@ -124,6 +113,7 @@ impl Default for Preferences {
             adblock: crate::adblock::Config::default(),
             home: START_PAGE.into(),
             bottom_toolbar: default_toolbar(),
+            address_at_top: false,
             rounded: true,
             radius: 8,
             icon: DEFAULT_ICON.into(),

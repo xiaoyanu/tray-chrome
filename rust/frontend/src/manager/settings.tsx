@@ -1,0 +1,211 @@
+import {
+  AppWindow, Bookmark, FileCode2, Globe, Info, Keyboard, LayoutGrid, Palette, Shield, type LucideIcon,
+} from "lucide-react"
+import { createRef, useEffect, useRef, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { Label } from "@/components/ui/label"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { message, request, useManagerEvent, type SettingsTab } from "@/lib/manager"
+import { PanelHeading, Status, useFeedback, type Feedback } from "./common"
+import { useEditor } from "./editor"
+import { IconCrop } from "./icon-crop"
+import { Scripts } from "./scripts"
+import { AboutSettings, AdsSettings, AppearanceSettings, BrowserSettings, HotkeysSettings, WindowSettings } from "./settings-pages"
+import {
+  changesFor, mergeSettings, settingsFrom, type EditField, type EditorState, type SettingPage, type SettingsDraft, type SettingsResponse,
+} from "./settings-state"
+
+const pages: Record<SettingsTab, { label: string; icon: LucideIcon }> = {
+  window: { label: "窗口设置", icon: AppWindow },
+  appearance: { label: "外观设置", icon: Palette },
+  browser: { label: "浏览器设置", icon: Globe },
+  ads: { label: "广告拦截", icon: Shield },
+  hotkeys: { label: "快捷键", icon: Keyboard },
+  scripts: { label: "用户脚本", icon: FileCode2 },
+  about: { label: "关于", icon: Info },
+}
+const links = [
+  { id: "bookmarks", label: "收藏夹", icon: Bookmark },
+  { id: "groups", label: "App 组", icon: LayoutGrid },
+]
+const preferences: SettingsTab[] = ["window", "appearance", "browser", "ads", "hotkeys"]
+const resources: SettingsTab[] = ["scripts", "about"]
+
+export function Settings({ initial }: { initial: SettingsTab }) {
+  const { show } = useEditor()
+  const { run, feedback, setFeedback } = useFeedback()
+  const [tab, setTab] = useState(initial)
+  const [snapshot, setSnapshot] = useState<EditorState>()
+  const [busy, setBusy] = useState(true)
+  const [proxyFeedback, setProxyFeedback] = useState<Feedback>()
+  const [iconTarget, targetIcon] = useState(0)
+  const applying = useRef(true)
+  const main = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    run(async () => {
+      try { setSnapshot(settingsFrom(await request<SettingsResponse>("settings_get"))) }
+      finally {
+        applying.current = false
+        setBusy(false)
+      }
+    })
+  }, [])
+
+  function choose(next: SettingsTab, icon = false) {
+    main.current?.scrollTo(0, 0)
+    setTab(next)
+    if (icon) targetIcon(value => value + 1)
+  }
+
+  useEffect(() => {
+    if (iconTarget && tab === "appearance" && snapshot) {
+      document.getElementById("icon-settings")?.scrollIntoView({ block: "center" })
+      targetIcon(0)
+    }
+  }, [iconTarget, tab, snapshot])
+
+  function merge<K extends SettingPage>(page: K, next: Partial<SettingsDraft[K]>) {
+    setSnapshot(current => current ? mergeSettings(current, page, next) : current)
+  }
+
+  useManagerEvent(event => {
+    switch (event.event) {
+      case "theme_changed": merge("appearance", { dark: event.dark }); break
+      case "settings_tab": choose(event.tab, event.icon); break
+      case "icon_settings": choose("appearance", true); break
+      case "ad_toggled": merge("ads", { enabled: event.enabled }); break
+      case "proxy_toggled":
+        setProxyFeedback(undefined)
+        merge("browser", { enabled: event.enabled, pending: event.pending })
+        break
+      case "opacity_changed": merge("appearance", { opacity: event.value }); break
+      case "hotkeys_changed": merge("hotkeys", event.settings); break
+    }
+  })
+
+  const edit: EditField = (page, field, value) => {
+    setSnapshot(current => current && {
+      ...current,
+      draft: { ...current.draft, [page]: { ...current.draft[page], [field]: value } },
+    })
+  }
+
+  async function save(close = false) {
+    if (applying.current || !snapshot) return false
+    applying.current = true
+    setBusy(true)
+    try {
+      const changes = changesFor(snapshot)
+      if (Object.keys(changes).length) {
+        setSnapshot(settingsFrom(await request<SettingsResponse>("settings_save", changes)))
+        setProxyFeedback(undefined)
+      }
+      setFeedback({ text: "设置已保存。" })
+      if (close) await request("close_settings")
+      return true
+    } catch (error) {
+      setFeedback({ text: message(error), error: true })
+      return false
+    } finally {
+      applying.current = false
+      setBusy(false)
+    }
+  }
+
+  async function pickIcon() {
+    const file = await request<string | { path: string; image: string } | null>("pick_icon")
+    if (!file) return
+    if (typeof file === "string") {
+      edit("appearance", "icon", { name: "custom", path: file, crop: null })
+      return
+    }
+    const image = new Image()
+    image.src = file.image
+    await image.decode()
+    const preview = createRef<HTMLCanvasElement>()
+    show({
+      title: "裁剪图标", confirm: "使用裁剪图标",
+      content: <IconCrop image={image} preview={preview} />,
+      submit: () => {
+        const crop = preview.current?.toDataURL("image/png").split(",")[1]
+        if (!crop) throw new Error("无法生成图标。")
+        edit("appearance", "icon", { name: "custom", path: file.path, crop })
+      },
+    })
+  }
+
+  function pageLink(name: SettingsTab) {
+    const { label, icon: Icon } = pages[name]
+    return (
+      <Button key={name} id={name + "-tab"} type="button" variant="ghost"
+        aria-current={tab === name ? "page" : undefined}
+        className="w-full justify-start gap-2.5 px-2.5 text-[13px] text-muted-foreground aria-[current=page]:bg-accent aria-[current=page]:text-accent-foreground"
+        onClick={() => choose(name)}><Icon aria-hidden="true" />{label}</Button>
+    )
+  }
+
+  const draft = snapshot?.draft
+  const page = pages[tab]
+  return (
+    <div className="grid h-full min-w-0 grid-rows-[auto_minmax(0,1fr)_auto] min-[600px]:grid-cols-[158px_minmax(0,1fr)] min-[600px]:grid-rows-[minmax(0,1fr)_auto]">
+      <aside className="border-b bg-chrome px-3 py-2.5 min-[600px]:row-span-2 min-[600px]:overflow-y-auto min-[600px]:border-r min-[600px]:border-b-0 min-[600px]:py-4">
+        <nav id="nav" aria-label="设置栏目" className="hidden min-[600px]:grid">
+          <div className="mb-1.5 px-2.5 text-[11px] font-medium text-muted-foreground">偏好设置</div>
+          {preferences.map(pageLink)}
+          <div className="mt-4 mb-1.5 px-2.5 text-[11px] font-medium text-muted-foreground">管理</div>
+          {links.map(({ id, label, icon: Icon }) => (
+            <Button key={id} type="button" data-feature={id} variant="ghost"
+              className="justify-start gap-2.5 px-2.5 text-[13px] text-muted-foreground"
+              onClick={() => run(() => request("feature", { name: id }))}><Icon aria-hidden="true" />{label}</Button>
+          ))}
+          {resources.map(pageLink)}
+        </nav>
+        <div className="flex items-center justify-between gap-2 min-[600px]:hidden">
+          <Label htmlFor="section-picker">设置栏目</Label>
+          <NativeSelect id="section-picker" size="sm" value={tab} onChange={event => {
+            const value = event.target.value
+            if (value.startsWith("feature:")) run(() => request("feature", { name: value.slice(8) }))
+            else choose(value as SettingsTab)
+          }}>
+            {[...preferences, ...resources].map(name => <NativeSelectOption key={name} value={name}>{pages[name].label}</NativeSelectOption>)}
+            {links.map(({ id, label }) => <NativeSelectOption key={id} value={"feature:" + id}>{label}</NativeSelectOption>)}
+          </NativeSelect>
+        </div>
+      </aside>
+      <main ref={main} className="min-w-0 overflow-y-auto [scrollbar-width:thin]">
+        <div className="mx-auto grid min-w-0 max-w-3xl gap-4 px-3.5 py-4 min-[600px]:px-6 min-[600px]:py-5">
+          <PanelHeading title={page.label} icon={page.icon} />
+          <div hidden={tab !== "scripts"}><Scripts /></div>
+          <AboutSettings active={tab === "about"} />
+          {draft && tab !== "scripts" && tab !== "about" && <form id={tab === "ads" ? "ad-settings" : tab + "-settings"}
+            className="grid min-w-0 gap-3"
+            inert={busy} onSubmit={event => {
+              event.preventDefault()
+              run(() => save())
+            }}>
+            {tab === "window" && <WindowSettings draft={draft.window} edit={edit} />}
+            {tab === "appearance" && <AppearanceSettings draft={draft.appearance} edit={edit} pickIcon={pickIcon} run={run} />}
+            {tab === "browser" && <BrowserSettings draft={draft.browser} edit={edit} feedback={proxyFeedback}
+              restart={() => run(async () => {
+                if (!await save()) return
+                try { await request("proxy_restart") }
+                catch (error) { setProxyFeedback({ text: message(error), error: true }) }
+              })} />}
+            {tab === "ads" && <AdsSettings draft={draft.ads} edit={edit} run={run} />}
+            {tab === "hotkeys" && <HotkeysSettings draft={draft.hotkeys} edit={edit} />}
+            <button type="submit" className="sr-only" tabIndex={-1}>应用设置</button>
+          </form>}
+        </div>
+      </main>
+      <footer id="settings-actions" className="flex min-w-0 flex-wrap items-center justify-end gap-2 border-t bg-card px-3.5 py-2.5 min-[600px]:px-5">
+        <div className="w-full min-[600px]:mr-auto min-[600px]:w-auto min-[600px]:flex-1 empty:hidden">
+          {feedback && <Status id="settings-status" feedback={feedback} />}
+        </div>
+        <Button type="button" id="settings-close" variant="ghost" disabled={busy} onClick={() => run(() => request("close_settings"))}>关闭</Button>
+        <Button type="button" id="settings-apply" variant="outline" disabled={busy || !draft} onClick={() => run(() => save())}>应用</Button>
+        <Button type="button" id="settings-save-close" disabled={busy || !draft} onClick={() => run(() => save(true))}>保存并关闭</Button>
+      </footer>
+    </div>
+  )
+}

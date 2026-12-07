@@ -4,20 +4,17 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
-    ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    ExecuteScriptCompletedHandler, FocusChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
     NavigationCompletedEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
+    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
+    ZoomFactorChangedEventHandler,
 };
-use windows::{
-    core::{Interface, BOOL, PWSTR},
-    Win32::UI::Controls::EM_SETSEL,
-};
+use windows::core::{Interface, BOOL, PWSTR};
 
 pub(super) struct Tab {
     id: usize,
-    button: HWND,
-    tooltip: HWND,
-    tooltip_text: HSTRING,
+    title: String,
+    url: String,
     target: String,
     popup: Option<PopupRequest>,
     reopens: Option<usize>,
@@ -40,6 +37,27 @@ pub(super) enum Popup {
     Tab(String, PopupRequest),
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SearchEngine {
+    #[default]
+    Google,
+    Bing,
+    Baidu,
+    DuckDuckGo,
+}
+
+impl SearchEngine {
+    fn query_prefix(&self) -> &'static str {
+        match self {
+            Self::Google => "https://www.google.com/search?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+            Self::Baidu => "https://www.baidu.com/s?wd=",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+        }
+    }
+}
+
 pub(super) struct PopupRequest {
     args: ICoreWebView2NewWindowRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
@@ -49,6 +67,52 @@ impl Drop for PopupRequest {
     fn drop(&mut self) {
         unsafe {
             let _ = self.deferral.Complete();
+        }
+    }
+}
+
+struct Startup {
+    environment: ICoreWebView2Environment,
+    targets: Vec<String>,
+    active: usize,
+}
+
+thread_local! {
+    static STARTUP: RefCell<Option<Startup>> = const { RefCell::new(None) };
+}
+
+pub(super) unsafe fn finish_begin(hwnd: HWND) {
+    let Some(Startup {
+        environment,
+        targets,
+        active,
+    }) = STARTUP.with(RefCell::take)
+    else {
+        return;
+    };
+    let Some((window, dark)) = APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref()?;
+        Some((app.chrome.window.clone(), app.preferences.dark_theme))
+    }) else {
+        return;
+    };
+    // Creating the Wry controller pumps native messages. Keep APP available for those messages.
+    match chrome::Chrome::create_view(window, &environment, dark) {
+        Ok(view) => mutate(|app| {
+            app.chrome.install(view);
+            app.environment = Some(environment);
+            let focus_address = app.address_focus;
+            for target in targets {
+                app.new_tab(target, false);
+            }
+            if !app.tabs.is_empty() {
+                app.switch_tab(active.min(app.tabs.len() - 1), focus_address);
+            }
+        }),
+        Err(error) => {
+            mutate(|app| app.startup_error(&error));
+            show_error(hwnd, &error);
         }
     }
 }
@@ -66,16 +130,16 @@ pub(super) unsafe fn begin(
         move |result, env| {
             let ready = result.and_then(|_| env.ok_or_else(|| Error::from(E_POINTER)));
             match ready {
-                Ok(env) => mutate(|app| {
-                    app.environment = Some(env);
-                    let focus_address = app.address_focus;
-                    for target in targets {
-                        app.new_tab(target, false);
-                    }
-                    if !app.tabs.is_empty() {
-                        app.switch_tab(active.min(app.tabs.len() - 1), focus_address);
-                    }
-                }),
+                Ok(environment) => {
+                    STARTUP.with(|slot| {
+                        slot.replace(Some(Startup {
+                            environment,
+                            targets,
+                            active,
+                        }))
+                    });
+                    PostMessageW(Some(hwnd), chrome::INITIALIZE, WPARAM(0), LPARAM(0))?;
+                }
                 Err(error) => {
                     let error = if error.code().0 as u32 == 0x8007139F {
                         Error::new(error.code(), "WebView2 配置仍被其他 TrayChrome 实例占用。关闭共享此浏览器数据的实例后再重试。")
@@ -113,6 +177,37 @@ pub(super) unsafe fn begin(
     CreateCoreWebView2EnvironmentWithOptions(None, profile, &options, &handler)
 }
 
+pub(super) unsafe fn bind_shortcuts(
+    controller: &ICoreWebView2Controller,
+    hwnd: HWND,
+) -> Result<()> {
+    controller.add_AcceleratorKeyPressed(
+        &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                let mut key = 0;
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut key)?;
+                if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    if let Some(action) = shortcut(key) {
+                        args.SetHandled(true)?;
+                        let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                        args.PhysicalKeyStatus(&mut status)?;
+                        if !status.WasKeyDown.as_bool() {
+                            PostMessageW(Some(hwnd), ACTION, WPARAM(action), LPARAM(0))?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    Ok(())
+}
+
 impl App {
     pub(super) unsafe fn browser_action(&mut self, action: usize) {
         match action {
@@ -134,12 +229,6 @@ impl App {
                 self.reveal_chrome();
                 self.address_focus = true;
                 self.restore_focus();
-            }
-            GO => {
-                let mut input = vec![0; GetWindowTextLengthW(self.toolbar.address) as usize + 1];
-                let length = GetWindowTextW(self.toolbar.address, &mut input) as usize;
-                let value = String::from_utf16_lossy(&input[..length]);
-                self.navigate_active(address_target(value.trim()));
             }
             BACK | FORWARD | RELOAD => {
                 if let Some(tab) = self.tabs.get(self.active) {
@@ -196,33 +285,11 @@ impl App {
         let id = self.next_tab;
         self.next_tab += 1;
         let hwnd = self.hwnd;
-        let button = match ui::control(
-            hwnd,
-            self.instance,
-            w!("BUTTON"),
-            w!("新标签页"),
-            id,
-            BS_OWNERDRAW as u32,
-        ) {
-            Ok(button) => button,
-            Err(error) => return show_error(hwnd, &error),
-        };
-        let _ = SetWindowSubclass(button, Some(tab_subclass), id, hwnd.0 as usize);
-        let tooltip = self.toolbar.tooltip;
-        let tooltip_text = tab_tooltip("新标签页", &target);
-        ui::tooltip_tool(
-            tooltip,
-            TTM_ADDTOOLW,
-            hwnd,
-            button,
-            PCWSTR(tooltip_text.as_ptr()),
-        );
         let previous = self.active_tab_id();
         self.tabs.push(Tab {
             id,
-            button,
-            tooltip,
-            tooltip_text,
+            title: String::new(),
+            url: target.clone(),
             status: Rc::new(RefCell::new(browser_status::Status::new(target.clone()))),
             target,
             popup,
@@ -378,6 +445,7 @@ impl App {
         page_display::apply_theme(&controller, self.preferences.dark_theme)?;
         if self.tabs[index].popup.is_none() {
             adblock::attach(&view, self.ad_filter.clone())?;
+            attach_start_page(&view)?;
         } else {
             view.add_WindowCloseRequested(
                 &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
@@ -390,27 +458,10 @@ impl App {
         if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
             settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
         }
-        controller.add_AcceleratorKeyPressed(
-            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
-                if let Some(args) = args {
-                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
-                    let mut key = 0;
-                    args.KeyEventKind(&mut kind)?;
-                    args.VirtualKey(&mut key)?;
-                    if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                        || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                    {
-                        if let Some(action) = shortcut(key) {
-                            args.SetHandled(true)?;
-                            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                            args.PhysicalKeyStatus(&mut status)?;
-                            if !status.WasKeyDown.as_bool() {
-                                PostMessageW(Some(hwnd), ACTION, WPARAM(action), LPARAM(0))?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
+        bind_shortcuts(&controller, hwnd)?;
+        controller.add_GotFocus(
+            &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                PostMessageW(Some(hwnd), chrome::PAGE_FOCUSED, WPARAM(id), LPARAM(0))
             })),
             &mut 0,
         )?;
@@ -608,7 +659,8 @@ impl App {
         let theme_changed = updated.dark_theme != self.preferences.dark_theme;
         let corners_changed = updated.rounded != self.preferences.rounded
             || updated.radius != self.preferences.radius;
-        let toolbar_changed = updated.bottom_toolbar != self.preferences.bottom_toolbar;
+        let toolbar_changed = updated.bottom_toolbar != self.preferences.bottom_toolbar
+            || updated.address_at_top != self.preferences.address_at_top;
         let ad_changed = updated.adblock != self.preferences.adblock;
         let ad_enabled_changed = updated.adblock.enabled != self.preferences.adblock.enabled;
         self.preferences = updated;
@@ -616,8 +668,7 @@ impl App {
             self.shape();
         }
         if toolbar_changed {
-            self.zoom_open = false;
-            self.cancel_opacity_preview();
+            self.dismiss_chrome();
             self.layout();
         }
         if theme_changed {
@@ -633,6 +684,7 @@ impl App {
                 None,
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
             );
+            self.layout();
         }
         if ad_changed {
             *self.ad_filter.borrow_mut() = adblock::Filter::new(&self.preferences.adblock);
@@ -690,8 +742,8 @@ impl App {
         }
         tab.zoom_site = site;
         tab.apply_zoom(self.preferences.mobile);
-        if index == self.active && GetFocus() != self.toolbar.zoom_input {
-            self.update_zoom_input();
+        if index == self.active {
+            self.layout();
         }
     }
 
@@ -723,12 +775,6 @@ impl App {
         preferences::site(&self.tabs.get(self.active)?.session_url())
     }
 
-    pub(super) unsafe fn update_zoom_input(&self) {
-        let value = preferences::zoom_text(self.page_zoom());
-        let _ = SetWindowTextW(self.toolbar.zoom_input, &HSTRING::from(&value));
-        self.toolbar.update_zoom_tip(self.hwnd, &value);
-    }
-
     pub(super) unsafe fn set_page_zoom(&mut self, factor: f64) {
         if let Some(site) = self.current_zoom_site() {
             match preferences::Preferences::update(&self.data_root, |prefs| {
@@ -749,7 +795,12 @@ impl App {
             tab.zoom = factor;
             tab.apply_zoom(self.preferences.mobile);
         }
-        self.update_zoom_input();
+        self.layout();
+    }
+
+    pub(super) unsafe fn submit_address(&mut self, value: &str, engine: SearchEngine) {
+        self.dismiss_chrome();
+        self.navigate_active(address_target(value.trim(), engine));
     }
 
     unsafe fn navigate_active(&mut self, target: String) {
@@ -842,7 +893,7 @@ impl App {
     unsafe fn switch_tab(&mut self, index: usize, focus_address: bool) {
         if self.active != index {
             self.clear_link_status();
-            self.zoom_open = false;
+            self.dismiss_chrome();
         }
         self.active = index;
         if self.find.open {
@@ -850,56 +901,30 @@ impl App {
         }
         instances::schedule(self.hwnd);
         self.address_focus = focus_address;
-        self.refresh_tab(self.tabs[index].id, true);
+        self.refresh_tab(self.tabs[index].id);
         self.refresh_zoom(self.tabs[index].id, true);
-        self.update_zoom_input();
         self.layout();
         if self.visible && !self.locked {
             self.restore_focus();
         }
     }
 
-    pub(super) unsafe fn refresh_tab(&mut self, id: usize, selected: bool) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+    pub(super) unsafe fn refresh_tab(&mut self, id: usize) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        let tab = &mut self.tabs[index];
-        let view = tab.controller.as_ref().and_then(core);
-        let (url, title) = view.as_ref().map_or_else(
-            || (tab.target.clone(), String::new()),
-            |view| page_details(view),
-        );
-        if !title.is_empty() {
-            let caption: String = title.chars().take(54).collect();
-            let _ = SetWindowTextW(tab.button, &HSTRING::from(caption));
-            let _ = InvalidateRect(Some(tab.button), None, false);
-        }
-        let tooltip_url = if url.is_empty() { &tab.target } else { &url };
-        let tip = tab_tooltip(&title, tooltip_url);
-        if tab.tooltip_text != tip {
-            ui::tooltip_tool(
-                tab.tooltip,
-                TTM_UPDATETIPTEXTW,
-                self.hwnd,
-                tab.button,
-                PCWSTR(tip.as_ptr()),
-            );
-            tab.tooltip_text = tip;
-        }
-        if index == self.active {
-            let url = if url.is_empty() { &tab.target } else { &url };
-            let displayed = if matches!(
-                url.as_str(),
-                "about:blank" | preferences::START_PAGE | preferences::BLANK_PAGE
-            ) {
-                ""
-            } else {
-                url
-            };
-            // Page title changes and a background tab load must not overwrite typed text.
-            if selected || GetFocus() != self.toolbar.address {
-                let _ = SetWindowTextW(self.toolbar.address, &HSTRING::from(displayed));
-            }
+        let (url, title) = tab.page_details();
+        let was_start = tab.is_start_page();
+        tab.url = if url.is_empty() {
+            tab.target.clone()
+        } else {
+            url
+        };
+        tab.title = title;
+        let left_start = was_start && !tab.is_start_page() && self.active_tab_id() == Some(id);
+        self.layout();
+        if left_start && self.visible && !self.locked && self.chrome.has_focus() {
+            self.restore_focus();
         }
     }
 
@@ -909,46 +934,33 @@ impl App {
 
     pub(super) unsafe fn restore_focus(&self) {
         if self.address_focus && !self.clean {
-            let _ = SetFocus(Some(self.toolbar.address));
-            SendMessageW(
-                self.toolbar.address,
-                EM_SETSEL,
-                Some(WPARAM(0)),
-                Some(LPARAM(-1)),
-            );
-        } else if let Some(controller) = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| tab.controller.as_ref())
-        {
-            let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            self.chrome.focus("address");
+        } else if self.tabs.get(self.active).is_some_and(Tab::is_start_page) {
+            self.chrome.focus("start-page");
+        } else {
+            self.chrome.cancel_focus();
+            if let Some(controller) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.controller.as_ref())
+            {
+                let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
         }
     }
 
     pub(super) unsafe fn on_move(&self) {
+        self.chrome.on_move();
         for controller in self.tabs.iter().filter_map(|tab| tab.controller.as_ref()) {
             let _ = controller.NotifyParentWindowPositionChanged();
         }
     }
 
-    unsafe fn drag_tab(&mut self, id: usize, point: POINT) {
-        let Some((dragging, origin)) = self.tab_drag else {
-            return;
-        };
-        let threshold = 6 * GetDpiForWindow(self.hwnd).max(96) as i32 / 96;
-        if self.locked || dragging != id || (point.x - origin).abs() < threshold {
-            return;
-        }
+    pub(super) unsafe fn reorder_tab(&mut self, id: usize, target: usize) {
         let Some(source) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        let Some(destination) = self.tabs.iter().position(|tab| {
-            if tab.id == id || !IsWindowVisible(tab.button).as_bool() {
-                return false;
-            }
-            let mut rect = RECT::default();
-            GetWindowRect(tab.button, &mut rect).is_ok() && PtInRect(&rect, point).as_bool()
-        }) else {
+        let Some(destination) = self.tabs.iter().position(|tab| tab.id == target) else {
             return;
         };
         let active = self.active_tab_id();
@@ -959,8 +971,8 @@ impl App {
             .iter()
             .position(|tab| Some(tab.id) == active)
             .unwrap_or(destination);
-        self.tab_drag = Some((id, point.x));
         self.layout();
+        instances::schedule(self.hwnd);
     }
 
     pub(super) fn active_tab_id(&self) -> Option<usize> {
@@ -979,129 +991,53 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active) {
             tab.status.borrow_mut().clear_link();
         }
-        unsafe { ui::place(self.toolbar.link_status, false, 0, 0, 0, 0) };
     }
 
     pub(super) unsafe fn layout(&self) {
         let mut client = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut client);
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
-        let px = |v| v * dpi / 96;
-        self.toolbar.update_fonts(dpi);
         let tab = self.tabs.get(self.active);
-        let loading = tab.and_then(|tab| tab.status.borrow().loading_text());
-        let loading_height = if loading.is_some() { px(24) } else { 0 };
-        let bottom = self.bottom_toolbar();
-        let mut bands = ui::Bands::new(
-            dpi,
-            client.bottom,
-            self.clean,
-            self.tabs.len(),
-            !bottom.is_empty(),
-        );
-        self.toolbar.arrange(client.right, &bands, self, &bottom);
-        let edge = bands.edge;
-        let loading_y = (bands.web_bottom - loading_height).max(bands.web_top);
-        if let Some((text, delay)) = loading.as_ref() {
-            let _ = SetWindowTextW(self.toolbar.loading, &HSTRING::from(text));
-            if let Some(delay) = delay.filter(|_| self.visible) {
-                SetTimer(Some(self.hwnd), browser_status::SLOW_TIMER, delay, None);
-            }
+        let start = tab.is_some_and(Tab::is_start_page);
+        let loading = tab
+            .filter(|_| !start)
+            .and_then(|tab| tab.status.borrow().loading_text());
+        if let Some(delay) = loading
+            .as_ref()
+            .and_then(|(_, delay)| *delay)
+            .filter(|_| self.visible)
+        {
+            SetTimer(Some(self.hwnd), browser_status::SLOW_TIMER, delay, None);
         } else {
             let _ = KillTimer(Some(self.hwnd), browser_status::SLOW_TIMER);
         }
-        ui::place(
-            self.toolbar.loading,
-            loading.is_some(),
-            edge,
-            loading_y,
-            (client.right - edge * 2).max(0),
-            loading_height,
-        );
-        bands.web_bottom = loading_y;
-        let tabs_y = edge + bands.row;
-        if self.find.open {
-            let left = edge + px(4);
-            let top = bands.web_top;
-            let row = px(28);
-            let right = client.right - edge;
-            let button = px(25);
-            let count = px(58);
-            ui::place(
-                self.toolbar.find_input,
-                true,
-                left,
-                top + px(3),
-                (right - left - button * 3 - count).max(1),
-                row - px(6),
-            );
-            ui::place(
-                self.toolbar.find_count,
-                true,
-                right - button * 3 - count,
-                top,
-                count,
-                row,
-            );
-            for (offset, control) in [
-                self.toolbar.find_close,
-                self.toolbar.find_next,
-                self.toolbar.find_previous,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ui::place(
-                    control,
-                    true,
-                    right - (offset as i32 + 1) * button,
-                    top,
-                    button,
-                    row,
-                );
-            }
-            bands.web_top = (top + row).min(bands.web_bottom);
+        let status = tab
+            .filter(|_| self.visible && !self.locked)
+            .map(|tab| {
+                tab.status
+                    .borrow()
+                    .link()
+                    .chars()
+                    .take(400)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let caption = if !status.is_empty() {
+            status
         } else {
-            for control in [
-                self.toolbar.find_input,
-                self.toolbar.find_count,
-                self.toolbar.find_close,
-                self.toolbar.find_next,
-                self.toolbar.find_previous,
-            ] {
-                ui::place(control, false, 0, 0, 0, 0);
-            }
-        }
-        let tab_room = client.right - 2 * edge - bands.row;
-        let width = (tab_room / self.tabs.len().max(1) as i32).clamp(px(68), px(180));
-        let fit = (tab_room / width).max(1) as usize;
-        let start = (self.active + 1).saturating_sub(fit);
-        let show_tabs = bands.tab_height > 0;
-        ui::place(
-            self.toolbar.add,
-            show_tabs,
-            client.right - edge - bands.row,
-            tabs_y,
-            bands.row,
-            bands.tab_height,
-        );
+            loading
+                .as_ref()
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default()
+        };
+        let bands = ui::Bands::new(self, client, dpi, &caption);
         for (index, tab) in self.tabs.iter().enumerate() {
-            let display = show_tabs && (start..start + fit).contains(&index);
-            let x = edge + width * index.saturating_sub(start) as i32;
-            ui::place(tab.button, display, x, tabs_y, width, bands.tab_height);
-            if display {
-                let _ = InvalidateRect(Some(tab.button), None, true);
-            }
             if let Some(controller) = &tab.controller {
-                let bounds = RECT {
-                    left: edge,
-                    top: bands.web_top,
-                    right: (client.right - edge).max(edge),
-                    bottom: bands.web_bottom,
-                };
-                let _ = controller.SetBounds(bounds);
-                let web_visible =
-                    self.visible && index == self.active && bounds.bottom > bounds.top;
+                let _ = controller.SetBounds(bands.page);
+                let web_visible = (self.visible || self.visibility_fade.is_some())
+                    && index == self.active
+                    && !start
+                    && bands.page.bottom > bands.page.top;
                 if tab.web_visible.get() != Some(web_visible)
                     && controller.SetIsVisible(web_visible).is_ok()
                 {
@@ -1119,35 +1055,57 @@ impl App {
                 }
             }
         }
-        if let Some(tab) = tab.filter(|_| self.visible) {
+        let mut back = BOOL::default();
+        let mut forward = BOOL::default();
+        if let Some(tab) = tab {
             if let Some(view) = tab.controller.as_ref().and_then(core) {
-                browser_status::request_presentation(&tab.status, &view, self.hwnd, tab.id);
+                if self.visible {
+                    browser_status::request_presentation(&tab.status, &view, self.hwnd, tab.id);
+                }
+                let _ = view.CanGoBack(&mut back);
+                let _ = view.CanGoForward(&mut forward);
             }
-            let status = tab.status.borrow();
-            let link = status.link();
-            if !self.locked && !link.trim().is_empty() {
-                let length = link.chars().count().min(400) as i32;
-                let width = px(16 + length * 7).min(client.right - edge * 2);
-                let height = px(23);
-                let text: String = link.chars().take(400).collect();
-                let _ = SetWindowTextW(self.toolbar.link_status, &HSTRING::from(text));
-                let _ = SetWindowPos(
-                    self.toolbar.link_status,
-                    Some(HWND_TOP),
-                    edge,
-                    bands.web_bottom - height,
-                    width,
-                    height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            } else {
-                ui::place(self.toolbar.link_status, false, 0, 0, 0, 0);
-            }
-        } else {
-            ui::place(self.toolbar.link_status, false, 0, 0, 0, 0);
         }
-        self.toolbar.arrange_quick_panel(self, client, &bottom, dpi);
-        let _ = InvalidateRect(Some(self.hwnd), None, true);
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                json!({
+                    "id": tab.id,
+                    "title": tab.title,
+                    "url": displayed_url(&tab.url),
+                })
+            })
+            .collect();
+        let dip = |value: i32| f64::from(value) * 96.0 / f64::from(dpi);
+        let rectangle = |rect: RECT| {
+            [
+                dip(rect.left),
+                dip(rect.top),
+                dip(rect.right - rect.left),
+                dip(rect.bottom - rect.top),
+            ]
+        };
+        self.chrome.set_visible(
+            self.visibility_fade.is_some()
+                || self.visible
+                    && (start || !self.clean || self.find.open || bands.status.is_some()),
+        );
+        self.chrome.render(client, &bands, start, json!({
+            "tabs": tabs, "active": self.active_tab_id(), "url": tab.map_or("", |tab| displayed_url(&tab.url)),
+            "back": back.as_bool(), "forward": forward.as_bool(), "loading": loading.is_some(),
+            "top": self.preferences.address_at_top, "dark": self.preferences.dark_theme, "clean": self.clean,
+            "pinned": self.pinned, "mobile": self.preferences.mobile, "proxyPending": self.proxy_pending(),
+            "find": self.find.open, "findTerm": self.find.term, "findCount": self.find.count,
+            "opacity": self.displayed_opacity(), "zoom": preferences::zoom_text(self.page_zoom()),
+            "quick": self.preferences.bottom_toolbar,
+            "sheetKind": if self.more_open { "more" } else if self.zoom_open { "zoom" } else { "opacity" },
+            "sheet": bands.sheet.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,
+            "startArea": start.then(|| rectangle(bands.page)),
+            "layout": {
+                "edge": dip(bands.page.left), "nav": ui::NAV, "tabs": ui::TABS, "find": ui::FIND_ROW,
+            }
+        }));
     }
 
     pub(super) unsafe fn mute_tabs(&mut self, hide: bool) {
@@ -1278,96 +1236,7 @@ unsafe fn menu_action(
     Ok(item)
 }
 
-unsafe extern "system" fn tab_subclass(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    data: usize,
-) -> LRESULT {
-    match msg {
-        WM_LBUTTONDOWN | WM_MOUSEMOVE => {
-            let mut point = POINT::default();
-            if GetCursorPos(&mut point).is_ok() {
-                if msg == WM_LBUTTONDOWN {
-                    mutate(|app| app.tab_drag = Some((id, point.x)));
-                } else if wparam.0 & 1 != 0 && GetCapture() == hwnd {
-                    mutate(|app| app.drag_tab(id, point));
-                }
-            }
-        }
-        WM_LBUTTONUP | WM_CAPTURECHANGED => mutate(|app| app.tab_drag = None),
-        WM_MOUSEWHEEL if scroll_tabs_at_cursor(HWND(data as *mut _), wparam, lparam) => {
-            return LRESULT(0)
-        }
-        _ => {}
-    }
-    if msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU {
-        let _ = PostMessageW(Some(HWND(data as *mut _)), TAB_MENU, WPARAM(id), LPARAM(0));
-        return LRESULT(0);
-    }
-    if msg == WM_MBUTTONUP {
-        let top = HWND(data as *mut _);
-        mutate(|app| {
-            if app.hwnd == top {
-                if let Some(index) = app.tabs.iter().position(|tab| tab.id == id) {
-                    app.close_tab(index);
-                }
-            }
-        });
-        return LRESULT(0);
-    }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
-}
-
-pub(super) unsafe fn scroll_tabs_at_cursor(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
-    let delta = (wparam.0 >> 16) as i16;
-    if delta == 0 {
-        return false;
-    }
-    let point = POINT {
-        x: lparam.0 as i16 as i32,
-        y: (lparam.0 >> 16) as i16 as i32,
-    };
-    let mut handled = false;
-    mutate(|app| {
-        if app.hwnd != hwnd || app.clean || app.locked || app.tabs.len() < 2 {
-            return;
-        }
-        let mut add = RECT::default();
-        if GetWindowRect(app.toolbar.add, &mut add).is_err()
-            || point.y < add.top
-            || point.y >= add.bottom
-        {
-            return;
-        }
-        handled = true;
-        if app
-            .tab_wheel
-            .is_some_and(|previous| previous.elapsed().as_millis() < 150)
-        {
-            return;
-        }
-        app.tab_wheel = Some(std::time::Instant::now());
-        app.browser_action(if delta > 0 { PREVIOUS } else { NEXT });
-    });
-    handled
-}
-
-pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
-    let Some(button) = APP.with(|cell| {
-        cell.borrow().as_ref().and_then(|app| {
-            app.tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .map(|tab| tab.button)
-        })
-    }) else {
-        return;
-    };
-    let mut anchor = RECT::default();
-    let _ = GetWindowRect(button, &mut anchor);
+pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize, anchor: POINT, align: TRACK_POPUP_MENU_FLAGS) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("刷新标签页"));
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("复制标签页"));
@@ -1375,15 +1244,7 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("关闭其他标签页"));
     let _ = AppendMenuW(menu, MF_STRING, 5, w!("用新窗口打开"));
     let _ = AppendMenuW(menu, MF_STRING, 6, w!("关闭右侧标签页"));
-    let action = library::pick_themed(
-        hwnd,
-        menu,
-        POINT {
-            x: anchor.left,
-            y: anchor.bottom,
-        },
-        TPM_RIGHTBUTTON,
-    );
+    let action = library::pick_themed(hwnd, menu, anchor, TPM_RIGHTBUTTON | align);
     mutate(|app| {
         let Some(index) = app.tabs.iter().position(|tab| tab.id == id) else {
             return;
@@ -1425,6 +1286,11 @@ pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize) {
 }
 
 impl Tab {
+    fn is_start_page(&self) -> bool {
+        self.url == preferences::START_PAGE
+            || (self.url == "about:blank" && self.target == preferences::START_PAGE)
+    }
+
     pub(super) unsafe fn close(self) {
         if let Some(runtime) = &self.scripts {
             runtime.cancel_requests();
@@ -1432,16 +1298,6 @@ impl Tab {
         if let Some(controller) = self.controller {
             let _ = controller.Close();
         }
-        if let Ok(parent) = GetParent(self.button) {
-            ui::tooltip_tool(
-                self.tooltip,
-                TTM_DELTOOLW,
-                parent,
-                self.button,
-                PCWSTR::null(),
-            );
-        }
-        let _ = DestroyWindow(self.button);
     }
 
     unsafe fn apply_zoom(&self, mobile: bool) {
@@ -1515,17 +1371,14 @@ impl Tab {
     }
 }
 
-fn tab_tooltip(title: &str, url: &str) -> HSTRING {
-    let title = title.split('\0').next().unwrap_or_default();
-    let title = if title.is_empty() {
-        "新标签页"
+fn displayed_url(url: &str) -> &str {
+    if matches!(
+        url,
+        "about:blank" | preferences::START_PAGE | preferences::BLANK_PAGE
+    ) {
+        ""
     } else {
-        title
-    };
-    if data::is_http_url(url) && url != preferences::START_PAGE {
-        HSTRING::from(format!("{title}\r\n{url}"))
-    } else {
-        HSTRING::from(title)
+        url
     }
 }
 
@@ -1540,23 +1393,49 @@ unsafe fn page_details(view: &ICoreWebView2) -> (String, String) {
 }
 
 unsafe fn navigate(view: &ICoreWebView2, target: &str) -> Result<()> {
-    if target == preferences::BLANK_PAGE {
-        return view.Navigate(w!("about:blank"));
-    }
-    if matches!(target, "about:blank" | preferences::START_PAGE) {
-        let page = include_str!("../../Resources/start-page.html")
-            .replace(" autofocus required", " required");
-        view.NavigateToString(&HSTRING::from(page))
-    } else {
-        view.Navigate(&HSTRING::from(target))
-    }
+    let url = match target {
+        preferences::BLANK_PAGE => "about:blank",
+        "about:blank" => preferences::START_PAGE,
+        target => target,
+    };
+    view.Navigate(&HSTRING::from(url))
+}
+
+unsafe fn attach_start_page(view: &ICoreWebView2) -> Result<()> {
+    let environment = view.cast::<ICoreWebView2_2>()?.Environment()?;
+    // Keep an ordinary history entry for the start surface, which is rendered by Tauri.
+    view.AddWebResourceRequestedFilter(
+        w!("https://traychrome.invalid/*"),
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    )?;
+    view.add_WebResourceRequested(
+        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri = PWSTR::null();
+            args.Request()?.Uri(&mut uri)?;
+            if CoTaskMemPWSTR::from(uri).to_string() == preferences::START_PAGE {
+                let html = "<!doctype html><meta charset=utf-8><title>新标签页</title>".as_bytes();
+                let stream =
+                    SHCreateMemStream(Some(html)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+                let response = environment.CreateWebResourceResponse(
+                    &stream,
+                    200,
+                    w!("OK"),
+                    w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'"),
+                )?;
+                args.SetResponse(&response)?;
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )
 }
 
 fn core(controller: &ICoreWebView2Controller) -> Option<ICoreWebView2> {
     unsafe { controller.CoreWebView2().ok() }
 }
 
-fn address_target(input: &str) -> String {
+fn address_target(input: &str, engine: SearchEngine) -> String {
     if input.is_empty() {
         return "about:blank".into();
     }
@@ -1585,5 +1464,5 @@ fn address_target(input: &str) -> String {
             let _ = write!(query, "%{byte:02X}");
         }
     }
-    format!("https://www.google.com/search?q={query}")
+    format!("{}{query}", engine.query_prefix())
 }

@@ -1,0 +1,93 @@
+import { invoke } from "@tauri-apps/api/core"
+import { useEffect, useEffectEvent } from "react"
+
+export type Panel = "bookmarks" | "history" | "scripts" | "groups"
+export type SettingsTab = "window" | "hotkeys" | "about" | "scripts" | "browser" | "appearance" | "ads"
+
+export type ManagerEvent =
+  | { event: "theme_changed"; dark: boolean }
+  | { event: "settings_tab"; tab: SettingsTab; icon: boolean }
+  | { event: "icon_settings" | "bookmarks_changed" | "groups_activated" }
+  | { event: "ad_toggled"; enabled: boolean }
+  | { event: "proxy_toggled"; enabled: boolean; pending: boolean }
+  | { event: "opacity_changed"; value: number }
+  | { event: "hotkeys_changed"; settings: Record<string, unknown> }
+  | { event: "script_install"; url: string }
+  | { event: "bookmark_edit"; id: string }
+
+type Reply = { id: number; data?: unknown; error?: string }
+type Context = { panel: Panel; dark: boolean; tab: SettingsTab }
+
+declare global {
+  interface Window {
+    trayChromeManager?: Context
+    receiveManager: (data: ManagerEvent | Reply) => void
+    request: typeof request
+  }
+}
+
+const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+const events = new EventTarget()
+let serial = 0
+
+export function request<T = unknown>(op: string, args: Record<string, unknown> = {}): Promise<T> {
+  const id = ++serial
+  return new Promise<T>((resolve, reject) => {
+    pending.set(id, { resolve: value => resolve(value as T), reject })
+    invoke("manager_request", { request: { id, op, args } }).catch(error => {
+      pending.delete(id)
+      reject(new Error(String(error)))
+    })
+  })
+}
+
+window.request = request
+window.receiveManager = data => {
+  if ("event" in data) {
+    if (data.event === "theme_changed") setTheme(data.dark)
+    events.dispatchEvent(new CustomEvent("manager", { detail: data }))
+    return
+  }
+  const call = pending.get(data.id)
+  if (!call) return
+  pending.delete(data.id)
+  if (data.error) call.reject(new Error(data.error))
+  else call.resolve(data.data)
+}
+
+export function useManagerEvent(callback: (event: ManagerEvent) => void) {
+  const onEvent = useEffectEvent(callback)
+  useEffect(() => {
+    const handler = (event: Event) => onEvent((event as CustomEvent<ManagerEvent>).detail)
+    events.addEventListener("manager", handler)
+    return () => events.removeEventListener("manager", handler)
+  }, [])
+}
+
+export function setTheme(dark: boolean) {
+  document.documentElement.classList.toggle("dark", dark)
+}
+
+export function message(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function chooseFile(accept: string): Promise<File | undefined> {
+  return new Promise(resolve => {
+    const input = document.createElement("input")
+    input.type = "file"
+    input.accept = accept
+    input.onchange = () => resolve(input.files?.[0])
+    input.oncancel = () => resolve(undefined)
+    input.click()
+  })
+}
+
+export function download(name: string, value: string, type: string) {
+  const url = URL.createObjectURL(new Blob([value], { type }))
+  const link = document.createElement("a")
+  link.href = url
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}

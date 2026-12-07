@@ -1,37 +1,37 @@
 # TrayChrome Rust 重构版
 
-Windows x64 重构版，以独立的 Win32 原型为起点。窗口、托盘和全局快捷键使用 Win32，网页使用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。开发构建可能依赖 Visual C++ x64 运行库。下面的打包脚本会静态链接 VC++ 运行库。
+Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳和管理页，两个入口共用 shadcn/ui 组件与 Tailwind CSS 主题。Tauri 透明窗口使用前端动画控制显隐，网页和工具栏由 Windows 合成器一起淡入淡出。Win32 负责托盘、全局快捷键、整窗透明度和点击穿透。工具栏和网页标签共用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。开发构建可能依赖 Visual C++ x64 运行库。打包脚本会静态链接 VC++ 运行库，前端资源嵌入 EXE。
 
 ## 启动和操作
 
-在 `rust` 目录构建后，运行 `target\release\traychrome-rust.exe`。双击启动后驻留托盘，单击托盘图标或按显示 / 隐藏快捷键唤出窗口。命令行用 `--open` 直接显示窗口，显式指定网址或标签也会显示窗口。顶部是拖动、页内查找、地址、锁定和收起。底部是前进、后退、刷新、置顶、不透明度和更多，右下角也可以拖动窗口。新标签使用内置起始页。没有保存位置时，在鼠标所在屏幕的右下角打开 360×640 的窄窗（按 DPI 换算）。
+在 `rust` 目录构建后，运行 `target\release\traychrome-rust.exe`。双击启动后驻留托盘，单击托盘图标或按显示 / 隐藏快捷键唤出窗口。命令行用 `--open` 直接显示窗口，显式指定网址或标签也会显示窗口。导航栏默认在底部，包含窗口拖动柄、后退、前进、地址栏、刷新和「更多」。在「更多」中可以把地址栏移到顶部，或打开「设置 → 外观设置」调整位置和快捷项。新标签使用内置起始页。没有保存位置时，在鼠标所在屏幕的右下角打开 360×640 的窄窗（按 DPI 换算）。
 
 - `Ctrl+L` 或 `Ctrl+Shift+L` 聚焦地址栏，输入网址或搜索词后按 Enter。用 `Ctrl+F` 打开 WebView2 页内查找。
 - `Ctrl+T` 新建标签，`Ctrl+W` 关闭，`Ctrl+Shift+T` 重新打开最近关闭的网页。多标签时显示标签栏和 `+`，可悬停查看完整标题和网址，或拖动排序、中键关闭、右键刷新、复制和关闭标签。用 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换。
 - 网页弹窗在当前实例的新标签页打开。按住 `Ctrl+Shift` 并左键点击 HTTP/HTTPS 链接可用系统默认浏览器打开。
-- `Alt+←` / `Alt+→` 前进后退。右击底栏的后退或前进按钮，可从当前标签页的历史列表直接跳转。`Ctrl+R` / `F5` 刷新。
+- `Alt+←` / `Alt+→` 前进后退。右击导航栏的后退或前进按钮，可从当前标签页的历史列表直接跳转。`Ctrl+R` / `F5` 刷新。
 - `F12` 打开当前网页的开发者工具。
 - 从「更多 → 手机模式」切换手机和桌面浏览，默认使用手机模式。鼠标拖动或按住 Shift 拖动可以模拟触控手势。
-- 点底栏放大镜或「更多 → 缩放」，可用 − / + 和百分比输入框调整网页缩放。支持 30–300%，默认 80%，按网站主机名记忆，同站点的标签会一起更新。「设置 → 浏览器设置」里的网站缩放会随底部「应用」或「保存并关闭」一起保存。也可用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。
+- 点「更多 → 网页缩放」，可用 − / + 和百分比输入框调整网页缩放。支持 30–300%，默认 80%，按网站主机名记忆，同站点的标签会一起更新。「设置 → 浏览器设置」里的网站缩放会随底部「应用」或「保存并关闭」一起保存。也可用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。
 - 从「更多 → 代理」启用代理或打开代理设置。填写主机和端口，保存后选「重启实例（使代理生效）」。重启会重新载入当前标签并继续使用原 WebView2 数据目录。若其他实例占用同一目录，需先关闭这些实例。
-- 从「更多 → 暗色模式」或「设置 → 外观设置」切换主题。默认浅色，主窗口和管理器会一起切换，支持主题的网页也会跟随。
+- 从「更多 → 深色模式」或「设置 → 外观设置」切换主题。默认浅色，主窗口和管理器会一起切换，支持主题的网页也会跟随。
 - 托盘右键「广告拦截」可即时启停。到「设置 → 广告拦截」编辑每行一条的拦截规则和允许规则，也可加载内置规则。允许规则优先，初始关闭。
 - HTTP Basic Auth 登录框的「记住」按协议、主机和端口保存账号，密码由当前 Windows 用户的 DPAPI 加密。再次打开站点时自动填充，保存的密码失效时重新提示输入。网页右键「Tray Chrome 选项 → 清除本站保存的登录」可删除记忆。
 - `Ctrl+Shift+B` 切换极简模式，上下工具栏和标签栏一起收起。按 `Ctrl+L` 或 `Ctrl+T` 可恢复工具栏。拖动顶部边缘中间可移动极简窗口。
-- 点击底部百分比打开不透明度滑块。支持 1–100%，滑到 0% 时收起窗口，再唤回则恢复本次调节之前的不透明度。
+- 在「更多 → 窗口透明度」打开滑块。支持 1–100%，滑到 0% 时收起窗口，再唤回则恢复本次调节之前的不透明度。
 - `Ctrl+Alt+L` 切换点击穿透。锁定会置顶并将鼠标输入传给下层窗口，也可从托盘右键菜单解锁。
 - `Alt+X` 是老板键。隐藏时静音每个网页标签，并暂停顶层页面和同源 iframe 中的 HTML 音视频。唤回时恢复原静音状态，暂停的媒体由用户重新播放。
 - 默认快捷键被占用时，分别尝试 `Ctrl+Alt+Shift+L` 和 `Ctrl+Alt+Shift+B`。也可以用 `--instance-hotkey` 和 `--lock-hotkey` 配置固定组合键。
 - 使用同一数据目录的运行中实例会自动同步已保存的不透明度、显示 / 隐藏键、锁定键及老板键媒体设置。实例专用快捷键优先。全局组合键被占用时，实例保留当前绑定，等新组合键空出后重试。
-- 点窗口右上角的 × 收起到托盘。点托盘图标显示或收起，从托盘右键菜单选「退出」结束进程。
+- 从「更多 → 收起窗口」回到托盘。点托盘图标显示或收起，从托盘右键菜单选「退出」结束进程。
 
 网页数据保存在 `%LOCALAPPDATA%\TrayChromeRustPrototype\WebView2`。通过托盘菜单退出时，浏览器将窗口位置、尺寸、极简模式、HTTP(S) 标签顺序和选中项保存到 `session.json`，下次启动时恢复。并行运行的普通实例中，最先取得会话文件锁的实例保存会话。用 `--url` 或 `--tab` 启动的临时实例也可以保存共享设置。共享不透明度随设置即时保存，旧会话的不透明度仍可在首次读取时恢复。最近关闭列表保留本次运行内最多 20 个网页标签。
 
 ## 书签、历史、脚本和 App 组
 
-- 底栏星标和 `Ctrl+Shift+O` 都打开收藏菜单，可收藏当前页或进入独立的书签管理器。底栏菜单的顶层书签支持右键编辑、中键确认删除。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，也可用记事本打开配置文件并刷新列表。支持浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
-- 底栏时钟或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
-- 点底栏设置或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。脚本变更后刷新网页生效。原生跨域请求支持 GM_xmlhttpRequest 回调和 GM.xmlHttpRequest Promise。调用须声明对应的 @grant。设置 @connect 后，每次请求及重定向均按域名校验。默认附带目标站点的 WebView2 Cookie，anonymous: true 时不自动附带。匹配的 iframe 也可发起请求。请求使用 Windows 自带的 curl.exe。
+- 「更多 → 收藏夹」和 `Ctrl+Shift+O` 都打开收藏菜单，可收藏当前页或进入独立的书签管理器。收藏菜单的顶层书签支持右键编辑、中键确认删除。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，也可用记事本打开配置文件并刷新列表。支持浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
+- 「更多 → 历史记录」或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
+- 点「更多 → 设置」或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。脚本变更后刷新网页生效。原生跨域请求支持 GM_xmlhttpRequest 回调和 GM.xmlHttpRequest Promise。调用须声明对应的 @grant。设置 @connect 后，每次请求及重定向均按域名校验。默认附带目标站点的 WebView2 Cookie，anonymous: true 时不自动附带。匹配的 iframe 也可发起请求。请求使用 Windows 自带的 curl.exe。
 - 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。管理器会记住上次选中的组。导入会创建独立副本，可以复制成新组、在资源管理器中定位所选文件，或将所选组另存到指定路径。支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
 - Rust 默认把书签、历史、脚本和 App 组保存在 `%LOCALAPPDATA%\TrayChromeRustPrototype`。也可以用 `--data-directory <路径>` 启动指定的数据目录。
 
@@ -54,29 +54,33 @@ if ($import.ExitCode -eq 0) { & $exe --data-directory $destination --open }
 
 ## 构建
 
-在安装了 Visual Studio C++ 工具和 Windows SDK 的环境中运行。
+在安装了 Node.js 24、Visual Studio C++ 工具和 Windows SDK 的环境中，从 `rust` 目录运行。修改前端后重新执行 Vite 构建，再用 Cargo 嵌入生成的资源。
 
 ~~~powershell
 rustup toolchain install stable-x86_64-pc-windows-msvc
+npm --prefix frontend ci
+npm --prefix frontend run check
+npm --prefix frontend run build
 cargo +stable-x86_64-pc-windows-msvc build --release --locked
 ~~~
 
-在 `rust` 目录运行 `.\pack.ps1` 生成 Windows x64 发行包。压缩包、SHA-256 文件和解包后的 EXE 位于 `target\packages`。GitHub 发行标签使用 `rust-v<版本>`，附件使用脚本生成的 `TrayChrome-Rust-<版本>-win-x64.zip` 文件名。「设置 → 关于 → 检查更新」会查找带有该附件的正式发行，并在有新版时提供下载入口。
+在 `rust` 目录运行 `.\pack.ps1` 安装锁定的前端依赖、构建资源并生成 Windows x64 发行包。压缩包、SHA-256 文件和解包后的 EXE 位于 `target\packages`。GitHub 发行标签使用 `rust-v<版本>`，附件使用脚本生成的 `TrayChrome-Rust-<版本>-win-x64.zip` 文件名。「设置 → 关于 → 检查更新」会查找带有该附件的正式发行，并在有新版时提供下载入口。
 
 ## 复测
 
 启动和运行错误记录在 `%LOCALAPPDATA%\TrayChromeRustPrototype\logs`。
 
-桌面验收和性能脚本使用 Python 3.11+ 标准库。脚本会打开真实窗口并发送快捷键，验收脚本还会点击屏幕上的测试窗口。
+桌面验收使用 Python 3.11+、Node.js 24 和启用 desktop-test 的构建。脚本会在解锁的 Windows 桌面发出鼠标和键盘输入，并通过测试端口读取工具栏状态。性能脚本只需要 Python 3.11+。
 
 ~~~powershell
-$rust = '.\target\release\traychrome-rust.exe'
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --features desktop-test --target-dir target/library-test
+$rust = '.\target\library-test\release\traychrome-rust.exe'
 python .\scripts\desktop_check.py $rust --output .\target\session-smoke
 ~~~
 
 C# 对照用执行任务时的 TrayChrome 工作区源码快照，包含当时尚未提交的 WinForms 窗口宿主和标准 WebView2 控件，使用原仓库 pack.ps1 重新发布两种 Windows x64 版本。为避免测到用户的登录、插件或配置，使用独立发布目录和新的 WebView2 配置目录。
 
-把下面两个变量设为 C# 发行版可执行文件的完整路径，即可复测。
+把下面两个变量设为 C# 发行版可执行文件的完整路径，即可复测。比较两个 Rust 构建时，改用 --rust $rust --rust-baseline $oldRust。
 
 ~~~powershell
 python .\scripts\benchmark.py --rust $rust --cs-framework $csFramework --cs-self-contained $csSelfContained --output .\results\single-tab --tabs 1 --rounds 5

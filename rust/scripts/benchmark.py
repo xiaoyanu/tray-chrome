@@ -12,7 +12,7 @@ import tempfile
 import time
 
 from desktop_check import (
-    Fixture, KERNEL, PSAPI, USER, bounds, find_main, launch, press, signature, stop, visible, wait_for,
+    Fixture, KERNEL, PSAPI, USER, bounds, find_main, send_message, launch, press, signature, stop, visible, wait_for,
 )
 
 MIB = 1024**2
@@ -105,7 +105,7 @@ def stable_memory(pid, start_delay):
 
 
 def trial(variant, exe, number, run_dir, fixture, tab_count):
-    rust = variant == "rust"
+    rust = variant in ("rust", "rust_baseline")
     page = f"{variant.replace('_', '-')}-{number}"
     profile = run_dir / "profiles" / page
     started = time.perf_counter()
@@ -125,7 +125,11 @@ def trial(variant, exe, number, run_dir, fixture, tab_count):
         shown = stable_memory(proc.pid, 2)
         left, top, right, bottom = bounds(hwnd)
         seen_pids |= children(proc.pid)
-        press(0x11, 0x12, 0x10, 0x78)
+        if rust:
+            # Send the native command selected by the boss hotkey.
+            send_message(hwnd, 0x8002, 2, 0)
+        else:
+            press(0x11, 0x12, 0x10, 0x78)
         wait_for(lambda: not visible(hwnd), f"{page} hidden")
         hidden = stable_memory(proc.pid, 2)
         seen_pids |= children(proc.pid)
@@ -155,19 +159,22 @@ def trial(variant, exe, number, run_dir, fixture, tab_count):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rust", type=Path, required=True)
-    parser.add_argument("--cs-framework", type=Path, required=True)
-    parser.add_argument("--cs-self-contained", type=Path, required=True)
+    parser.add_argument("--rust-baseline", type=Path)
+    parser.add_argument("--cs-framework", type=Path)
+    parser.add_argument("--cs-self-contained", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--tabs", type=int, choices=(1, 3), default=1)
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("rounds must be positive")
-    variants = {
-        "rust": args.rust.resolve(),
-        "cs_framework": args.cs_framework.resolve(),
-        "cs_self_contained": args.cs_self_contained.resolve(),
-    }
+    variants = {"rust": args.rust.resolve()}
+    if args.rust_baseline and not (args.cs_framework or args.cs_self_contained):
+        variants["rust_baseline"] = args.rust_baseline.resolve()
+    elif not args.rust_baseline and args.cs_framework and args.cs_self_contained:
+        variants.update(cs_framework=args.cs_framework.resolve(), cs_self_contained=args.cs_self_contained.resolve())
+    else:
+        parser.error("supply --rust-baseline or both C# executables")
     for path in variants.values():
         if not path.is_file():
             parser.error(f"missing executable: {path}")

@@ -1,0 +1,23 @@
+body { background: var(--chrome); }
+
+.start-page {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  border-radius: 12px;
+  background: radial-gradient(ellipse at 50% 40%, var(--tint), transparent 76%), var(--background);
+}
+
+#tabs, #navigation, #find-bar {
+  position: absolute;
+  left: var(--edge);
+  right: var(--edge);
+}
+
+#tabs { bottom: calc(var(--edge) + var(--nav)); height: var(--tabs); }
+#navigation { bottom: var(--edge); height: var(--nav); }
+#find-bar { top: var(--edge); height: var(--find); }
+[data-dock="top"] #tabs { top: var(--edge); bottom: auto; }
+[data-dock="top"] #navigation { top: calc(var(--edge) + var(--tab-offset)); bottom: auto; }
+[data-dock="top"] #find-bar { top: calc(var(--edge) + var(--tab-offset) + var(--nav-offset)); }

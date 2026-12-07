@@ -113,7 +113,8 @@ unsafe extern "system" fn window_mouse(code: i32, message: WPARAM, data: LPARAM)
     }
 
     let event = message.0 as u32;
-    if matches!(event, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN) {
+    let button_down = matches!(event, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN);
+    if button_down {
         EXTERNAL_CLICK.with(|click| click.set(None));
     }
     let start_drag = event == WM_LBUTTONDOWN && GetAsyncKeyState(VK_MENU.0.into()) < 0;
@@ -121,28 +122,35 @@ unsafe extern "system" fn window_mouse(code: i32, message: WPARAM, data: LPARAM)
         && GetAsyncKeyState(VK_CONTROL.0.into()) < 0
         && GetAsyncKeyState(VK_SHIFT.0.into()) < 0
         && GetAsyncKeyState(VK_MENU.0.into()) >= 0;
-    if start_drag || open_external {
+    if button_down || open_external {
         let point = (*(data.0 as *const MSLLHOOKSTRUCT)).pt;
         let main = APP.with(|state| {
-            state.try_borrow().ok().and_then(|s| {
-                s.as_ref()
-                    .filter(|app| app.visible && !app.locked)
-                    .map(|app| (app.hwnd, app.clean, app.active_tab_id()))
-            })
+            let state = state.try_borrow().ok()?;
+            let app = state.as_ref().filter(|app| app.visible && !app.locked)?;
+            let dismiss_sheet =
+                button_down && (app.more_open || app.zoom_open || app.opacity_preview.is_some());
+            if !start_drag && !open_external && !dismiss_sheet {
+                return None;
+            }
+            let hit = WindowFromPoint(point);
+            if hit != app.hwnd && !IsChild(app.hwnd, hit).as_bool() {
+                return None;
+            }
+            if dismiss_sheet && !app.chrome.contains(hit) {
+                let _ = PostMessageW(Some(app.hwnd), chrome::PAGE_CLICKED, WPARAM(0), LPARAM(0));
+            }
+            Some((app.hwnd, app.clean, app.active_tab_id()))
         });
         if let Some((hwnd, clean, tab)) = main {
-            let hit = WindowFromPoint(point);
-            if hit == hwnd || IsChild(hwnd, hit).as_bool() {
-                if open_external {
-                    if let Some(id) = tab {
-                        // WebView2 can report the popup after the modifier keys have been released.
-                        EXTERNAL_CLICK.with(|click| click.set(Some((id, Instant::now()))));
-                    }
-                } else if clean {
-                    let packed = (point.x as u16 as u32) | (u32::from(point.y as u16) << 16);
-                    if PostMessageW(Some(hwnd), BEGIN, WPARAM(0), LPARAM(packed as isize)).is_ok() {
-                        return LRESULT(1);
-                    }
+            if open_external {
+                if let Some(id) = tab {
+                    // WebView2 can report the popup after the modifier keys have been released.
+                    EXTERNAL_CLICK.with(|click| click.set(Some((id, Instant::now()))));
+                }
+            } else if start_drag && clean {
+                let packed = (point.x as u16 as u32) | (u32::from(point.y as u16) << 16);
+                if PostMessageW(Some(hwnd), BEGIN, WPARAM(0), LPARAM(packed as isize)).is_ok() {
+                    return LRESULT(1);
                 }
             }
         }

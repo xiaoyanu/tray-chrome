@@ -59,6 +59,8 @@ impl App {
         self.reset_find();
         basic_auth::cancel(self.hwnd);
         manager::close_all();
+        self.dismiss_chrome();
+        self.chrome.close_view();
         self.environment = None;
         for tab in self.tabs.drain(..) {
             tab.close();

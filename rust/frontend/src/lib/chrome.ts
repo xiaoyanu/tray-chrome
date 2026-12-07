@@ -1,0 +1,59 @@
+import { invoke } from "@tauri-apps/api/core"
+import type { CSSProperties } from "react"
+
+export type Rectangle = [number, number, number, number]
+export type Tab = { id: number; title: string; url: string }
+
+export interface ChromeState {
+  tabs: Tab[]
+  active: number | null
+  url: string
+  back: boolean
+  forward: boolean
+  loading: boolean
+  top: boolean
+  dark: boolean
+  clean: boolean
+  pinned: boolean
+  mobile: boolean
+  proxyPending: boolean
+  find: boolean
+  findTerm: string
+  findCount: string
+  opacity: number
+  zoom: string
+  quick: string[]
+  sheetKind: "more" | "zoom" | "opacity"
+  sheet: Rectangle | null
+  statusArea: Rectangle | null
+  status: string
+  startArea: Rectangle | null
+  layout: { edge: number; nav: number; tabs: number; find: number }
+}
+
+declare global {
+  interface Window {
+    renderChrome: (state: ChromeState) => void
+    focusChrome: (id: string) => void
+    animateChromeVisibility: (id: number, from: number, to: number) => void
+  }
+}
+
+export function send(type: string, args: Record<string, unknown> = {}) {
+  void invoke("chrome", { request: { type, ...args } }).catch(error => {
+    console.error("TrayChrome", error)
+  })
+}
+
+export function action(name: string) {
+  send("action", { name })
+}
+
+export function place([left, top, width, height]: Rectangle): CSSProperties {
+  return { left, top, width, height }
+}
+
+export function anchor(element: Element, top: boolean): [number, number] {
+  const box = element.getBoundingClientRect()
+  return [Math.round(box.left), Math.round(top ? box.bottom : box.top)]
+}

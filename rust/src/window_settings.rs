@@ -1,9 +1,21 @@
 use super::*;
-use std::{io, path::Path, process::Command};
+use std::{
+    io,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
 use windows::core::BOOL;
-use windows::Win32::UI::Controls::TB_ENDTRACK;
 
 pub(super) const HOTKEY_DEFAULTS: [&str; 2] = ["Alt+X", "Ctrl+Alt+L"];
+pub(super) const VISIBILITY_TIMER: usize = 93;
+const VISIBILITY_TIMEOUT_MS: u32 = 320;
+
+pub(super) struct VisibilityFade {
+    id: u32,
+    pub level: u8,
+    deadline: Instant,
+}
 
 pub(super) struct OpacityPreview {
     value: u8,
@@ -319,11 +331,24 @@ impl App {
         );
     }
 
-    pub(super) unsafe fn show_animation(&self, hide: bool) -> bool {
+    pub(super) unsafe fn begin_visibility_fade(&mut self, target: u8) -> bool {
+        let from = self.visibility_fade.as_ref().map_or_else(
+            || {
+                if IsWindowVisible(self.hwnd).as_bool() {
+                    u8::MAX
+                } else {
+                    0
+                }
+            },
+            |fade| fade.level,
+        );
+        self.cancel_visibility_fade();
         let mut enabled = BOOL::default();
-        if !self.preferences.animation
+        if from == target
+            || !self.preferences.animation
             || self.locked
-            || self.opacity_preview.is_some()
+            || self.displayed_opacity() == 0
+            || IsIconic(self.hwnd).as_bool()
             || SystemParametersInfoW(
                 SPI_GETCLIENTAREAANIMATION,
                 0,
@@ -335,12 +360,67 @@ impl App {
         {
             return false;
         }
-        let flags = if hide {
-            AW_HIDE | AW_VER_POSITIVE
-        } else {
-            AW_ACTIVATE | AW_VER_NEGATIVE
+        let deadline = Instant::now() + Duration::from_millis(u64::from(VISIBILITY_TIMEOUT_MS));
+        if SetTimer(
+            Some(self.hwnd),
+            VISIBILITY_TIMER,
+            VISIBILITY_TIMEOUT_MS,
+            None,
+        ) == 0
+        {
+            return false;
+        }
+        self.visibility_serial = self.visibility_serial.wrapping_add(1);
+        let id = self.visibility_serial;
+        self.chrome.set_visible(true);
+        if !self.chrome.animate_visibility(id, from, target) {
+            self.cancel_visibility_fade();
+            return false;
+        }
+        self.visibility_fade = Some(VisibilityFade {
+            id,
+            level: from,
+            deadline,
+        });
+        self.apply_opacity();
+        true
+    }
+
+    pub(super) unsafe fn visibility_frame(&mut self, id: u32, level: u8) {
+        let Some(fade) = self.visibility_fade.as_mut().filter(|fade| fade.id == id) else {
+            return;
         };
-        ui::animate_window(self, flags)
+        let target = if self.visible { u8::MAX } else { 0 };
+        if level == target {
+            self.finish_visibility_fade();
+        } else if level != fade.level {
+            fade.level = level;
+            self.apply_opacity();
+        }
+    }
+
+    pub(super) unsafe fn check_visibility_timeout(&mut self) {
+        if self
+            .visibility_fade
+            .as_ref()
+            .is_some_and(|fade| Instant::now() >= fade.deadline)
+        {
+            self.finish_visibility_fade();
+        }
+    }
+
+    pub(super) unsafe fn cancel_visibility_fade(&mut self) {
+        self.visibility_fade = None;
+        let _ = KillTimer(Some(self.hwnd), VISIBILITY_TIMER);
+    }
+
+    pub(super) unsafe fn finish_visibility_fade(&mut self) {
+        self.cancel_visibility_fade();
+        if !self.visible {
+            self.finish_hide();
+        }
+        self.apply_opacity();
+        self.layout();
     }
 
     pub(super) fn displayed_opacity(&self) -> u8 {
@@ -358,12 +438,6 @@ impl App {
             .is_some_and(|preview| !preview.edited)
         {
             self.opacity_preview = Some(OpacityPreview::new(opacity));
-            SendMessageW(
-                self.toolbar.slider,
-                TBM_SETPOS,
-                Some(WPARAM(1)),
-                Some(LPARAM(opacity.into())),
-            );
         }
         self.draw_opacity();
         manager::opacity_changed(opacity);
@@ -371,22 +445,13 @@ impl App {
 
     unsafe fn draw_opacity(&self) {
         self.apply_opacity();
-        let percent = self.displayed_opacity();
-        let _ = SetWindowTextW(self.toolbar.opacity, &HSTRING::from(format!("{percent}%")));
-        let _ = SetWindowTextW(
-            self.toolbar.slider_label,
-            &HSTRING::from(format!("不透明度 {percent}%")),
-        );
-        let _ = InvalidateRect(Some(self.toolbar.opacity), None, false);
+        self.layout();
     }
 
-    pub(super) unsafe fn preview_opacity(&mut self, event: u32) {
+    pub(super) unsafe fn preview_opacity(&mut self, value: u8, commit: bool) {
         let Some(preview) = &mut self.opacity_preview else {
             return;
         };
-        let value = SendMessageW(self.toolbar.slider, TBM_GETPOS, None, None)
-            .0
-            .clamp(0, 100) as u8;
         if value == 0 {
             self.hide_immediately();
             return;
@@ -396,25 +461,27 @@ impl App {
             preview.edited = true;
             self.draw_opacity();
         }
-        if event == TB_ENDTRACK {
+        if commit {
             self.commit_opacity_preview();
         }
     }
 
     pub(super) unsafe fn commit_opacity_preview(&mut self) {
-        let Some(preview) = self.opacity_preview.take() else {
+        // Applying preferences can render the toolbar. Keep the slider visible and focused.
+        let Some(preview) = &self.opacity_preview else {
             return;
         };
-        if preview.edited && preview.value != self.opacity {
+        let value = preview.value;
+        if preview.edited && value != self.opacity {
             let saved = preferences::Preferences::update(&self.data_root, |prefs| {
-                prefs.opacity = Some(preview.value);
+                prefs.opacity = Some(value);
                 Ok(())
             });
             match saved {
                 Ok(prefs) => {
                     self.apply_shared_preferences(prefs);
-                    if self.opacity != preview.value {
-                        self.apply_saved_opacity(preview.value);
+                    if self.opacity != value {
+                        self.apply_saved_opacity(value);
                     }
                 }
                 Err(error) => show_error(
@@ -424,12 +491,6 @@ impl App {
             }
         }
         self.opacity_preview = Some(OpacityPreview::new(self.opacity));
-        SendMessageW(
-            self.toolbar.slider,
-            TBM_SETPOS,
-            Some(WPARAM(1)),
-            Some(LPARAM(self.opacity.into())),
-        );
         self.draw_opacity();
     }
 
@@ -598,8 +659,7 @@ impl App {
             command.args(["--opacity", &opacity.to_string()]);
         }
         command.spawn()?;
-        self.shutdown();
-        let _ = DestroyWindow(self.hwnd);
+        let _ = PostMessageW(Some(self.hwnd), chrome::EXIT_WINDOW, WPARAM(0), LPARAM(0));
         Ok(())
     }
 }

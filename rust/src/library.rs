@@ -25,11 +25,11 @@ thread_local! {
     static BOOKMARK_INPUT: RefCell<Option<BookmarkMenuInput>> = const { RefCell::new(None) };
 }
 
-fn snapshot() -> Option<(PathBuf, HWND)> {
+fn snapshot() -> Option<PathBuf> {
     APP.with(|state| {
         let state = state.try_borrow().ok()?;
         let app = state.as_ref()?;
-        Some((app.data_root.clone(), app.toolbar.bookmarks))
+        Some(app.data_root.clone())
     })
 }
 
@@ -241,23 +241,26 @@ unsafe fn bookmark_gesture(
 }
 
 pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
-    let Some((root, button)) = snapshot() else {
+    bookmark_menu_at(hwnd, None);
+}
+
+pub(super) unsafe fn bookmark_menu_at(hwnd: HWND, anchor: Option<(POINT, TRACK_POPUP_MENU_FLAGS)>) {
+    let Some(root) = snapshot() else {
         return;
     };
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
     let items = bookmark_entries(menu, &root, false);
-    let mut point = POINT::default();
-    let _ = GetCursorPos(&mut point);
-    let mut bounds = RECT::default();
-    if IsWindowVisible(button).as_bool() && GetWindowRect(button, &mut bounds).is_ok() {
-        point = POINT {
-            x: bounds.left,
-            y: bounds.top,
-        };
-    }
-    let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_BOTTOMALIGN, &items);
+    let (point, align) = anchor
+        .or_else(|| {
+            APP.with(|state| {
+                let state = state.borrow();
+                state.as_ref().map(|app| ui::toolbar_anchor(app))
+            })
+        })
+        .unwrap_or_default();
+    let (command, gesture) = pick_bookmark(hwnd, menu, point, align, &items);
     if let Some((index, gesture)) = gesture {
         bookmark_gesture(hwnd, &root, &items[index], gesture, false);
     } else if let Some(item) = command
@@ -271,7 +274,7 @@ pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
 }
 
 pub(super) unsafe fn tray_menu(hwnd: HWND) {
-    let Some((root, _)) = snapshot() else {
+    let Some(root) = snapshot() else {
         return;
     };
     let Ok(menu) = CreatePopupMenu() else {

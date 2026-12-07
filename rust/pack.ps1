@@ -9,13 +9,20 @@ $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 $version = (Select-String -LiteralPath $manifest -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"' |
     Select-Object -First 1).Matches[0].Groups[1].Value
 $name = "TrayChrome-Rust-$version-win-x64"
-$buildDirectory = Join-Path $PSScriptRoot 'target/package-build'
+$buildDirectory = Join-Path $PSScriptRoot 'target/tauri'
 $buildArguments = @("+stable-$target", 'build', '--manifest-path', $manifest, '--locked',
     '--release', '--target', $target, '--target-dir', $buildDirectory)
 if ($Offline) { $buildArguments += '--offline' }
 
 $previousFlags = $env:RUSTFLAGS
 try {
+    $frontend = Join-Path $PSScriptRoot 'frontend'
+    $installArguments = @('--prefix', $frontend, 'ci')
+    if ($Offline) { $installArguments += '--offline' }
+    & npm @installArguments
+    if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE" }
+    & npm --prefix $frontend run build
+    if ($LASTEXITCODE -ne 0) { throw "Vite build failed with exit code $LASTEXITCODE" }
     $env:RUSTFLAGS = '-C target-feature=+crt-static'
     & cargo @buildArguments
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }

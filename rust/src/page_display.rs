@@ -7,16 +7,7 @@ use webview2_com::{
 use windows::core::Interface;
 
 pub(super) unsafe fn apply_theme(controller: &ICoreWebView2Controller, dark: bool) -> Result<()> {
-    let scheme = if dark {
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
-    } else {
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
-    };
-    controller
-        .CoreWebView2()?
-        .cast::<ICoreWebView2_13>()?
-        .Profile()?
-        .SetPreferredColorScheme(scheme)?;
+    set_color_scheme(controller, dark)?;
     let shade = if dark { 0x2d } else { 0xff };
     controller
         .cast::<ICoreWebView2Controller2>()?
@@ -26,6 +17,22 @@ pub(super) unsafe fn apply_theme(controller: &ICoreWebView2Controller, dark: boo
             G: shade,
             B: shade,
         })
+}
+
+pub(super) unsafe fn set_color_scheme(
+    controller: &ICoreWebView2Controller,
+    dark: bool,
+) -> Result<()> {
+    let scheme = if dark {
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+    } else {
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+    };
+    controller
+        .CoreWebView2()?
+        .cast::<ICoreWebView2_13>()?
+        .Profile()?
+        .SetPreferredColorScheme(scheme)
 }
 
 const MOBILE_UA: PCWSTR = w!("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1");

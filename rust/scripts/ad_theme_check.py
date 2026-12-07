@@ -10,8 +10,8 @@ import subprocess
 import tempfile
 import threading
 
-from desktop_check import bounds, element, find_main, foreground, lift, rgb, send_message, stop, wait_for
-from library_check import ACTION, capture, click_label, devtools, eval_js, find_owned, panel
+from desktop_check import find_main, send_message, stop, wait_for
+from library_check import ACTION, ChromeUI, capture, checked, click_label, devtools, eval_js, fill_control, find_owned, panel, set_checked
 
 THEME, ADS, AD_SETTINGS = 40, 41, 42
 PAGE = b"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -81,18 +81,13 @@ def check(exe, output):
     def dark_mode(target):
         return eval_js(target, "matchMedia('(prefers-color-scheme: dark)').matches")
 
-    def wait_theme(hwnd, page, dark):
+    def ui_dark_mode(target):
+        return eval_js(target, "document.documentElement.classList.contains('dark')")
+
+    def wait_theme(port, hwnd, page, dark):
         wait_for(lambda: dark_mode(page) == dark, f"page {'dark' if dark else 'light'} preference")
-        more = element(hwnd, "更多")
-        lift(hwnd, -1)
-        foreground(hwnd)
-        left, top, _, _ = bounds(more)
-        point = left + 4, top + 6
-        expected = (45, 95) if dark else (215, 255)
-        wait_for(
-            lambda: all(expected[0] <= component <= expected[1] for component in rgb(point)),
-            "native toolbar changed theme",
-        )
+        ui = ChromeUI(port, hwnd)
+        wait_for(lambda: ui_dark_mode(ui.target) == dark, "Tauri toolbar changed theme")
 
     with (
         tempfile.TemporaryDirectory(prefix="traychrome-ad-theme-", ignore_cleanup_errors=True) as tmp,
@@ -107,7 +102,7 @@ def check(exe, output):
         try:
             proc, port = start("webview", url, root)
             hwnd, page = open_page(proc, port, url)
-            wait_theme(hwnd, page, False)
+            wait_theme(port, hwnd, page, False)
             capture(output, page, "page-light")
             assert request(page, "/ads/baseline") == (200, True)
 
@@ -116,20 +111,19 @@ def check(exe, output):
             assert request(page, "/uploads/ordinary") == (200, True)
 
             action(hwnd, THEME)
-            wait_theme(hwnd, page, True)
+            wait_theme(port, hwnd, page, True)
             capture(output, page, "page-dark")
             action(hwnd, AD_SETTINGS)
             settings = wait_for(lambda: panel(port, "scripts"), "settings window")
             wait_for(
-                lambda: eval_js(settings, """!document.getElementById('ad-settings').hidden
-                    && document.getElementById('ad-enabled').checked"""),
+                lambda: checked(settings, "#ad-enabled"),
                 "ad settings tab reflects tray switch",
             )
-            wait_for(lambda: dark_mode(settings), "settings uses dark theme")
+            wait_for(lambda: ui_dark_mode(settings), "settings uses dark theme")
             capture(output, settings, "ad-settings-dark")
-            block_rule = json.dumps(f"|{base}/sponsored-pixel^")
-            eval_js(settings, f"""document.getElementById('ad-rules').value += String.fromCharCode(10) + {block_rule};
-                document.getElementById('ad-allow').value = '/ads/approved';""")
+            rules = eval_js(settings, "document.getElementById('ad-rules').value")
+            fill_control(settings, "#ad-rules", rules + f"\n|{base}/sponsored-pixel^")
+            fill_control(settings, "#ad-allow", "/ads/approved")
             click_label(settings, "应用")
             wait_for(lambda: request(page, "/sponsored-pixel") == (204, False), "custom blocking rule active")
             assert request(page, "/ads/approved") == (200, True)
@@ -153,28 +147,27 @@ def check(exe, output):
             settings = wait_for(lambda: panel(port, "scripts"), "settings reopened")
             click_label(settings, "外观设置")
             wait_for(
-                lambda: eval_js(settings, """!document.getElementById('appearance-settings').hidden
-                    && document.getElementById('dark-theme').checked"""),
+                lambda: checked(settings, "#dark-theme"),
                 "appearance settings shows dark theme",
             )
-            eval_js(settings, "document.getElementById('dark-theme').checked=false")
+            set_checked(settings, "#dark-theme", False)
             click_label(settings, "应用")
-            wait_for(lambda: not dark_mode(settings), "settings uses light theme")
+            wait_for(lambda: not ui_dark_mode(settings), "settings uses light theme")
             capture(output, settings, "appearance-light")
-            wait_theme(hwnd, page, False)
+            wait_theme(port, hwnd, page, False)
             action(hwnd, THEME)
-            wait_theme(hwnd, page, True)
+            wait_theme(port, hwnd, page, True)
             action(hwnd, 3)
             assert proc.wait(timeout=15) == 0
 
             proc, port = start("fresh-webview", url, root)
             hwnd, page = open_page(proc, port, url)
-            wait_theme(hwnd, page, True)
+            wait_theme(port, hwnd, page, True)
             assert request(page, "/sponsored-pixel") == (204, False)
             assert request(page, "/ads/approved") == (200, True)
             assert request(page, "/ads/blocked") == (204, False)
             print("Ads: disabled by default, blocked on the network, allow priority, defaults, toggle and restart")
-            print("Theme: native toolbar, webpage and settings switch, dark theme restored after restart")
+            print("Theme: Tauri toolbar, webpage and settings switch, dark theme restored after restart")
         finally:
             if proc is not None:
                 stop(proc)

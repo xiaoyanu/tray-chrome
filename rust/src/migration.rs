@@ -78,10 +78,10 @@ impl LegacySettings {
         if let Some(items) = &self.bottom_toolbar_items {
             prefs.bottom_toolbar.clear();
             prefs.bottom_toolbar.extend(
-                preferences::TOOLBAR_ITEMS
+                preferences::QUICK_ACTIONS
                     .iter()
-                    .filter(|(name, _)| items.iter().any(|item| item == name))
-                    .map(|(name, _)| (*name).to_owned()),
+                    .filter(|name| items.iter().any(|item| item == **name))
+                    .map(|name| (*name).to_owned()),
             );
         }
         prefs.adblock.enabled = self.is_ad_block_enabled;

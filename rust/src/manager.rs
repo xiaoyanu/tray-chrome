@@ -7,20 +7,16 @@ use std::{
     path::Path,
     sync::{Mutex, OnceLock},
 };
-use webview2_com::{
-    CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
-    Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_2,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    },
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler,
+use tauri::{
+    webview::NewWindowResponse, AppHandle, Manager, Theme, Webview, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
-use windows::core::{Interface, PWSTR};
-const UI_URL: &str = "https://library.traychrome.invalid/";
+use webview2_com::CoTaskMemPWSTR;
+use windows::core::Interface;
 
+pub(super) const REQUEST: u32 = WM_APP + 42;
 const FILE_DIALOG: u32 = WM_APP + 41;
-const CLASS: PCWSTR = w!("TrayChromeRustManager");
+const CLASS: &str = "TrayChromeRustManager";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Panel {
@@ -40,12 +36,12 @@ impl Panel {
         }
     }
 
-    fn title(self) -> PCWSTR {
+    fn title(self) -> &'static str {
         match self {
-            Self::Bookmarks => w!("书签管理器"),
-            Self::History => w!("历史记录"),
-            Self::Settings => w!("设置"),
-            Self::Groups => w!("App 组管理"),
+            Self::Bookmarks => "书签管理器",
+            Self::History => "历史记录",
+            Self::Settings => "设置",
+            Self::Groups => "App 组管理",
         }
     }
 }
@@ -53,7 +49,7 @@ impl Panel {
 struct Window {
     hwnd: HWND,
     generation: u64,
-    controller: Option<ICoreWebView2Controller>,
+    view: WebviewWindow,
     install: Option<String>,
     bookmark_edit: Option<String>,
     settings_tab: SettingsTab,
@@ -85,11 +81,12 @@ impl SettingsTab {
 thread_local! {
     static WINDOWS: RefCell<HashMap<Panel, Window>> = RefCell::default();
     static FILE_REQUESTS: RefCell<Vec<FileRequest>> = const { RefCell::new(Vec::new()) };
+    static INBOX: RefCell<Vec<(String, Request)>> = const { RefCell::new(Vec::new()) };
     static NEXT_WINDOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Deserialize)]
-struct Request {
+pub(super) struct Request {
     id: u32,
     op: String,
     #[serde(default)]
@@ -196,205 +193,175 @@ unsafe fn open_at(panel: Panel, install: Option<String>, settings_tab: SettingsT
         }
         return;
     }
-    let Some((root, instance, environment)) = APP.with(|state| {
+    let Some((handle, root, environment, dark)) = APP.with(|state| {
         let state = state.borrow();
         let app = state.as_ref()?;
         Some((
+            app.chrome.window.app_handle().clone(),
             app.data_root.clone(),
-            app.instance,
             app.environment.clone()?,
+            app.preferences.dark_theme,
         ))
     }) else {
         return;
     };
-    let result = unsafe { create(panel, instance, &environment, root, install, settings_tab) };
+    let result = create(
+        panel,
+        &handle,
+        environment,
+        &root,
+        install,
+        settings_tab,
+        dark,
+    );
     if let Err(err) = result {
         show_error(HWND::default(), &err);
     }
 }
 
-unsafe fn create(
+fn create(
     panel: Panel,
-    instance: HINSTANCE,
-    environment: &ICoreWebView2Environment,
-    root: PathBuf,
+    handle: &AppHandle,
+    environment: ICoreWebView2Environment,
+    root: &Path,
     install: Option<String>,
     settings_tab: SettingsTab,
+    dark: bool,
 ) -> Result<()> {
-    let atom = RegisterClassW(&WNDCLASSW {
-        lpfnWndProc: Some(proc),
-        hInstance: instance,
-        hCursor: LoadCursorW(None, IDC_ARROW)?,
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 as usize + 1) as *mut _),
-        lpszClassName: CLASS,
-        ..Default::default()
-    });
-    if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-        return Err(Error::from_thread());
-    }
-    let hwnd = CreateWindowExW(
-        WS_EX_APPWINDOW,
-        CLASS,
-        panel.title(),
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        950,
-        670,
-        None,
-        None,
-        Some(instance),
-        None,
-    )?;
-    let generation = NEXT_WINDOW.with(|value| {
-        let next = value.get() + 1;
-        value.set(next);
+    let generation = NEXT_WINDOW.with(|sequence| {
+        let next = sequence.get() + 1;
+        sequence.set(next);
         next
+    });
+    let label = format!("manager-{}-{generation}", panel.page());
+    let background = if dark {
+        (21, 26, 34, 255)
+    } else {
+        (248, 250, 252, 255)
+    };
+    let context = json!({"panel":panel.page(),"dark":dark,"tab":settings_tab.id()});
+    let view = WebviewWindowBuilder::new(handle, label, WebviewUrl::App("manager.html".into()))
+        .title(panel.title())
+        .window_classname(CLASS)
+        .inner_size(820.0, 620.0)
+        .min_inner_size(360.0, 320.0)
+        .visible(false)
+        .center()
+        .theme(Some(theme(dark)))
+        .with_environment(environment)
+        .incognito(true)
+        .browser_accelerator_keys(false)
+        .disable_drag_drop_handler()
+        .devtools(false)
+        .background_color(background.into())
+        .initialization_script(format!("window.trayChromeManager = {context};"))
+        .on_navigation(|url| {
+            url.origin().ascii_serialization() == "http://tauri.localhost"
+                && url.path() == "/manager.html"
+        })
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()
+        .map_err(chrome::error)?;
+    set_webview_color_scheme(&view, dark);
+    let hwnd = view.hwnd().map_err(chrome::error)?;
+    if !unsafe { SetWindowSubclass(hwnd, Some(file_dialog_proc), 1, 0) }.as_bool() {
+        let error = Error::from_thread();
+        let _ = view.destroy();
+        return Err(error);
+    }
+    view.on_window_event(move |event| match event {
+        WindowEvent::Destroyed => {
+            WINDOWS.with(|windows| {
+                let mut windows = windows.borrow_mut();
+                if windows
+                    .get(&panel)
+                    .is_some_and(|window| window.generation == generation)
+                {
+                    windows.remove(&panel);
+                }
+            });
+            FILE_REQUESTS.with(|queue| {
+                queue
+                    .borrow_mut()
+                    .retain(|request| request.generation != generation);
+            });
+        }
+        WindowEvent::Focused(true) if panel == Panel::Groups && current(panel, generation) => {
+            post(panel, json!({"event":"groups_activated"}));
+        }
+        _ => {}
     });
     WINDOWS.with(|windows| {
         windows.borrow_mut().insert(
             panel,
             Window {
                 hwnd,
+                view,
                 generation,
-                controller: None,
                 install,
                 bookmark_edit: None,
                 settings_tab,
                 ready: false,
                 bookmark_stamp: (panel == Panel::Bookmarks)
-                    .then(|| bookmark_stamp(&root))
+                    .then(|| bookmark_stamp(root))
                     .flatten(),
             },
         );
     });
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-        move |result, controller| unsafe {
-            if !current(panel, generation) {
-                if let Some(controller) = controller {
-                    let _ = controller.Close();
-                }
-                return Ok(());
-            }
-            let result = result
-                .and_then(|_| controller.ok_or_else(|| Error::from(E_POINTER)))
-                .and_then(|controller| initialize(panel, hwnd, generation, &root, controller));
-            if let Err(err) = result {
-                show_error(hwnd, &err);
-                let _ = DestroyWindow(hwnd);
-            }
-            Ok(())
-        },
-    ));
-    if let Err(err) = environment.CreateCoreWebView2Controller(hwnd, &handler) {
-        let _ = DestroyWindow(hwnd);
-        return Err(err);
-    }
     Ok(())
 }
 
-unsafe fn initialize(
-    panel: Panel,
-    hwnd: HWND,
-    generation: u64,
-    root: &Path,
-    controller: ICoreWebView2Controller,
-) -> Result<()> {
-    let view = controller.CoreWebView2()?;
-    let dark = APP.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .is_some_and(|app| app.preferences.dark_theme)
-    });
-    page_display::apply_theme(&controller, dark)?;
-    let settings = view.Settings()?;
-    settings.SetAreHostObjectsAllowed(false)?;
-    settings.SetAreDefaultContextMenusEnabled(false)?;
-    settings.SetAreDevToolsEnabled(false)?;
-    let html = include_str!("manager.html").replace("__TRAYCHROME_PANEL__", panel.page());
-    let environment = view.cast::<ICoreWebView2_2>()?.Environment()?;
-    view.AddWebResourceRequestedFilter(
-        w!("https://library.traychrome.invalid/*"),
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    )?;
-    view.add_WebResourceRequested(
-        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-            if let Some(args) = args {
-                let mut uri = PWSTR::null();
-                args.Request()?.Uri(&mut uri)?;
-                let exact = CoTaskMemPWSTR::from(uri).to_string() == UI_URL;
-                let content = if exact { html.as_bytes() } else { &[] };
-                let stream =
-                    SHCreateMemStream(Some(content)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
-                let response = environment.CreateWebResourceResponse(
-                    &stream,
-                    if exact { 200 } else { 404 },
-                    if exact { w!("OK") } else { w!("Not Found") },
-                    w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store"),
-                )?;
-                args.SetResponse(&response)?;
-            }
-            Ok(())
-        })),
-        &mut 0,
-    )?;
-    view.add_NavigationStarting(
-        &NavigationStartingEventHandler::create(Box::new(|_, args| {
-            if let Some(args) = args {
-                let mut uri = PWSTR::null();
-                args.Uri(&mut uri)?;
-                if CoTaskMemPWSTR::from(uri).to_string() != UI_URL {
-                    args.SetCancel(true)?;
-                }
-            }
-            Ok(())
-        })),
-        &mut 0,
-    )?;
-    view.add_NewWindowRequested(
-        &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
-            if let Some(args) = args {
-                args.SetHandled(true)?;
-            }
-            Ok(())
-        })),
-        &mut 0,
-    )?;
-    let root = root.to_owned();
-    let address = hwnd.0 as usize;
-    view.add_WebMessageReceived(
-        &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-            if let Some(args) = args {
-                let mut origin = PWSTR::null();
-                args.Source(&mut origin)?;
-                if CoTaskMemPWSTR::from(origin).to_string() != UI_URL || !current(panel, generation)
-                {
-                    return Ok(());
-                }
-                let mut message = PWSTR::null();
-                args.WebMessageAsJson(&mut message)?;
-                let message = CoTaskMemPWSTR::from(message).to_string();
-                if message.len() <= 32 * 1024 * 1024 {
-                    if let Ok(request) = serde_json::from_str(&message) {
-                        dispatch(panel, generation, address, root.clone(), request);
+#[tauri::command]
+pub(super) fn manager_request(
+    webview: Webview,
+    request: Request,
+) -> std::result::Result<(), String> {
+    let label = webview.label();
+    if !label.starts_with("manager-") || webview.window().label() != label {
+        return Err("Invalid manager webview".into());
+    }
+    let label = label.to_owned();
+    let hwnd = webview
+        .get_window("main")
+        .ok_or("Browser window unavailable")?
+        .hwnd()
+        .map_err(|error| error.to_string())?
+        .0 as usize;
+    webview
+        .run_on_main_thread(move || {
+            INBOX.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                let pending = queue.is_empty();
+                queue.push((label, request));
+                if pending
+                    && unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), REQUEST, WPARAM(0), LPARAM(0))
                     }
+                    .is_err()
+                {
+                    queue.clear();
                 }
-            }
-            Ok(())
-        })),
-        &mut 0,
-    )?;
-    WINDOWS.with(|windows| {
-        if let Some(window) = windows.borrow_mut().get_mut(&panel) {
-            window.controller = Some(controller.clone());
+            })
+        })
+        .map_err(|error| error.to_string())
+}
+
+pub(super) unsafe fn dispatch_requests() {
+    let Some(root) = APP.with(|state| state.borrow().as_ref().map(|app| app.data_root.clone()))
+    else {
+        return;
+    };
+    let requests = INBOX.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    for (label, request) in requests {
+        let target = WINDOWS.with(|windows| {
+            windows.borrow().iter().find_map(|(&panel, window)| {
+                (window.view.label() == label).then_some((panel, window.generation, window.hwnd))
+            })
+        });
+        if let Some((panel, generation, hwnd)) = target {
+            dispatch(panel, generation, hwnd.0 as usize, root.clone(), request);
         }
-    });
-    resize(hwnd, &controller);
-    controller.SetIsVisible(true)?;
-    view.Navigate(&HSTRING::from(UI_URL))?;
-    Ok(())
+    }
 }
 
 fn current(panel: Panel, generation: u64) -> bool {
@@ -406,21 +373,12 @@ fn current(panel: Panel, generation: u64) -> bool {
     })
 }
 
-unsafe fn try_view(panel: Panel) -> Option<ICoreWebView2> {
-    WINDOWS.with(|windows| {
-        let windows = windows.borrow();
-        windows
-            .get(&panel)?
-            .controller
-            .as_ref()?
-            .CoreWebView2()
-            .ok()
-    })
-}
-
-unsafe fn post(panel: Panel, json: Value) {
-    if let Some(view) = try_view(panel) {
-        let _ = view.PostWebMessageAsJson(&HSTRING::from(json.to_string()));
+fn post(panel: Panel, json: Value) {
+    let view = WINDOWS.with(|windows| windows.borrow().get(&panel).map(|w| w.view.clone()));
+    if let Some(view) = view {
+        if let Err(error) = view.eval(format!("receiveManager({json})")) {
+            diagnostics::write(format_args!("Unable to update manager: {error}"));
+        }
     }
 }
 
@@ -441,20 +399,37 @@ unsafe fn show_settings_tab(panel: Panel) {
     }
 }
 
-pub(super) unsafe fn change_theme(dark: bool) {
-    WINDOWS.with(|windows| {
-        for controller in windows
-            .borrow()
-            .values()
-            .filter_map(|window| window.controller.as_ref())
-        {
-            let _ = page_display::apply_theme(controller, dark);
+fn theme(dark: bool) -> Theme {
+    if dark {
+        Theme::Dark
+    } else {
+        Theme::Light
+    }
+}
+
+fn set_webview_color_scheme(view: &WebviewWindow, dark: bool) {
+    if let Err(error) = view.with_webview(move |view| {
+        if let Err(error) = unsafe { page_display::set_color_scheme(&view.controller(), dark) } {
+            diagnostics::write(format_args!("Unable to set manager color scheme: {error}"));
         }
+    }) {
+        diagnostics::write(format_args!("Unable to access manager WebView: {error}"));
+    }
+}
+
+pub(super) unsafe fn change_theme(dark: bool) {
+    let open = WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .iter()
+            .map(|(&panel, window)| (panel, window.view.clone()))
+            .collect::<Vec<_>>()
     });
-    post(
-        Panel::Settings,
-        json!({"event":"theme_changed","dark":dark}),
-    );
+    for (panel, view) in open {
+        let _ = view.set_theme(Some(theme(dark)));
+        set_webview_color_scheme(&view, dark);
+        post(panel, json!({"event":"theme_changed","dark":dark}));
+    }
 }
 
 pub(super) unsafe fn ad_toggled(enabled: bool) {
@@ -523,12 +498,14 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         panel == Panel::Settings && matches!(op.as_str(), "save" | "toggle" | "delete");
     let local = match (panel, op.as_str()) {
         (_, "ready") => {
-            let bookmark = WINDOWS.with(|windows| {
+            let (view, bookmark) = WINDOWS.with(|windows| {
                 let mut windows = windows.borrow_mut();
-                let window = windows.get_mut(&panel)?;
+                let window = windows.get_mut(&panel).expect("current manager window");
                 window.ready = true;
-                window.bookmark_edit.take()
+                (window.view.clone(), window.bookmark_edit.take())
             });
+            let _ = view.show();
+            let _ = view.set_focus();
             if panel == Panel::Settings {
                 show_settings_tab(panel);
             }
@@ -751,7 +728,7 @@ fn settings_snapshot(app: &App) -> Value {
             "pinned":app.pinned, "clean":app.clean, "animation":prefs.animation,
         },
         "appearance": {
-            "dark":prefs.dark_theme, "toolbar":prefs.bottom_toolbar, "defaults":preferences::default_toolbar(),
+            "dark":prefs.dark_theme, "addressAtTop":prefs.address_at_top, "toolbar":prefs.bottom_toolbar, "defaults":preferences::default_toolbar(),
             "rounded":prefs.rounded, "radius":prefs.radius, "opacity":app.opacity, "icon":icon_choice,
             "customIcon": if icon_choice == "custom" { current_icon } else { "" },
         },
@@ -819,11 +796,14 @@ fn update_settings_fields(prefs: &mut preferences::Preferences, args: &Value) ->
     if let Some(dark) = appearance["dark"].as_bool() {
         prefs.dark_theme = dark;
     }
+    if let Some(top) = appearance["addressAtTop"].as_bool() {
+        prefs.address_at_top = top;
+    }
     if let Some(selected) = appearance["toolbar"].as_array() {
-        prefs.bottom_toolbar = preferences::TOOLBAR_ITEMS
+        prefs.bottom_toolbar = preferences::QUICK_ACTIONS
             .iter()
-            .filter(|(name, _)| selected.iter().any(|item| item.as_str() == Some(name)))
-            .map(|(name, _)| (*name).to_owned())
+            .filter(|name| selected.iter().any(|item| item.as_str() == Some(**name)))
+            .map(|name| (*name).to_owned())
             .collect();
     }
     if let Some(rounded) = appearance["rounded"].as_bool() {
@@ -1127,61 +1107,19 @@ pub(super) unsafe fn dispatch_replies() {
     }
 }
 
-unsafe fn resize(hwnd: HWND, controller: &ICoreWebView2Controller) {
-    let mut rect = RECT::default();
-    if GetClientRect(hwnd, &mut rect).is_ok() {
-        let _ = controller.SetBounds(rect);
+unsafe extern "system" fn file_dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == FILE_DIALOG {
+        open_file_dialog(hwnd);
+        return LRESULT(0);
     }
-}
-
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_SIZE | WM_MOVE => WINDOWS.with(|windows| {
-            if let Some(controller) = windows
-                .borrow()
-                .values()
-                .find(|window| window.hwnd == hwnd)
-                .and_then(|window| window.controller.clone())
-            {
-                if msg == WM_SIZE {
-                    resize(hwnd, &controller);
-                } else {
-                    let _ = controller.NotifyParentWindowPositionChanged();
-                }
-            }
-        }),
-        FILE_DIALOG => open_file_dialog(hwnd),
-        WM_ACTIVATE if wp.0 & 0xffff != WA_INACTIVE as usize => {
-            let active = WINDOWS.with(|windows| {
-                windows
-                    .borrow()
-                    .get(&Panel::Groups)
-                    .is_some_and(|window| window.hwnd == hwnd && window.ready)
-            });
-            if active {
-                post(Panel::Groups, json!({"event":"groups_activated"}));
-            }
-            return DefWindowProcW(hwnd, msg, wp, lp);
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-        }
-        WM_DESTROY => {
-            let removed = WINDOWS.with(|windows| {
-                let mut windows = windows.borrow_mut();
-                let key = windows
-                    .iter()
-                    .find(|(_, window)| window.hwnd == hwnd)
-                    .map(|(key, _)| *key)?;
-                windows.remove(&key)
-            });
-            if let Some(controller) = removed.and_then(|window| window.controller) {
-                let _ = controller.Close();
-            }
-        }
-        _ => return DefWindowProcW(hwnd, msg, wp, lp),
-    }
-    LRESULT(0)
+    DefSubclassProc(hwnd, msg, wp, lp)
 }
 
 pub(super) unsafe fn close_all() {
@@ -1189,11 +1127,11 @@ pub(super) unsafe fn close_all() {
         windows
             .borrow()
             .values()
-            .map(|window| window.hwnd)
+            .map(|window| window.view.clone())
             .collect::<Vec<_>>()
     });
     for window in open {
-        let _ = DestroyWindow(window);
+        let _ = window.destroy();
     }
 }
 

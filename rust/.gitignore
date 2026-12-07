@@ -2,3 +2,6 @@
 /.baseline-path
 /results/profiles/
 /scripts/__pycache__/
+/gen/schemas/
+/frontend/dist/
+/frontend/node_modules/
