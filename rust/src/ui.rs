@@ -845,32 +845,63 @@ pub(super) unsafe fn control_colors(dc: HDC, edit: bool) -> LRESULT {
     LRESULT(GetStockObject(DC_BRUSH).0 as isize)
 }
 
+#[derive(Clone, Copy, Default)]
+struct DrawState {
+    active_tab: Option<usize>,
+    locked: bool,
+    pinned: bool,
+    mobile: bool,
+    dark: bool,
+    proxy: bool,
+    normal_font: HFONT,
+    selected_font: HFONT,
+    icon_font: HFONT,
+}
+
+impl DrawState {
+    fn from_app(app: &App) -> Self {
+        let fonts = app.toolbar.fonts.borrow();
+        Self {
+            active_tab: app.active_tab_id(),
+            locked: app.locked,
+            pinned: app.pinned,
+            mobile: app.preferences.mobile,
+            dark: app.preferences.dark_theme,
+            proxy: app.preferences.proxy.enabled,
+            normal_font: fonts.normal,
+            selected_font: fonts.selected,
+            icon_font: fonts.icons,
+        }
+    }
+}
+
+thread_local! {
+    static ANIMATION_DRAW_STATE: std::cell::Cell<Option<DrawState>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) unsafe fn animate_window(app: &App, flags: ANIMATE_WINDOW_FLAGS) -> bool {
+    // AnimateWindow sends WM_DRAWITEM while the caller still has APP mutably borrowed.
+    let previous = ANIMATION_DRAW_STATE.replace(Some(DrawState::from_app(app)));
+    let shown = AnimateWindow(app.hwnd, 150, AW_SLIDE | flags).is_ok();
+    ANIMATION_DRAW_STATE.set(previous);
+    shown
+}
+
 pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
     let colors = THEME.get();
     let id = item.CtlID as usize;
     let dc = item.hDC;
-    let (active, locked, pinned, mobile, dark, proxy, text_font, icon_font) = APP.with(|cell| {
-        cell.try_borrow()
-            .ok()
-            .and_then(|state| {
-                state.as_ref().map(|app| {
-                    let active = app.active_tab_id() == Some(id);
-                    let fonts = app.toolbar.fonts.borrow();
-                    let text_font = if active { fonts.selected } else { fonts.normal };
-                    (
-                        active,
-                        app.locked,
-                        app.pinned,
-                        app.preferences.mobile,
-                        app.preferences.dark_theme,
-                        app.preferences.proxy.enabled,
-                        text_font,
-                        fonts.icons,
-                    )
-                })
+    let state = ANIMATION_DRAW_STATE
+        .get()
+        .or_else(|| {
+            APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|state| state.as_ref().map(DrawState::from_app))
             })
-            .unwrap_or_default()
-    });
+        })
+        .unwrap_or_default();
+    let active = state.active_tab == Some(id);
     let pushed = (item.itemState.0 & ODS_SELECTED.0) != 0;
     let focus = (item.itemState.0 & ODS_FOCUS.0) != 0;
     fill(
@@ -882,18 +913,20 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
             colors.chrome
         },
     );
-    let text_color =
-        if (id == PIN && pinned) || (id == LOCK && locked) || (id == PROXY_MENU && proxy) {
-            colors.accent
-        } else if id >= TAB_BUTTON && !active {
-            colors.inactive
-        } else {
-            colors.text
-        };
+    let text_color = if (id == PIN && state.pinned)
+        || (id == LOCK && state.locked)
+        || (id == PROXY_MENU && state.proxy)
+    {
+        colors.accent
+    } else if id >= TAB_BUTTON && !active {
+        colors.inactive
+    } else {
+        colors.text
+    };
     let (glyph, fallback) = match id {
         DRAG => (0xe700, "☰"),
         FIND => (0xe721, "⌕"),
-        LOCK if locked => (0xe72e, "●"),
+        LOCK if state.locked => (0xe72e, "●"),
         LOCK => (0xe785, "○"),
         HIDE | FIND_CLOSE => (0xe711, "×"),
         FIND_PREVIOUS => (0xe70e, "↑"),
@@ -909,9 +942,9 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
         ZOOM => (0xe71e, "⌕"),
         SETTINGS => (0xe713, "⚙"),
         OPEN_EXTERNAL => (0xe8a7, "↗"),
-        MOBILE if mobile => (0xe8ea, "▯"),
+        MOBILE if state.mobile => (0xe8ea, "▯"),
         MOBILE => (0xe7f4, "▭"),
-        DARK_THEME if dark => (0xe708, "☾"),
+        DARK_THEME if state.dark => (0xe708, "☾"),
         DARK_THEME => (0xe706, "☼"),
         PROXY_MENU => (0xe774, "◎"),
         _ => (0, ""),
@@ -920,15 +953,19 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) {
     let (len, font) = if glyph == 0 {
         (
             GetWindowTextW(item.hwndItem, &mut buffer).max(0) as usize,
-            text_font,
+            if active {
+                state.selected_font
+            } else {
+                state.normal_font
+            },
         )
     } else {
-        buffer[0] = if icon_font.is_invalid() {
+        buffer[0] = if state.icon_font.is_invalid() {
             fallback.encode_utf16().next().unwrap_or(0)
         } else {
             glyph
         };
-        (1, icon_font)
+        (1, state.icon_font)
     };
     let saved = SaveDC(dc);
     if !font.is_invalid() {

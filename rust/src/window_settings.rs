@@ -340,7 +340,7 @@ impl App {
         } else {
             AW_ACTIVATE | AW_VER_NEGATIVE
         };
-        AnimateWindow(self.hwnd, 150, AW_SLIDE | flags).is_ok()
+        ui::animate_window(self, flags)
     }
 
     pub(super) fn displayed_opacity(&self) -> u8 {

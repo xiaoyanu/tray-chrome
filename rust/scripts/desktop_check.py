@@ -87,6 +87,21 @@ def rgb(point):
         release_dc(None, dc)
 
 
+def toolbar_glyph_size(hwnd):
+    left, top, right, bottom = bounds(hwnd)
+    dc = get_dc(None)
+    try:
+        background = get_pixel(dc, left + 4, top + 4) & 255
+        glyph = [(x, y) for y in range(top + 4, bottom - 4)
+                 for x in range(left + 4, right - 4)
+                 if abs((get_pixel(dc, x, y) & 255) - background) > 20]
+    finally:
+        release_dc(None, dc)
+    assert glyph, "toolbar glyph is visible"
+    x, y = zip(*glyph)
+    return max(x) - min(x) + 1, max(y) - min(y) + 1
+
+
 def press(*keys):
     for key in keys:
         key_event(key, scan_code(key, 0), int(key in (0x25, 0x27)), 0)
@@ -347,12 +362,17 @@ def smoke(exe, root):
             wait_for(lambda: fixture.seen("click", "home", 2), "web input restored", pump=backdrop.update)
             assert received[desktop_before_lock_click:] == [point], "unlocked click leaked to desktop"
 
+            back_size = toolbar_glyph_size(back)
             press(0x11, 0x12, 0x10, 0x78)
             wait_for(lambda: not visible(hwnd), "boss key hides browser", pump=backdrop.update)
             wait_for(lambda: fixture.seen("pause", "home"), "boss key pauses web audio", pump=backdrop.update)
             wait_for(lambda: rgb(point) == blue, "hidden window leaves desktop visible", pump=backdrop.update)
             press(0x11, 0x12, 0x10, 0x78)
             wait_for(lambda: visible(hwnd) and half_ready(), "boss key restores previous opacity", pump=backdrop.update)
+            time.sleep(0.2)  # The window can become visible before its 150 ms slide ends.
+            restored_size = toolbar_glyph_size(back)
+            assert restored_size == back_size, (f"Back glyph changed after the show animation: "
+                                                f"{back_size} -> {restored_size}")
             press(ord("K"))
             wait_for(lambda: fixture.seen("key", "home"), "boss key restores webpage keyboard focus", pump=backdrop.update)
             click(point)
@@ -459,6 +479,7 @@ def smoke(exe, root):
             result = {"opaque_rgb": full, "at_50_percent_rgb": half, "backdrop_rgb": blue, "locked_clicks_received_by_desktop": 1, "checks": [
                 "WebView2 rendered and pixel alpha blended", "click reached another process through the webpage area",
                 "global lock dismissed the open menu and unlock restored webpage input", "boss key hid/restored prior opacity and focus",
+                "Toolbar glyph size stayed the same after the show animation",
                 "HTML audio paused and could be played again", "Ctrl+L/T/Tab/Shift+Tab/W operated without reloading inactive tab",
                 "Alt+Left/Right, Ctrl+R, and middle-click tab close worked",
                 "Ctrl+Shift+T reopened a closed tab",
