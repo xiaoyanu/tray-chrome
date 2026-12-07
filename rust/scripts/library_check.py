@@ -194,6 +194,24 @@ def fill_control(target, selector, value):
     }})()""")
 
 
+def select_option(target, selector, label):
+    wait_for(lambda: eval_js(target, f"""(() => {{
+        const trigger = document.querySelector({json.dumps(selector)});
+        if (!trigger?.checkVisibility() || trigger.disabled) return false;
+        trigger.focus();
+        trigger.dispatchEvent(new KeyboardEvent('keydown', {{key: 'ArrowDown', bubbles: true, cancelable: true}}));
+        return true;
+    }})()"""), "open " + selector)
+    wait_for(lambda: eval_js(target, f"""(() => {{
+        const option = [...document.querySelectorAll('[role=listbox] [role=option]')]
+            .find(node => node.textContent.trim() === {json.dumps(label)} && node.checkVisibility());
+        if (!option) return false;
+        option.focus();
+        option.dispatchEvent(new KeyboardEvent('keydown', {{key: 'Enter', bubbles: true, cancelable: true}}));
+        return true;
+    }})()"""), "select " + label)
+
+
 def checked(target, selector):
     return eval_js(target, f"document.querySelector({json.dumps(selector)})?.getAttribute('aria-checked') === 'true'")
 
@@ -350,8 +368,7 @@ def feature_check(exe, output):
         copied = ask(groups, "import", {"document": {"Name": "来自 CSharp", "Apps": [{"Url": url}]}})
         assert ask(groups, "get", {"id": copied["id"]})[0]["url"] == url
         click_label(groups, "刷新")
-        wait_for(lambda: eval_js(groups, f"[...document.querySelector('select').options].some(o=>o.value==={json.dumps(group['id'])})"), "App group listed")
-        fill_control(groups, "#app-group", group["id"])
+        select_option(groups, "#app-group", group["name"])
         wait_for(lambda: "/app-two" in eval_js(groups, "document.getElementById('rows').innerText"), "group row rendered")
         capture(output, groups, "app-groups")
         click_label(groups, "加载组")

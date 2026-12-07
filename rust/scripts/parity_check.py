@@ -17,13 +17,13 @@ import time
 import zlib
 
 from desktop_check import (
-    GDI, USER, bounds, center, class_name, click, collect_windows, drag,
+    USER, bounds, center, class_name, click, collect_windows, drag,
     find_main, foreground, key_event, lift, native_text, press, send_message,
     set_cursor, signature, stop, text, visible, wait_for, window_pid,
 )
 from library_check import (
     ACTION, ChromeUI, ask, capture, checked, click_label, current_rows, devtools,
-    eval_js, fill_control, panel, select_icon_file, set_checked,
+    eval_js, fill_control, find_owned as find_manager, panel, select_icon_file, select_option, set_checked,
 )
 
 MAIN_CLASS = "TrayChromeRustPrototype"
@@ -193,7 +193,7 @@ def check(exe, output):
             set_checked(settings, "#window-animation", False)
             click_label(settings, "应用")
             resized = (55, 65, 55 + 620 * dpi // 96, 65 + 510 * dpi // 96)
-            wait_for(lambda: bounds(hwnd) == resized, "saved window dimensions")
+            wait_for(lambda: ui.rect("#window-content") == resized, "saved window dimensions")
             results.append("Window options apply at the active monitor DPI")
 
             click_label(settings, "外观设置")
@@ -201,10 +201,10 @@ def check(exe, output):
             click_label(settings, "清空")
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "appearance_get")["toolbar"] == [], "quick actions clear")
-            wait_for(lambda: ui.point("#address")[1] > bounds(hwnd)[3] - 75 * dpi // 96, "default bottom navigation")
+            wait_for(lambda: ui.point("#address")[1] > ui.rect("#window-content")[3] - 75 * dpi // 96, "default bottom navigation")
             set_checked(settings, "#address-at-top", True)
             click_label(settings, "应用")
-            wait_for(lambda: ui.point("#address")[1] < bounds(hwnd)[1] + 75 * dpi // 96, "navigation moves to top")
+            wait_for(lambda: ui.point("#address")[1] < ui.rect("#window-content")[1] + 75 * dpi // 96, "navigation moves to top")
             click_label(settings, "全选")
             click_label(settings, "应用")
             wait_for(lambda: "opacity" in ask(settings, "appearance_get")["toolbar"], "quick actions enabled")
@@ -214,14 +214,13 @@ def check(exe, output):
             set_checked(settings, "#feishu", True)
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "appearance_get")["icon"] == "feishu", "built-in icon applied")
-            region = signature(GDI, "CreateRectRgn", W.HANDLE, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, 1, 1)
-            get_region = signature(USER, "GetWindowRgn", C.c_int, W.HWND, W.HANDLE)
-            assert get_region(hwnd, region) == 0, "disabling corners should remove the window region"
+            corner = "getComputedStyle(document.getElementById('window-content')).borderTopLeftRadius"
+            wait_for(lambda: ui.eval(corner) == "0px", "disabling rounding squares off the content")
             set_checked(settings, "#rounded-corners", True)
             fill_control(settings, "#corner-radius", "18")
             click_label(settings, "应用")
-            wait_for(lambda: get_region(hwnd, region) > 0, "rounded region restored")
-            signature(GDI, "DeleteObject", W.BOOL, W.HANDLE)(region)
+            wait_for(lambda: abs(ui.eval(f"parseFloat({corner})") - 18) <= 0.5,
+                     "content uses the configured radius")
             fixture_icon = temp / "fixture.png"
             fixture_icon.write_bytes(png_image())
             click_label(settings, "选择自定义图标")
@@ -232,7 +231,7 @@ def check(exe, output):
             dimensions = struct.unpack(">II", Path(icon).read_bytes()[16:24])
             assert dimensions == (256, 256), dimensions
             capture(output, settings, "appearance")
-            results.append("Toolbar presets, live placement, rounded region, built-in and cropped PNG icons")
+            results.append("Toolbar presets, live placement, content corner radius, built-in and cropped PNG icons")
 
             click_label(settings, "快捷键")
             wait_for(lambda: checked(settings, "#boss-enabled"), "hotkey settings")
@@ -255,21 +254,30 @@ def check(exe, output):
                 print(update_status, flush=True)
 
             click_label(settings, "浏览器设置")
-            wait_for(lambda: eval_js(settings, "document.getElementById('home-choice').value === 'start'"), "browser settings")
-            fill_control(settings, "#home-choice", "custom")
+            select_option(settings, "#home-choice", "自定义网址")
             fill_control(settings, "#home-url", base + "/home")
             set_checked(settings, "#desktop-mode", True)
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "browser_get")["home"] == base + "/home", "saved custom homepage")
             assert not ask(settings, "browser_get")["mobile"]
-            ask(settings, "close_settings")
+            manager = wait_for(lambda: find_manager(proc.pid, "设置"), "settings window handle")
+            send_message(manager, 0x0010, 0, 0)  # WM_CLOSE, as from the title bar.
+            wait_for(lambda: not find_manager(proc.pid, "设置"), "settings closes before testing the browser")
             action(hwnd, 5)
-            page = wait_for(lambda: target("/home"), "new tab uses custom homepage")
+
+            def custom_home():
+                if proc.poll() is not None:
+                    log, = (state / "logs").glob(f"TrayChrome-*-{proc.pid}.log")
+                    raise AssertionError(f"Browser exited while opening a tab after closing Settings\n{log.read_text(encoding='utf-8')}")
+                return target("/home")
+
+            page = wait_for(custom_home, "new tab uses custom homepage")
             wait_for(lambda: eval_js(page, "document.title === 'Parity fixture'"), "home page loaded")
             lift(hwnd, -1)
             foreground(hwnd)
-            home_tab = wait_for(lambda: tab_label("Parity fixture"), "homepage tab caption")
-            top_link = (resized[0] + 36 * dpi // 96, home_tab[3] + 19 * dpi // 96)
+            wait_for(lambda: tab_label("Parity fixture"), "homepage tab caption")
+            left, top, _, _ = ui.rect("#window-content")
+            top_link = (left + 36 * dpi // 96, top + 26 * dpi // 96)
             wait_for(lambda: eval_js(page, "document.visibilityState") == "visible", "homepage tab is active")
             set_cursor(*center(hwnd))
             set_cursor(*top_link)
@@ -315,8 +323,7 @@ def check(exe, output):
                     link.removeAttribute('target');
                     link.href = {json.dumps(external_path)};
                 }})()""")
-                popup_tab = wait_for(lambda: tab_label("Parity fixture"), "popup tab caption")
-                top_link = (top_link[0], popup_tab[3] + 19 * dpi // 96)
+                wait_for(lambda: tab_label("Parity fixture"), "popup tab caption")
                 set_cursor(*center(hwnd))
                 if mode == "desktop":
                     wait_for(lambda: not link_status(host + "/popup"), "prior link status clears")
@@ -427,10 +434,10 @@ def check(exe, output):
             action(child_window, 3)
             wait_for(lambda: all(row["pid"] != child for row in current_rows(state)), "child instance closed")
             action(hwnd, 45)
-            default = bounds(hwnd)
+            default = ui.rect("#window-content")
             assert default[2] - default[0] == 360 * dpi // 96
             assert default[3] - default[1] == 640 * dpi // 96
-            assert default[:2] != translated[:2]
+            assert bounds(hwnd)[:2] != translated[:2]
 
             marker = f"Parity desktop {proc.pid}"
             eval_js(page, f"document.title={json.dumps(marker)}")
@@ -451,7 +458,7 @@ def check(exe, output):
             restarted, hwnd = wait_for(lambda: find_owned(owned, True), "replacement process", 22)
             assert restarted != proc.pid
             wait_for(lambda: (view := target("/slow")) and eval_js(view, "document.visibilityState") == "visible", "active tab restored after tray restart")
-            assert bounds(hwnd) == default
+            assert ChromeUI(port, hwnd).rect("#window-content") == default
             assert target("/home")
             action(hwnd, 26)
             settings = wait_for(lambda: panel(port, "scripts"), "settings after restart")

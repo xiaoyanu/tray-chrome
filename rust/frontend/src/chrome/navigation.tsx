@@ -2,7 +2,7 @@ import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Ellipsis, Globe, GripVer
 import { useState } from "react"
 import { IconButton } from "@/components/icon-button"
 import { Input } from "@/components/ui/input"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { action, anchor, send, type ChromeState } from "@/lib/chrome"
 
 const engines = [
@@ -12,7 +12,7 @@ const engines = [
   ["duckduckgo", "DuckDuckGo"],
 ]
 
-export function Navigation({ state }: { state: ChromeState }) {
+export function Navigation({ state, surface }: { state: ChromeState; surface: HTMLDivElement | null }) {
   const [draft, setDraft] = useState<{ id: number | null; value: string } | null>(null)
   const [engine, setEngine] = useState("google")
   const value = draft && draft.id === state.active ? draft.value : state.url
@@ -20,11 +20,12 @@ export function Navigation({ state }: { state: ChromeState }) {
   return (
     <div id="navigation" role="toolbar" aria-label="网页导航" className="flex items-center gap-1">
       <IconButton id="grip" icon={GripVertical} label="拖动窗口，右键调整大小"
+        data-tauri-drag-region="deep"
         className="w-5 cursor-grab text-muted-foreground active:cursor-grabbing"
         onPointerDown={event => {
-          if (event.button !== 0 && event.button !== 2) return
+          if (event.button !== 2) return
           event.preventDefault()
-          send("drag", { resize: event.button === 2 })
+          send("resize_grip")
         }} />
       {([
         ["back", "后退 (Alt+←)", ArrowLeft, state.back],
@@ -48,12 +49,16 @@ export function Navigation({ state }: { state: ChromeState }) {
           send("navigate", { value: trimmed, engine: state.startArea ? engine : "google" })
         }}>
         {state.startArea
-          ? <NativeSelect id="search-engine" aria-label="搜索引擎"
-              title={engines.find(([id]) => id === engine)?.[1]} size="sm" value={engine}
-              onChange={event => setEngine(event.target.value)}
-              className="w-[66px] truncate border-0 bg-transparent py-0 pr-4 pl-1.5 text-xs shadow-none dark:bg-transparent min-[330px]:w-[74px] [&+svg]:right-1 [&+svg]:size-3">
-              {engines.map(([id, label]) => <NativeSelectOption key={id} value={id}>{label}</NativeSelectOption>)}
-            </NativeSelect>
+          ? <Select value={engine} onValueChange={setEngine}>
+              <SelectTrigger id="search-engine" aria-label="搜索引擎" size="sm"
+                className="w-[66px] shrink-0 gap-1 border-0 bg-transparent px-1.5 text-xs shadow-none min-[330px]:w-[74px] [&>svg]:size-3">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent container={surface} collisionBoundary={surface}
+                side={state.top ? "bottom" : "top"} align="start" collisionPadding={8}>
+                {engines.map(([id, label]) => <SelectItem key={id} value={id}>{label}</SelectItem>)}
+              </SelectContent>
+            </Select>
           : <Globe className="ml-1.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
         <Input id="address" aria-label="地址栏" placeholder="搜索或输入网址" autoComplete="off" spellCheck={false}
           value={value}

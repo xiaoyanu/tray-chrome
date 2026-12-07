@@ -331,7 +331,7 @@ def smoke(exe, root):
     test_shortcuts = ("--instance-hotkey", "Ctrl+Alt+Shift+F9", "--lock-hotkey", "Ctrl+Alt+Shift+F10")
     backdrop = tk.Tk()
     backdrop.title("Independent test backdrop")
-    backdrop.geometry("900x640+100+100")
+    backdrop.geometry("900x740+50+50")
     canvas = tk.Canvas(backdrop, background="#1c64b9", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
     received = []
@@ -360,7 +360,7 @@ def smoke(exe, root):
             ui = ChromeUI(port, hwnd)
             lift(hwnd, -2)
             lift(hwnd, -1)
-            left, top, right, bottom = bounds(hwnd)
+            left, top, right, bottom = ui.rect("#window-content")
             point = ((left + right) // 2, bottom - 170)
             full = wait_for(lambda: rgb(point) == (204, 48, 60) and rgb(point), "opaque webpage pixels", pump=backdrop.update)
             assert not ui.shown("#tabs"), "single-tab mode should hide the tab row"
@@ -370,6 +370,19 @@ def smoke(exe, root):
             toolbar_point = (ui.rect("#address-form")[0] + 8, ui.rect("#address-form")[1] + 6)
             toolbar_full = rgb(toolbar_point)
             assert toolbar_full != blue and toolbar_full != full, toolbar_full
+            theme = ui.eval("getComputedStyle(document.documentElement).getPropertyValue('--chrome').trim()")
+            frame_color = tuple(bytes.fromhex(theme.removeprefix('#')))
+            frame_points = [(left + 3, point[1]), (right - 4, point[1]), (point[0], top + 3)]
+            frame_pixels = [rgb(p) for p in frame_points]
+            assert frame_pixels == [frame_color] * len(frame_points), frame_pixels
+            outer_left, _, _, outer_bottom = bounds(hwnd)
+            assert left - outer_left > 24, "the shell needs room for the shadow"
+            outer_pixels = [rgb((outer_left + 1, point[1])), rgb((point[0], outer_bottom - 2))]
+            assert outer_pixels == [blue, blue], outer_pixels
+            assert max(rgb((left - 12, point[1]))) < max(blue), "the shadow must be visible outside the content"
+            assert all(raw <= color for raw, color in zip(rgb((left + 1, top + 1)), blue)), "the round corner must reveal the backdrop"
+            assert ui.eval("""[document.documentElement, document.body, document.getElementById('root'),
+                document.querySelector('.window-shell')].every(node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)')""")
             ui.more("opacity")
             wait_for(lambda: ui.eval("document.activeElement.id === 'opacity-slider'"), "opacity slider opens", pump=backdrop.update)
             def window_alpha():
@@ -452,8 +465,8 @@ def smoke(exe, root):
 
             press(0x11, 0x10, ord("B"))
             wait_for(lambda: not ui.shown(address) and not ui.shown(back), "Clean mode hides both toolbars", pump=backdrop.update)
-            clean_left, clean_top, clean_right, _ = bounds(hwnd)
-            grip = ((clean_left + clean_right) // 2, clean_top + 4)
+            clean_left, _, _, _ = bounds(hwnd)
+            grip = ui.point("#clean-grip")
             drag(grip, (grip[0] + 45, grip[1] + 24))
             wait_for(lambda: bounds(hwnd)[0] >= clean_left + 30, "Clean mode top edge moves window", pump=backdrop.update)
             press(0x11, ord("L"))
@@ -466,6 +479,16 @@ def smoke(exe, root):
             wait_for(lambda: ui.shown("#tabs"), "second tabs reveals the tab row", pump=backdrop.update)
             wait_for(lambda: ui.value(address) in ("", "about:blank"), "Ctrl+T opens a new tab", pump=backdrop.update)
             wait_for(lambda: ui.eval("document.activeElement.id === 'address'"), "Ctrl+T focuses address")
+            assert ui.eval("document.getElementById('search-engine').tagName === 'BUTTON'")
+            ui.click("#search-engine")
+            wait_for(lambda: ui.shown("[role=listbox]"), "styled search options open")
+            press(0x28)
+            press(0x0D)
+            wait_for(lambda: ui.eval("document.getElementById('search-engine').textContent.trim() === 'Bing'"),
+                     "keyboard selection changes the engine")
+            wait_for(lambda: not ui.shown("[role=listbox]"), "selection closes the search options")
+            press(0x11, ord("L"))
+            wait_for(lambda: ui.eval("document.activeElement.id === 'address'"), "address is reachable after the select closes")
             ui.fill(address, fixture.url + "/third")
             press(0x0D)
             wait_for(lambda: fixture.seen("ready", "third"), "new tab opens its own page", pump=backdrop.update)

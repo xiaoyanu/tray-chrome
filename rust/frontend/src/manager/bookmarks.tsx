@@ -2,7 +2,7 @@ import { Bookmark, ChevronRight, FileText, Folder, FolderPlus, Plus, RefreshCw }
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { chooseFile, download, request, useManagerEvent } from "@/lib/manager"
 import {
   ActionMenu, Details, Empty, Field, ItemRow, ListRows, PanelHeading, SearchBox, Status, Toolbar, useFeedback,
@@ -16,6 +16,8 @@ interface BookmarkEntry {
   url?: string
   children?: BookmarkEntry[]
 }
+
+const folderPrefix = "folder:"
 
 function indexTree(entries: BookmarkEntry[]) {
   const index = new Map<string, { item: BookmarkEntry; parent: string; path: string }>()
@@ -158,14 +160,17 @@ export function Bookmarks() {
     show({
       title: "移动书签", confirm: "移动",
       content: <Field id="bookmark-destination" label="目标目录">
-        <NativeSelect id="bookmark-destination" name="parent">
-          <NativeSelectOption value="">全部书签</NativeSelectOption>
-          {folders.filter(entry => valid(entry.item.id)).map(entry => (
-            <NativeSelectOption key={entry.item.id} value={entry.item.id}>{entry.path}</NativeSelectOption>
-          ))}
-        </NativeSelect>
+        <Select name="parent" defaultValue={folderPrefix}>
+          <SelectTrigger id="bookmark-destination"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value={folderPrefix}>全部书签</SelectItem>
+            {folders.filter(entry => valid(entry.item.id)).map(entry => (
+              <SelectItem key={entry.item.id} value={folderPrefix + entry.item.id}>{entry.path}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </Field>,
-      submit: data => move(item.id, stringField(data, "parent")),
+      submit: data => move(item.id, stringField(data, "parent").slice(folderPrefix.length)),
     })
   }
 
@@ -227,10 +232,13 @@ export function Bookmarks() {
       <PanelHeading title="书签管理器" icon={Bookmark} />
       <Toolbar>
         <SearchBox label="搜索名称或网址" value={search} onChange={setSearch} onSearch={() => setQuery(search.trim().toLowerCase())} />
-        <NativeSelect aria-label="书签目录" value={folder} className="max-w-48" onChange={event => selectFolder(event.target.value)}>
-          <NativeSelectOption value="">全部书签</NativeSelectOption>
-          {folders.map(entry => <NativeSelectOption key={entry.item.id} value={entry.item.id}>{entry.path}</NativeSelectOption>)}
-        </NativeSelect>
+        <Select value={folderPrefix + folder} onValueChange={value => selectFolder(value.slice(folderPrefix.length))}>
+          <SelectTrigger aria-label="书签目录" className="max-w-48"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value={folderPrefix}>全部书签</SelectItem>
+            {folders.map(entry => <SelectItem key={entry.item.id} value={folderPrefix + entry.item.id}>{entry.path}</SelectItem>)}
+          </SelectContent>
+        </Select>
         <Button type="button" variant="ghost" onClick={() => {
           setExpanded(new Set())
           setSearch("")

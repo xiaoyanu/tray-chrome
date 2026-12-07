@@ -5,7 +5,7 @@ use tauri::{
     webview::{NewWindowResponse, WebviewBuilder},
     PhysicalPosition, PhysicalSize, WebviewUrl,
 };
-use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::{ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*};
 
 pub(super) const INITIALIZE: u32 = WM_APP + 101;
 pub(super) const REQUEST: u32 = WM_APP + 102;
@@ -26,6 +26,7 @@ pub(super) struct Chrome {
 pub(super) struct View {
     webview: tauri::Webview,
     controller: ICoreWebView2Controller,
+    core: ICoreWebView2,
     container: HWND,
     ready: bool,
     visible: Cell<Option<bool>>,
@@ -36,8 +37,7 @@ pub(super) struct View {
 #[derive(Clone, Copy, PartialEq)]
 struct Region {
     size: RECT,
-    page: RECT,
-    start: bool,
+    page: Option<ui::PageClip>,
     sheet: Option<RECT>,
     status: Option<RECT>,
     dpi: i32,
@@ -63,6 +63,7 @@ impl Chrome {
             .transparent(true)
             .skip_taskbar(true)
             .shadow(false)
+            .maximizable(false)
             .build()
             .map_err(error)?;
         Ok(Self {
@@ -80,16 +81,10 @@ impl Chrome {
     pub unsafe fn create_view(
         window: tauri::Window,
         env: &ICoreWebView2Environment,
-        dark: bool,
     ) -> Result<View> {
         let hwnd = window.hwnd().map_err(error)?;
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client)?;
-        let background = if dark {
-            (27, 32, 41, 255)
-        } else {
-            (240, 243, 246, 255)
-        };
         let generation = NEXT_VIEW.get();
         NEXT_VIEW.set(generation.wrapping_add(1));
         let label = format!("{LABEL}-{generation}");
@@ -100,7 +95,7 @@ impl Chrome {
             .browser_accelerator_keys(false)
             .disable_drag_drop_handler()
             .devtools(false)
-            .background_color(background.into())
+            .transparent(true)
             .on_navigation(|url| {
                 url.origin().ascii_serialization() == ORIGIN
                     && matches!(url.path(), "/" | "/index.html")
@@ -127,13 +122,15 @@ impl Chrome {
                 .ok_or_else(|| Error::new(E_FAIL, "无法获取工具栏控制器"))?;
             let mut container = HWND::default();
             controller.ParentWindow(&mut container)?;
-            let settings = controller.CoreWebView2()?.Settings()?;
+            let core = controller.CoreWebView2()?;
+            let settings = core.Settings()?;
             settings.SetAreDefaultContextMenusEnabled(false)?;
             settings.SetIsZoomControlEnabled(false)?;
             browser::bind_shortcuts(&controller, hwnd)?;
             Ok(View {
                 webview: webview.clone(),
                 controller,
+                core,
                 container,
                 ready: false,
                 visible: Cell::new(None),
@@ -162,15 +159,14 @@ impl Chrome {
             if view.visible.get() != Some(visible) && view.controller.SetIsVisible(visible).is_ok()
             {
                 view.visible.set(Some(visible));
-                if let Ok(core) = view.controller.CoreWebView2() {
-                    if let Ok(webview) = windows::core::Interface::cast::<ICoreWebView2_19>(&core) {
-                        let level = if visible {
-                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-                        } else {
-                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-                        };
-                        let _ = webview.SetMemoryUsageTargetLevel(level);
-                    }
+                if let Ok(webview) = windows::core::Interface::cast::<ICoreWebView2_19>(&view.core)
+                {
+                    let level = if visible {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    };
+                    let _ = webview.SetMemoryUsageTargetLevel(level);
                 }
             }
         }
@@ -221,22 +217,39 @@ impl Chrome {
         }
     }
 
-    pub unsafe fn render(&self, client: RECT, bands: &ui::Bands, start: bool, state: Value) {
+    pub unsafe fn render(
+        &self,
+        client: RECT,
+        bands: &ui::Bands,
+        page: Option<ui::PageClip>,
+        state: Value,
+    ) {
         let Some(view) = &self.view else { return };
         let region = Region {
             size: client,
-            page: bands.page,
-            start,
+            page,
             sheet: bands.sheet,
             status: bands.status,
             dpi: bands.dpi,
         };
         if view.region.get() != Some(region) {
             if view.region.get().is_none_or(|old| old.size != client) {
-                let _ = view.webview.set_size(PhysicalSize::new(
-                    client.right.max(1) as u32,
-                    client.bottom.max(1) as u32,
-                ));
+                let width = client.right.max(1);
+                let height = client.bottom.max(1);
+                let _ = view.controller.SetBounds(RECT {
+                    right: width,
+                    bottom: height,
+                    ..client
+                });
+                let _ = SetWindowPos(
+                    view.container,
+                    None,
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
             view.clip(region);
             view.region.set(Some(region));
@@ -260,7 +273,9 @@ impl Chrome {
 
 impl View {
     fn eval(&self, script: &str) -> bool {
-        if let Err(error) = self.webview.eval(script) {
+        // A manager window can pump native messages while Tauri holds its window registry.
+        let completed = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        if let Err(error) = unsafe { self.core.ExecuteScript(&HSTRING::from(script), &completed) } {
             diagnostics::write(format_args!("Unable to update toolbar: {error}"));
             return false;
         }
@@ -268,19 +283,13 @@ impl View {
     }
 
     unsafe fn clip(&self, region: Region) {
-        // The WebView2 controls are siblings. Leave a hole in the toolbar window
-        // for the active page while keeping the open popover above it.
-        let area = CreateRectRgn(
-            region.page.left,
-            region.page.left,
-            region.page.right,
-            region.size.bottom - region.page.left,
-        );
+        // The shell and native page share one opening, so CSS still paints the rounded edge.
+        let area = CreateRectRgnIndirect(&region.size);
         if area.is_invalid() {
             return;
         }
-        if !region.start {
-            let hole = CreateRectRgnIndirect(&region.page);
+        if let Some(page) = region.page {
+            let hole = page.region();
             if !hole.is_invalid() {
                 CombineRgn(Some(area), Some(area), Some(hole), RGN_DIFF);
                 let _ = DeleteObject(HGDIOBJ(hole.0));
@@ -357,9 +366,7 @@ pub(super) enum Request {
         point: [i32; 2],
     },
     Dismiss,
-    Drag {
-        resize: bool,
-    },
+    ResizeGrip,
     AddressFocus {
         focused: bool,
     },
@@ -549,26 +556,14 @@ impl App {
                 self.dismiss_chrome();
                 self.restore_focus();
             }
-            Request::Drag { resize } => {
-                let mut point = POINT::default();
-                let _ = GetCursorPos(&mut point);
+            Request::ResizeGrip => {
                 let _ = ReleaseCapture();
-                if resize {
-                    let _ = PostMessageW(
-                        Some(self.hwnd),
-                        WM_SYSCOMMAND,
-                        WPARAM(SC_SIZE as usize | WMSZ_BOTTOMRIGHT as usize),
-                        LPARAM(0),
-                    );
-                } else {
-                    let packed = u32::from(point.x as u16) | (u32::from(point.y as u16) << 16);
-                    let _ = PostMessageW(
-                        Some(self.hwnd),
-                        WM_NCLBUTTONDOWN,
-                        WPARAM(HTCAPTION as usize),
-                        LPARAM(packed as isize),
-                    );
-                }
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_SIZE as usize | WMSZ_BOTTOMRIGHT as usize),
+                    LPARAM(0),
+                );
             }
             Request::AddressFocus { focused } => self.chrome.address_focused.set(focused),
             _ => {}

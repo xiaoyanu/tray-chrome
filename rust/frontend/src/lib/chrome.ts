@@ -28,7 +28,7 @@ export interface ChromeState {
   statusArea: Rectangle | null
   status: string
   startArea: Rectangle | null
-  layout: { edge: number; nav: number; tabs: number; find: number }
+  layout: { edge: number; nav: number; tabs: number; find: number; padding: number; radius: number }
 }
 
 declare global {

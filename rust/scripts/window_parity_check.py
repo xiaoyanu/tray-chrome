@@ -17,7 +17,7 @@ from desktop_check import (
 )
 from library_check import (
     ACTION, ChromeUI, ask, cdp, checked, click_label, current_rows, devtools, eval_js,
-    fill_control, find_owned, panel, select_icon_file, set_checked,
+    fill_control, find_owned, panel, select_icon_file, select_option, set_checked,
 )
 from parity_check import check_shortcut_icon, png_image
 
@@ -100,8 +100,7 @@ def activate(hwnd):
         lift(hwnd, -1)
         send_message(hwnd, ACTION, 30, 0)  # Show and focus through TrayChrome.
     if get_foreground() != hwnd:
-        left, _, right, bottom = bounds(hwnd)
-        click(((left + right) // 2, bottom - 27))
+        click(center(hwnd))
     wait_for(lambda: get_foreground() == hwnd, "activate TrayChrome window", 4)
 
 
@@ -367,7 +366,7 @@ def check(exe, only):
                     wait_for(lambda: not ui.shown(selector), "Escape dismisses quick control")
                 ui.more("opacity")
                 wait_for(lambda: ui.shown("#opacity-slider"), "opacity reopened")
-                x, y, _, _ = bounds(hwnd)
+                x, y, _, _ = ui.rect("#window-content")
                 click((x + 25, y + 145))
                 wait_for(lambda: not ui.shown("#opacity-slider"), "clicking the WebView dismisses opacity")
                 ui.more("address_position")
@@ -640,8 +639,7 @@ def check(exe, only):
                 assert page(other_port, "/group-updated") and page(other_port, "/group-changed"), "icon edit keeps tabs"
                 group = ask(groups, "create", {"name": "Overwrite fixture"})["id"]
                 click_label(groups, "刷新")
-                wait_for(lambda: eval_js(groups, f"document.querySelector('select').querySelector('[value=\"{group}\"]') != null"), "fixture group listed")
-                fill_control(groups, "#app-group", group)
+                select_option(groups, "#app-group", "Overwrite fixture")
                 wait_for(lambda: "组内没有 App" in eval_js(groups, "document.getElementById('rows').innerText"), "empty group selected")
                 group_path = root / "app-groups" / group
                 before = group_path.read_bytes()
@@ -682,7 +680,7 @@ def check(exe, only):
                 wait_for(lambda: not find_owned(proc.pid, "App 组管理"), "group manager closes")
                 send_message(hwnd, ACTION, 28, 0)
                 groups = wait_for(lambda: panel(port, "groups"), "group manager reopens")
-                wait_for(lambda: eval_js(groups, "document.querySelector('select').value") == group,
+                wait_for(lambda: eval_js(groups, "document.getElementById('app-group').textContent.trim()") == "Overwrite fixture",
                          "last group selection restored")
                 send_message(other, ACTION, 3, 0)
                 peer.wait(timeout=8)
@@ -732,7 +730,7 @@ def check(exe, only):
                          "peer settings form reflects the shared hotkeys")
                 eval_js(peer_page, "document.querySelector('audio').play(); true")
                 wait_for(lambda: eval_js(peer_page, "!document.querySelector('audio').paused"), "peer page plays audio")
-                foreground(other)
+                activate(other)
                 press(0x11, 0x12, 0x10, 0x79)  # Peer override remains F10.
                 wait_for(lambda: not visible(other), "peer boss key hides its window")
                 assert not eval_js(peer_page, "document.querySelector('audio').paused"), "media setting leaves playback running"

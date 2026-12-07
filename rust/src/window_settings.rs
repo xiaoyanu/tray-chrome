@@ -283,10 +283,9 @@ impl App {
         if GetForegroundWindow() == self.hwnd {
             return false;
         }
-        let mut bounds = RECT::default();
-        if GetWindowRect(self.hwnd, &mut bounds).is_err() {
+        let Ok(bounds) = ui::content_bounds(self.hwnd) else {
             return false;
-        }
+        };
         let mut other = self.hwnd;
         while let Ok(window) = GetWindow(other, GW_HWNDPREV) {
             other = window;
@@ -318,17 +317,6 @@ impl App {
             }
         }
         false
-    }
-
-    pub(super) unsafe fn shape(&self) {
-        ui::shape(
-            self.hwnd,
-            if self.preferences.rounded {
-                self.preferences.radius
-            } else {
-                0
-            },
-        );
     }
 
     pub(super) unsafe fn begin_visibility_fade(&mut self, target: u8) -> bool {
@@ -564,6 +552,11 @@ impl App {
         size: (i32, i32),
     ) -> Result<()> {
         let (x, y) = position.unwrap_or_default();
+        let dpi = position.map_or_else(
+            || GetDpiForWindow(self.hwnd).max(96) as i32,
+            |position| startup_screen(Some(position)).1,
+        );
+        let padding = ui::physical(ui::WINDOW_GUTTER, dpi);
         let flags = SWP_NOZORDER
             | SWP_NOACTIVATE
             | if position.is_none() {
@@ -571,8 +564,15 @@ impl App {
             } else {
                 SET_WINDOW_POS_FLAGS(0)
             };
-        SetWindowPos(self.hwnd, None, x, y, size.0, size.1, flags)?;
-        self.shape();
+        SetWindowPos(
+            self.hwnd,
+            None,
+            x - padding,
+            y - padding,
+            size.0 + padding * 2,
+            size.1 + padding * 2,
+            flags,
+        )?;
         self.layout();
         self.on_move();
         self.remember_bounds();

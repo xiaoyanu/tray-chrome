@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { request, useManagerEvent } from "@/lib/manager"
 import {
@@ -275,16 +275,17 @@ export function Groups() {
     <>
       <PanelHeading title="App 组管理" icon={LayoutGrid} />
       <Toolbar>
-        <NativeSelect id="app-group" aria-label="选择 App 组" disabled={busy || launching}
-          value={group} className="max-w-56" onChange={event => {
-            const id = event.target.value
+        <Select disabled={busy || launching} value={group || "@running"} onValueChange={id => {
             if (id === "@create") named("新建 App 组", name => request("create", { name }))
-            else run(() => load(id, true))
+            else run(() => load(id === "@running" ? "" : id, true))
           }}>
-          <NativeSelectOption value="">当前运行中</NativeSelectOption>
-          {groups.map(item => <NativeSelectOption key={item.id} value={item.id}>{item.name}</NativeSelectOption>)}
-          <NativeSelectOption value="@create">＋ 新建组…</NativeSelectOption>
-        </NativeSelect>
+          <SelectTrigger id="app-group" aria-label="选择 App 组" className="max-w-56"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="@running">当前运行中</SelectItem>
+            {groups.map(item => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}
+            <SelectItem value="@create">＋ 新建组…</SelectItem>
+          </SelectContent>
+        </Select>
         <Button type="button" disabled={!group || busy || launching} onClick={() => run(async () => {
           setLaunching(true)
           setFeedback({ text: "正在启动 App 组…" })

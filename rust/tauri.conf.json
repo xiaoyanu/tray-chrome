@@ -5,7 +5,15 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'",
+      "capabilities": [
+        {
+          "identifier": "browser-window-input",
+          "description": "Drag and resize the browser window from its local toolbar.",
+          "windows": ["main"],
+          "permissions": ["core:window:allow-start-dragging", "core:window:allow-start-resize-dragging", "core:window:allow-internal-toggle-maximize"]
+        }
+      ]
     }
   },
   "bundle": {

@@ -130,6 +130,7 @@ struct App {
     hwnd: HWND,
     instance: HINSTANCE,
     chrome: chrome::Chrome,
+    page_host: ui::PageHost,
     more_open: bool,
     tabs: Vec<Tab>,
     active: usize,
@@ -525,7 +526,6 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
         .or(preferences.opacity)
         .unwrap_or(saved.opacity);
     let pinned = saved.pinned;
-    ui::set_theme(preferences.dark_theme);
     let ad_filter = Rc::new(RefCell::new(adblock::Filter::new(&preferences.adblock)));
     let running_proxy =
         preferences::Proxy::parse(preferences.proxy.enabled, &preferences.proxy.address)
@@ -574,15 +574,17 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
     if !SetWindowSubclass(hwnd, Some(window_proc), 1, 0).as_bool() {
         return Err(Error::from_thread());
     }
+    let padding = ui::physical(ui::WINDOW_GUTTER, startup_screen(Some(position)).1);
     SetWindowPos(
         hwnd,
         None,
-        position.0,
-        position.1,
-        size.0,
-        size.1,
+        position.0 - padding,
+        position.1 - padding,
+        size.0 + padding * 2,
+        size.1 + padding * 2,
         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     )?;
+    let page_host = ui::PageHost::new(hwnd, instance)?;
     SendMessageW(
         hwnd,
         WM_SETICON,
@@ -650,6 +652,7 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
             hwnd,
             instance,
             chrome,
+            page_host,
             more_open: false,
             tabs: Vec::new(),
             active: 0,
@@ -707,7 +710,6 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
     mutate(|app| {
-        app.shape();
         app.sync_topmost();
         app.layout();
         app.remember_bounds();
@@ -832,6 +834,8 @@ unsafe extern "system" fn window_proc(
 
     match msg {
         WM_NCCALCSIZE | WM_NCPAINT => return LRESULT(0),
+        // Preserve activation events without repainting a system frame into the transparent shell.
+        WM_NCACTIVATE => return DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)),
         WM_NCHITTEST => return ui::hit_test(hwnd, lparam),
         WM_ERASEBKGND => {
             ui::erase(hwnd, HDC(wparam.0 as *mut _));
@@ -987,7 +991,6 @@ unsafe extern "system" fn window_proc(
         WM_SIZE => {
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
             mutate(|app| {
-                app.shape();
                 app.layout();
                 app.remember_bounds();
                 instances::schedule(app.hwnd);
@@ -1016,8 +1019,8 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => {
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
             mutate(|app| {
-                app.shape();
                 app.layout();
+                app.remember_bounds();
             });
             return result;
         }
@@ -1026,8 +1029,8 @@ unsafe extern "system" fn window_proc(
             let minmax = &mut *(lparam.0 as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             minmax.ptMinTrackSize = POINT {
-                x: ui::physical(MIN_WIDTH, dpi),
-                y: ui::physical(MIN_HEIGHT, dpi),
+                x: ui::physical(MIN_WIDTH, dpi) + ui::physical(ui::WINDOW_GUTTER, dpi) * 2,
+                y: ui::physical(MIN_HEIGHT, dpi) + ui::physical(ui::WINDOW_GUTTER, dpi) * 2,
             };
             return result;
         }
@@ -1406,11 +1409,10 @@ impl App {
     }
 
     unsafe fn remember_bounds(&mut self) {
-        let mut rect = RECT::default();
-        if !IsZoomed(self.hwnd).as_bool()
-            && !IsIconic(self.hwnd).as_bool()
-            && GetWindowRect(self.hwnd, &mut rect).is_ok()
-        {
+        if IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+            return;
+        }
+        if let Ok(rect) = ui::content_bounds(self.hwnd) {
             self.normal_bounds = Some([rect.left, rect.top, rect.right, rect.bottom]);
         }
     }
@@ -1457,7 +1459,7 @@ fn window_alpha(opacity: u8) -> u8 {
 }
 
 fn default_position(work: RECT, dpi: i32, size: (i32, i32)) -> (i32, i32) {
-    let margin = 20 * dpi / 96;
+    let margin = ui::physical(ui::WINDOW_GUTTER, dpi);
     (
         (work.right - size.0 - margin).max(work.left),
         (work.bottom - size.1 - margin).max(work.top),

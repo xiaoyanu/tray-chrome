@@ -1,11 +1,32 @@
-body { background: var(--chrome); }
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  background: transparent;
+}
+
+.window-shell {
+  box-sizing: border-box;
+  height: 100%;
+  padding: var(--window-padding);
+  background: transparent;
+  pointer-events: none;
+}
+
+.window-content {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--window-radius);
+  background: var(--chrome);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  pointer-events: auto;
+}
 
 .start-page {
   position: absolute;
   display: grid;
   place-items: center;
   overflow: auto;
-  border-radius: 12px;
   background: radial-gradient(ellipse at 50% 40%, var(--tint), transparent 76%), var(--background);
 }
 

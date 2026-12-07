@@ -90,15 +90,15 @@ pub(super) unsafe fn finish_begin(hwnd: HWND) {
     else {
         return;
     };
-    let Some((window, dark)) = APP.with(|state| {
+    let Some(window) = APP.with(|state| {
         let state = state.borrow();
         let app = state.as_ref()?;
-        Some((app.chrome.window.clone(), app.preferences.dark_theme))
+        Some(app.chrome.window.clone())
     }) else {
         return;
     };
     // Creating the Wry controller pumps native messages. Keep APP available for those messages.
-    match chrome::Chrome::create_view(window, &environment, dark) {
+    match chrome::Chrome::create_view(window, &environment) {
         Ok(view) => mutate(|app| {
             app.chrome.install(view);
             app.environment = Some(environment);
@@ -322,7 +322,6 @@ impl App {
         previous: Option<usize>,
         retry: bool,
     ) {
-        let hwnd = self.hwnd;
         let callback_environment = environment.clone();
         #[cfg(feature = "desktop-test")]
         let failure = std::fs::read_to_string(self.data_root.join("fail-tab-initialization"))
@@ -379,7 +378,8 @@ impl App {
                 });
                 Ok(())
             }));
-        if let Err(error) = environment.CreateCoreWebView2Controller(hwnd, &handler) {
+        if let Err(error) = environment.CreateCoreWebView2Controller(self.page_host.hwnd, &handler)
+        {
             self.tab_initialization_failed(environment, id, previous, retry, error);
         }
     }
@@ -664,26 +664,17 @@ impl App {
         let ad_changed = updated.adblock != self.preferences.adblock;
         let ad_enabled_changed = updated.adblock.enabled != self.preferences.adblock.enabled;
         self.preferences = updated;
-        if corners_changed {
-            self.shape();
-        }
         if toolbar_changed {
             self.dismiss_chrome();
-            self.layout();
         }
         if theme_changed {
             let dark = self.preferences.dark_theme;
-            ui::set_theme(dark);
             for controller in self.tabs.iter().filter_map(|tab| tab.controller.as_ref()) {
                 let _ = page_display::apply_theme(controller, dark);
             }
             manager::change_theme(dark);
-            let _ = RedrawWindow(
-                Some(self.hwnd),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-            );
+        }
+        if corners_changed || toolbar_changed || theme_changed {
             self.layout();
         }
         if ad_changed {
@@ -1031,13 +1022,16 @@ impl App {
                 .unwrap_or_default()
         };
         let bands = ui::Bands::new(self, client, dpi, &caption);
+        let showing = self.visible || self.visibility_fade.is_some();
+        let page_clip = (showing
+            && !start
+            && tab.is_some_and(|tab| tab.controller.is_some())
+            && bands.page.bottom > bands.page.top)
+            .then(|| bands.page_clip());
         for (index, tab) in self.tabs.iter().enumerate() {
             if let Some(controller) = &tab.controller {
                 let _ = controller.SetBounds(bands.page);
-                let web_visible = (self.visible || self.visibility_fade.is_some())
-                    && index == self.active
-                    && !start
-                    && bands.page.bottom > bands.page.top;
+                let web_visible = page_clip.is_some() && index == self.active;
                 if tab.web_visible.get() != Some(web_visible)
                     && controller.SetIsVisible(web_visible).is_ok()
                 {
@@ -1055,6 +1049,7 @@ impl App {
                 }
             }
         }
+        self.page_host.layout(client, page_clip);
         let mut back = BOOL::default();
         let mut forward = BOOL::default();
         if let Some(tab) = tab {
@@ -1080,18 +1075,14 @@ impl App {
         let dip = |value: i32| f64::from(value) * 96.0 / f64::from(dpi);
         let rectangle = |rect: RECT| {
             [
-                dip(rect.left),
-                dip(rect.top),
+                dip(rect.left - bands.content.left),
+                dip(rect.top - bands.content.top),
                 dip(rect.right - rect.left),
                 dip(rect.bottom - rect.top),
             ]
         };
-        self.chrome.set_visible(
-            self.visibility_fade.is_some()
-                || self.visible
-                    && (start || !self.clean || self.find.open || bands.status.is_some()),
-        );
-        self.chrome.render(client, &bands, start, json!({
+        self.chrome.set_visible(showing);
+        self.chrome.render(client, &bands, page_clip, json!({
             "tabs": tabs, "active": self.active_tab_id(), "url": tab.map_or("", |tab| displayed_url(&tab.url)),
             "back": back.as_bool(), "forward": forward.as_bool(), "loading": loading.is_some(),
             "top": self.preferences.address_at_top, "dark": self.preferences.dark_theme, "clean": self.clean,
@@ -1103,7 +1094,8 @@ impl App {
             "sheet": bands.sheet.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,
             "startArea": start.then(|| rectangle(bands.page)),
             "layout": {
-                "edge": dip(bands.page.left), "nav": ui::NAV, "tabs": ui::TABS, "find": ui::FIND_ROW,
+                "edge": dip(bands.page.left - bands.content.left), "nav": ui::NAV, "tabs": ui::TABS, "find": ui::FIND_ROW,
+                "padding": dip(bands.content.left), "radius": dip(bands.radius),
             }
         }));
     }

@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
@@ -154,15 +154,17 @@ export function BrowserSettings({ draft, edit, restart, feedback }: {
       </Section>
       <Section title="首页与新标签页">
         <Field id="home-choice" label="首页类型">
-          <NativeSelect id="home-choice" value={home} onChange={event => {
+          <Select value={home} onValueChange={choice => {
             if (home === "custom") custom.current = draft.home
-            const choice = event.target.value
             edit("browser", "home", choice === "custom" ? custom.current : choice === "start" ? START_PAGE : BLANK_PAGE)
           }}>
-            <NativeSelectOption value="start">内置起始页</NativeSelectOption>
-            <NativeSelectOption value="blank">纯空白页（about:blank）</NativeSelectOption>
-            <NativeSelectOption value="custom">自定义网址</NativeSelectOption>
-          </NativeSelect>
+            <SelectTrigger id="home-choice"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="start">内置起始页</SelectItem>
+              <SelectItem value="blank">纯空白页（about:blank）</SelectItem>
+              <SelectItem value="custom">自定义网址</SelectItem>
+            </SelectContent>
+          </Select>
         </Field>
         {home === "custom" && <TextField id="home-url" label="网址" placeholder="https://example.com"
           spellCheck={false} value={draft.home} onValue={value => edit("browser", "home", value)} />}

@@ -4,7 +4,7 @@ import {
 import { createRef, useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { message, request, useManagerEvent, type SettingsTab } from "@/lib/manager"
 import { PanelHeading, Status, useFeedback, type Feedback } from "./common"
 import { useEditor } from "./editor"
@@ -163,14 +163,16 @@ export function Settings({ initial }: { initial: SettingsTab }) {
         </nav>
         <div className="flex items-center justify-between gap-2 min-[600px]:hidden">
           <Label htmlFor="section-picker">设置栏目</Label>
-          <NativeSelect id="section-picker" size="sm" value={tab} onChange={event => {
-            const value = event.target.value
+          <Select value={tab} onValueChange={value => {
             if (value.startsWith("feature:")) run(() => request("feature", { name: value.slice(8) }))
             else choose(value as SettingsTab)
           }}>
-            {[...preferences, ...resources].map(name => <NativeSelectOption key={name} value={name}>{pages[name].label}</NativeSelectOption>)}
-            {links.map(({ id, label }) => <NativeSelectOption key={id} value={"feature:" + id}>{label}</NativeSelectOption>)}
-          </NativeSelect>
+            <SelectTrigger id="section-picker" size="sm"><SelectValue /></SelectTrigger>
+            <SelectContent align="end">
+              {[...preferences, ...resources].map(name => <SelectItem key={name} value={name}>{pages[name].label}</SelectItem>)}
+              {links.map(({ id, label }) => <SelectItem key={id} value={"feature:" + id}>{label}</SelectItem>)}
+            </SelectContent>
+          </Select>
         </div>
       </aside>
       <main ref={main} className="min-w-0 overflow-y-auto [scrollbar-width:thin]">
