@@ -1,0 +1,79 @@
+:root {
+  --frame-padding: var(--window-gutter);
+  --frame-radius: var(--window-radius);
+  --frame-content-padding: max(0px, calc(var(--frame-radius) * .3 - 4px));
+}
+
+:root[data-maximized] {
+  --frame-padding: 0px;
+  --frame-radius: 0px;
+}
+
+html, body, #root {
+  background: transparent;
+}
+
+html::before {
+  content: "";
+  position: fixed;
+  inset: var(--frame-padding);
+  border-radius: var(--frame-radius);
+  box-shadow: var(--window-shadow);
+  pointer-events: none;
+}
+
+body {
+  margin: 0;
+  /* Clip portaled menus and dialogs to the same window shape. */
+  clip-path: inset(var(--frame-padding) round var(--frame-radius));
+}
+
+#root {
+  padding: var(--frame-padding);
+}
+
+#manager-frame {
+  position: relative;
+  display: grid;
+  grid-template-rows: var(--window-title-height) minmax(0, 1fr);
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--frame-radius);
+  background: var(--background);
+  /* Keep title and footer controls inside the curve at large radii. */
+  padding: var(--frame-content-padding);
+}
+
+:root[data-maximized] #manager-frame {
+  border: 0;
+}
+
+.manager-editor {
+  --editor-inset: max(12px, calc(var(--frame-padding) + var(--frame-content-padding)));
+  max-width: min(576px, calc(100% - var(--editor-inset) * 2));
+}
+
+.manager-editor form {
+  max-height: calc(100dvh - var(--editor-inset) * 2);
+}
+
+.caption-button {
+  display: grid;
+  width: 46px;
+  place-items: center;
+}
+
+.caption-button:hover {
+  background: var(--accent);
+}
+
+.caption-close:hover {
+  background: var(--destructive);
+  color: var(--background);
+}
+
+.caption-button svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 1.5;
+}

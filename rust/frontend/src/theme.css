@@ -33,6 +33,7 @@
 
 :root {
   color-scheme: light;
+  --window-shadow: 0 8px 24px rgb(0 0 0 / 35%);
   --background: #f8f9fc;
   --foreground: #202537;
   --card: #fff;

@@ -21,16 +21,12 @@ impl Bands {
     pub fn new(app: &App, client: RECT, dpi: i32, caption: &str) -> Self {
         let scale = |value| physical(value, dpi);
         let content = inset(client, scale(WINDOW_GUTTER));
-        let radius = if app.preferences.rounded {
-            scale(i32::from(app.preferences.radius)).min(
-                (content.right - content.left)
-                    .min(content.bottom - content.top)
-                    .max(0)
-                    / 2,
-            )
-        } else {
-            0
-        };
+        let radius = scale(i32::from(app.preferences.corner_radius())).min(
+            (content.right - content.left)
+                .min(content.bottom - content.top)
+                .max(0)
+                / 2,
+        );
         let edge = scale(EDGE);
         let tabs = if !app.clean && app.tabs.len() > 1 {
             TABS

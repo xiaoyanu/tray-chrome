@@ -72,6 +72,7 @@ export function Settings({ initial }: { initial: SettingsTab }) {
   useManagerEvent(event => {
     switch (event.event) {
       case "theme_changed": merge("appearance", { dark: event.dark }); break
+      case "corners_changed": merge("appearance", { rounded: event.rounded, radius: String(event.radius) }); break
       case "settings_tab": choose(event.tab, event.icon); break
       case "icon_settings": choose("appearance", true); break
       case "ad_toggled": merge("ads", { enabled: event.enabled }); break

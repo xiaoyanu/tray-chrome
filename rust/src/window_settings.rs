@@ -225,6 +225,8 @@ impl App {
         shared.lock_hotkey = updated.lock_hotkey;
         shared.pause_on_boss = updated.pause_on_boss;
         shared.site_zooms = updated.site_zooms;
+        shared.rounded = updated.rounded;
+        shared.radius = updated.radius;
         self.apply_preferences(shared);
     }
 

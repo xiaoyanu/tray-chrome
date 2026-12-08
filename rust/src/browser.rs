@@ -99,17 +99,20 @@ pub(super) unsafe fn finish_begin(hwnd: HWND) {
     };
     // Creating the Wry controller pumps native messages. Keep APP available for those messages.
     match chrome::Chrome::create_view(window, &environment, profile) {
-        Ok(view) => mutate(|app| {
-            app.chrome.install(view);
-            app.environment = Some(environment);
-            let focus_address = app.address_focus;
-            for target in targets {
-                app.new_tab(target, false);
-            }
-            if !app.tabs.is_empty() {
-                app.switch_tab(active.min(app.tabs.len() - 1), focus_address);
-            }
-        }),
+        Ok(view) => {
+            mutate(|app| {
+                app.chrome.install(view);
+                app.environment = Some(environment);
+                let focus_address = app.address_focus;
+                for target in targets {
+                    app.new_tab(target, false);
+                }
+                if !app.tabs.is_empty() {
+                    app.switch_tab(active.min(app.tabs.len() - 1), focus_address);
+                }
+            });
+            tray_menu::prepare(hwnd);
+        }
         Err(error) => {
             mutate(|app| app.startup_error(&error));
             show_error(hwnd, &error);
@@ -664,6 +667,11 @@ impl App {
         let ad_changed = updated.adblock != self.preferences.adblock;
         let ad_enabled_changed = updated.adblock.enabled != self.preferences.adblock.enabled;
         self.preferences = updated;
+        if corners_changed {
+            corners::set_radius(self.preferences.corner_radius());
+            manager::refresh_corners(&self.preferences);
+            tray_menu::refresh_corners();
+        }
         if toolbar_changed {
             self.dismiss_chrome();
         }
@@ -1096,7 +1104,7 @@ impl App {
             "startArea": start.then(|| rectangle(bands.page)),
             "layout": {
                 "edge": dip(bands.page.left - bands.content.left), "nav": ui::NAV, "tabs": ui::TABS, "find": ui::FIND_ROW,
-                "padding": dip(bands.content.left), "radius": dip(bands.radius),
+                "padding": dip(bands.content.left), "radius": self.preferences.corner_radius(),
             }
         }));
     }

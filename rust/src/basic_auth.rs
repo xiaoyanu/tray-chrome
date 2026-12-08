@@ -400,6 +400,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     SendDlgItemMessageW(hwnd, id, EM_SETLIMITTEXT, WPARAM(MAX_INPUT), LPARAM(0));
             }
             center_if_owned(hwnd, dialog.owner);
+            crate::corners::apply_popup(hwnd);
             let control = if dialog.user_name.is_empty() {
                 USER_NAME
             } else {

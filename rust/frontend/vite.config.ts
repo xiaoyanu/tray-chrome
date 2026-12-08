@@ -11,7 +11,7 @@ export default defineConfig({
   resolve: { alias: { "@": path("./src") } },
   build: {
     rolldownOptions: {
-      input: { chrome: path("./index.html"), manager: path("./manager.html") },
+      input: { chrome: path("./index.html"), manager: path("./manager.html"), tray: path("./tray.html") },
     },
   },
 })

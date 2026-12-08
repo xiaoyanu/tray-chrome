@@ -9,11 +9,12 @@ import socket
 import subprocess
 import tempfile
 import time
+import tkinter as tk
 
 from desktop_check import (
-    C, W, USER, Fixture, bounds, center, class_name, click, collect_windows,
+    C, GDI, W, USER, Fixture, ancestor, bounds, center, class_name, click, collect_windows, drag,
     find_main, foreground, get_cursor, layer, lift, native_text, press, rgb, send_message, set_cursor, signature, stop,
-    set_text, text, visible, wait_for, window_pid,
+    set_text, text, visible, wait_for, window_order, window_pid,
 )
 from library_check import (
     ACTION, ChromeUI, ask, cdp, checked, click_label, current_rows, devtools, eval_js,
@@ -32,6 +33,13 @@ window_from_point = signature(USER, "WindowFromPoint", W.HWND, W.POINT)
 post_message = signature(USER, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
 register_hotkey = signature(USER, "RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 unregister_hotkey = signature(USER, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
+get_dpi = signature(USER, "GetDpiForWindow", W.UINT, W.HWND)
+get_region = signature(USER, "GetWindowRgn", C.c_int, W.HWND, W.HRGN)
+round_region = signature(GDI, "CreateRoundRectRgn", W.HRGN, *([C.c_int] * 6))
+equal_region = signature(GDI, "EqualRgn", W.BOOL, W.HRGN, W.HRGN)
+delete_region = signature(GDI, "DeleteObject", W.BOOL, W.HRGN)
+is_zoomed = signature(USER, "IsZoomed", W.BOOL, W.HWND)
+is_iconic = signature(USER, "IsIconic", W.BOOL, W.HWND)
 
 
 def next_port():
@@ -125,6 +133,193 @@ def check_menu_theme(menu, dark):
     assert (max(sample) < 105 if dark else min(sample) > 160), sample
 
 
+def open_tray(pid, hwnd, ui):
+    activate(hwnd)
+    assert set_cursor(*ui.point("#more"))
+    assert post_message(hwnd, 0x8001, 0, 0x0205)  # Tray callback / WM_RBUTTONUP
+    tray = wait_for(lambda: find_owned(pid, "TrayChrome 托盘菜单"), "HTML tray menu")
+    wait_for(lambda: get_foreground() == tray, "tray menu gets keyboard focus")
+    return tray
+
+
+def tray_target(port):
+    return next((target for target in devtools(port) if target["url"] == "http://tauri.localhost/tray.html"), None)
+
+
+def tray_item_point(target, hwnd, name, label):
+    item = json.dumps([name, label])
+    rect = wait_for(lambda: eval_js(target, f"""(() => {{
+        const [name, label] = {item};
+        const menu = document.querySelector('[role=menu][aria-label="' + name + '"]');
+        const row = [...(menu?.querySelectorAll('[role^=menuitem]') ?? [])]
+            .find(item => item.innerText.trim().startsWith(label));
+        if (!row?.checkVisibility()) return null;
+        const r = row.getBoundingClientRect();
+        return [(r.left + r.right) * devicePixelRatio / 2, (r.top + r.bottom) * devicePixelRatio / 2];
+    }})()"""), f"{label} in {name}")
+    left, top, _, _ = bounds(hwnd)
+    return left + round(rect[0]), top + round(rect[1])
+
+
+def tray_radius_is(target, label, radius):
+    selector = json.dumps(f'[role=menu][aria-label="{label}"]')
+    return eval_js(target, f"""(() => {{
+        const menu = document.querySelector({selector});
+        return menu && getComputedStyle(menu).borderTopLeftRadius;
+    }})()""") == f"{radius}px"
+
+
+def native_radius_is(hwnd, radius):
+    actual = round_region(0, 0, 1, 1, 0, 0)
+    try:
+        kind = get_region(hwnd, actual)
+        if not radius:
+            return kind == 2
+        if kind != 3:
+            return False
+        left, top, right, bottom = bounds(hwnd)
+        width, height = right - left, bottom - top
+        diameter = (radius * get_dpi(hwnd) + 48) // 96 * 2
+        diameter = min(diameter, width, height)
+        expected = round_region(0, 0, width + 1, height + 1, diameter, diameter)
+        try:
+            return equal_region(actual, expected)
+        finally:
+            delete_region(expected)
+    finally:
+        delete_region(actual)
+
+
+def manager_radius_is(target, radius):
+    return eval_js(target, """(() => {
+        const frame = document.querySelector('#manager-frame');
+        return frame && getComputedStyle(frame).borderTopLeftRadius;
+    })()""") == f"{radius}px"
+
+
+def check_frame_transparency(target, hwnd):
+    assert eval_js(target, """[document.documentElement, document.body, document.getElementById('root')]
+        .every(node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)')""")
+    offset_x, offset_y = eval_js(target, """(() => {
+        const r = document.getElementById('manager-frame').getBoundingClientRect();
+        return [r.left * devicePixelRatio, r.top * devicePixelRatio];
+    })()""")
+    left, top, right, bottom = bounds(hwnd)
+    corner = (left + round(offset_x) + 1, top + round(offset_y) + 1)
+    inside = (left + round(offset_x) + 60, top + round(offset_y) + 12)
+    blue = (28, 100, 185)
+    backdrop = tk.Tk()
+    try:
+        backdrop.overrideredirect(True)
+        backdrop.configure(bg="#1c64b9")
+        backdrop.geometry(f"{right-left}x{bottom-top}+{left}+{top}")
+        backdrop.update()
+        lift(ancestor(backdrop.winfo_id(), 2), -1)
+        wait_for(lambda: rgb(corner) == blue, "solid backdrop for the window corner", pump=backdrop.update)
+        lift(hwnd, -1)
+        foreground(hwnd)
+        wait_for(lambda: rgb(inside) != blue, "settings renders on top of the backdrop", pump=backdrop.update)
+        sample = rgb(corner)
+        assert all(channel * .6 <= value <= channel + 2 for value, channel in zip(sample, blue)), sample
+    finally:
+        lift(hwnd, -2)
+        backdrop.destroy()
+
+
+def check_corners(pid, hwnd, port):
+    send_message(hwnd, ACTION, 26, 0)
+    settings = wait_for(lambda: panel(port, "scripts"), "settings for rounding")
+    settings_hwnd = wait_for(lambda: find_owned(pid, "设置"), "settings frame")
+    click_label(settings, "外观设置")
+    send_message(hwnd, ACTION, 27, 0)
+    bookmarks = wait_for(lambda: panel(port, "bookmarks"), "bookmarks frame")
+    ui = ChromeUI(port, hwnd)
+    shell_radius = "getComputedStyle(document.querySelector('#window-content')).borderTopLeftRadius"
+
+    def check_surfaces(radius, change_to=None):
+        wait_for(lambda: ui.eval(shell_radius) == f"{radius}px", f"browser frame uses {radius}px", 5)
+        for label, target in (("Settings", settings), ("Bookmarks", bookmarks)):
+            wait_for(lambda: manager_radius_is(target, radius), f"{label} frame uses {radius}px", 5)
+        tray = open_tray(pid, hwnd, ui)
+        target = wait_for(lambda: tray_target(port), "HTML tray menu page")
+        wait_for(lambda: tray_radius_is(target, "托盘菜单", radius), f"tray menu uses {radius}px", 5)
+        assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "加载 App 组"))
+        wait_for(lambda: tray_radius_is(target, "加载 App 组", radius), f"tray submenu uses {radius}px", 5)
+        if change_to is not None:
+            ask(settings, "settings_save", {"appearance": {"radius": change_to}})
+            for name in ("托盘菜单", "加载 App 组"):
+                wait_for(lambda: tray_radius_is(target, name, change_to), f"open {name} uses {change_to}px", 5)
+        click(ui.point("#address"))
+        wait_for(lambda: not visible(tray), "outside click closes tray and submenu")
+
+    check_surfaces(8, change_to=12)
+    fill_control(settings, "#corner-radius", "20")
+    click_label(settings, "应用")
+    check_surfaces(20)
+    set_checked(settings, "#rounded-corners", False)
+    click_label(settings, "应用")
+    check_surfaces(0)
+    set_checked(settings, "#rounded-corners", True)
+    click_label(settings, "应用")
+    check_surfaces(20)
+    check_frame_transparency(settings, settings_hwnd)
+
+    # Native dialogs and new window sizes must use the saved appearance too.
+    send_message(hwnd, ACTION, 29, 0)
+    assert post_message(hwnd, ACTION, 29, 0)
+    dialog = wait_for(lambda: find_owned(pid, "提示"), "duplicate bookmark message")
+    wait_for(lambda: native_radius_is(dialog, 20), "native message uses 20px", 5)
+    dismiss_dialog(dialog)
+    left, top, right, bottom = bounds(settings_hwnd)
+    assert window_order(settings_hwnd, None, 0, 0, right - left - 70, bottom - top - 50, 0x16)
+    assert manager_radius_is(settings, 20)
+    for label, zoomed, radius in (("最大化窗口", True, 0), ("还原窗口", False, 20)):
+        eval_js(settings, f"document.querySelector('button[aria-label={label}]').click()")
+        wait_for(lambda: bool(is_zoomed(settings_hwnd)) == zoomed and manager_radius_is(settings, radius),
+                 f"Settings {label} and frame radius", 5)
+
+    def frame_point(selector):
+        left, top, _, _ = bounds(settings_hwnd)
+        x, y = eval_js(settings, f"""(() => {{
+            const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect();
+            return [(r.left + r.right) * devicePixelRatio / 2, (r.top + r.bottom) * devicePixelRatio / 2];
+        }})()""")
+        return left + round(x), top + round(y)
+
+    activate(settings_hwnd)
+    original = bounds(settings_hwnd)
+    title = frame_point("#manager-frame [data-tauri-drag-region]")
+    drag(title, (title[0] + 32, title[1] + 24))
+    moved = wait_for(lambda: bounds(settings_hwnd) if bounds(settings_hwnd)[:2] != original[:2] else None,
+                     "drag HTML title bar")
+    edge = frame_point('#manager-frame [data-resize="East"]')
+    drag(edge, (edge[0] + 40, edge[1]))
+    wait_for(lambda: bounds(settings_hwnd)[2] > moved[2], "resize from HTML frame edge")
+    click(frame_point('button[aria-label="最小化窗口"]'))
+    wait_for(lambda: is_iconic(settings_hwnd), "minimize from HTML title bar")
+    send_message(hwnd, ACTION, 26, 0)
+    wait_for(lambda: not is_iconic(settings_hwnd) and manager_radius_is(settings, 20),
+             "restored Settings keeps its rounded frame")
+
+    ask(settings, "settings_save", {"appearance": {"radius": 200}})
+    send_message(hwnd, ACTION, 28, 0)
+    groups = wait_for(lambda: panel(port, "groups"), "App group manager with large radius")
+    group_hwnd = wait_for(lambda: find_owned(pid, "App 组管理"), "App group frame")
+    dpi = get_dpi(group_hwnd)
+    assert window_order(group_hwnd, None, 0, 0, 392 * dpi // 96, 382 * dpi // 96, 0x16)
+    click_label(groups, "添加 App")
+    wait_for(lambda: eval_js(groups, """(() => {
+        const save = document.querySelector('#edit button[type=submit]');
+        if (!save) return false;
+        const r = save.getBoundingClientRect();
+        return save.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+    })()"""), "200px frame does not clip the editor submit button")
+    click_label(groups, "取消")
+    ask(settings, "settings_save", {"appearance": {"radius": 20}})
+    print("Corners: live 8px, 20px, disabled and restored across browser, managers, dialogs and tray submenus",
+          flush=True)
+
+
 def check_tray_and_more(pid, hwnd, port, base):
     send_message(hwnd, ACTION, 27, 0)
     manager = wait_for(lambda: panel(port, "bookmarks"), "bookmark manager for tray menu")
@@ -133,62 +328,78 @@ def check_tray_and_more(pid, hwnd, port, base):
     send_message(wait_for(lambda: find_owned(pid, "书签管理器"), "bookmarks window"), 0x0010, 0, 0)
     ui = ChromeUI(port, hwnd)
 
-    def open_tray():
-        activate(hwnd)
-        assert set_cursor(*ui.point("#more"))
-        post_message(hwnd, 0x8001, 0, 0x0205)  # Tray callback / WM_RBUTTONUP
-        return wait_for(lambda: active_menu(pid), "tray menu")
-
-    def close_menu():
+    def close_native_menu():
         press(0x1B)
-        wait_for(lambda: not active_menu(pid), "menu closes")
+        wait_for(lambda: not active_menu(pid), "native menu closes")
 
-    def submenu(menu, label, first_item):
-        highlight_item(menu, labels(menu[1]).index(label))
-        return wait_for(lambda: next((m for m in open_menus(pid) if first_item in labels(m[1])), None),
-                        f"{label} opens")
+    def check_tray_theme(target, name, dark):
+        select = json.dumps(f'[role=menu][aria-label="{name}"]')
+        expected = "rgb(34, 41, 54)" if dark else "rgb(255, 255, 255)"
+        wait_for(lambda: eval_js(target, f"""(() => {{
+            const menu = document.querySelector({select});
+            return menu && getComputedStyle(menu).backgroundColor;
+        }})()""") == expected, f"{name} uses selected theme", 5)
 
     for dark in (False, True):
         if dark:
             send_message(hwnd, ACTION, 40, 0)
-        menu = open_tray()
-        check_menu_theme(menu, dark)
-        group_menu = submenu(menu, "加载 App 组", "暂无 App 组")
-        check_menu_theme(group_menu, dark)
-        press(0x1B)
-        close_menu()
+        tray = open_tray(pid, hwnd, ui)
+        target = wait_for(lambda: tray_target(port), "tray page")
+        check_tray_theme(target, "托盘菜单", dark)
+        assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "加载 App 组"))
+        check_tray_theme(target, "加载 App 组", dark)
+        click(ui.point("#address"))
+        wait_for(lambda: not visible(tray), "tray dismisses when clicking another window")
         activate(hwnd)
         ui.click("#more")
         wait_for(lambda: ui.shown("#menu"), "more menu")
         assert ui.eval("document.querySelector('[data-action=theme]').getAttribute('aria-pressed')") == str(dark).lower()
         ui.more("proxy")
         check_menu_theme(wait_for(lambda: active_menu(pid), "proxy menu"), dark)
-        close_menu()
+        close_native_menu()
 
-    open_tray()
+    open_tray(pid, hwnd, ui)
     press(0x53)  # S, Settings mnemonic
     settings = wait_for(lambda: panel(port, "scripts"), "dark tray mnemonic opens Settings")
     send_message(wait_for(lambda: find_owned(pid, "设置"), "settings window"), 0x0010, 0, 0)
 
-    def bookmark_submenu():
-        tray = open_tray()
-        bookmarks = submenu(tray, "收藏夹", "Theme && folder")
-        return submenu(bookmarks, "Theme && folder", "Tray && bookmark")
+    def bookmark_point():
+        tray = open_tray(pid, hwnd, ui)
+        assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "收藏夹"))
+        assert set_cursor(*tray_item_point(target, tray, "收藏夹", "Theme & folder"))
+        return tray, tray_item_point(target, tray, "Theme & folder", "Tray & bookmark")
 
-    menu = bookmark_submenu()
-    right_click(highlight_item(menu, 0))
-    context = wait_for(lambda: (m := active_menu(pid)) and labels(m[1]) == ["编辑", "删除"] and m,
-                       "nested tray bookmark right-click")
-    check_menu_theme(context, True)
-    close_menu()
-    menu = bookmark_submenu()
-    click(highlight_item(menu, 0), middle=True)
+    tray, point = bookmark_point()
+    right_click(point)
+    check_tray_theme(target, "书签操作", True)
+    tray_item_point(target, tray, "书签操作", "编辑")
+    tray_item_point(target, tray, "书签操作", "删除")
+    press(0x1B)
+    wait_for(lambda: not visible(tray), "bookmark context menu dismisses on Escape")
+    tray, point = bookmark_point()
+    click(point, middle=True)
     dialog = wait_for(lambda: find_owned(pid, "删除收藏夹"), "nested tray bookmark middle-click")
     dismiss_dialog(dialog, 6)
     send_message(hwnd, ACTION, 27, 0)
     manager = wait_for(lambda: panel(port, "bookmarks"), "bookmark manager reopened")
     assert ask(manager, "list")[0]["children"] == []
-    print("Menus: tray and App groups, more and both proxy entries, check mark, mnemonic and tray bookmark gestures",
+
+    activate(hwnd)
+    anchor = ui.point("#more")
+    send_message(hwnd, ACTION, 19, 0)
+    wait_for(lambda: not visible(hwnd), "browser hidden before opening tray")
+    assert set_cursor(*anchor)
+    assert post_message(hwnd, 0x8001, 0, 0x0205)
+    tray = wait_for(lambda: find_owned(pid, "TrayChrome 托盘菜单"), "tray opens while browser is hidden")
+    click(tray_item_point(target, tray, "托盘菜单", "显示 / 收起窗口"))
+    wait_for(lambda: visible(hwnd) and not visible(tray), "tray restores the hidden browser")
+    tray = open_tray(pid, hwnd, ui)
+    press(0x12, 0x73)  # Alt+F4 closes the menu without destroying the reusable tray window.
+    wait_for(lambda: not visible(tray), "Alt+F4 dismisses the tray menu")
+    tray = open_tray(pid, hwnd, ui)
+    press(0x1B)
+    wait_for(lambda: not visible(tray), "tray reopens after Alt+F4")
+    print("Menus: HTML tray and nested menus, colors, proxy entries, mnemonic, bookmark gestures and hidden browser restore",
           flush=True)
 
 
@@ -298,6 +509,17 @@ def check(exe, only):
             ui = ChromeUI(port, hwnd)
             if only == "menus":
                 check_tray_and_more(proc.pid, hwnd, port, base)
+
+            if only == "corners":
+                check_corners(proc.pid, hwnd, port)
+                send_message(hwnd, ACTION, 3, 0)
+                assert proc.wait(timeout=15) == 0
+                _, new_hwnd, new_port = launch()
+                ChromeUI(new_port, new_hwnd)
+                send_message(new_hwnd, ACTION, 26, 0)
+                new_settings = wait_for(lambda: panel(new_port, "scripts"), "reopened Settings")
+                wait_for(lambda: manager_radius_is(new_settings, 20), "20px restored after restart", 5)
+                assert ask(new_settings, "appearance_get")["radius"] == 20
 
             if only == "visibility":
                 # Observe the native hide before the main thread has finished its WebView2 updates.
@@ -504,18 +726,16 @@ def check(exe, only):
                 wait_for(lambda: eval_js(bookmarks, "document.querySelector('#rows [data-selected=true] [aria-expanded=true]')?.textContent === 'Folder'"),
                          "refresh preserves tree and selection")
                 check_config_button(bookmarks, root)
-                activate(hwnd)
-                assert set_cursor(*center(hwnd))
-                assert post_message(hwnd, 0x8001, 0, 0x205)  # Invoke the tray icon's right-click callback.
-                tray = wait_for(lambda: active_menu(proc.pid), "tray menu")
-                highlight_item(tray, labels(tray[1]).index("收藏夹"))
-                submenu = wait_for(lambda: next((m for m in open_menus(proc.pid) if "Folder" in labels(m[1])), None), "tray bookmarks submenu")
-                highlight_item(submenu, labels(submenu[1]).index("Folder"))
-                folder_menu = wait_for(lambda: next((m for m in open_menus(proc.pid) if "Inside" in labels(m[1])), None), "tray folder submenu")
-                right_click(highlight_item(folder_menu, labels(folder_menu[1]).index("Inside")))
-                wait_for(lambda: (m := active_menu(proc.pid)) and labels(m[1]) == ["编辑", "删除"], "tray folder bookmark context menu")
-                press(0x1B)
-                wait_for(lambda: not active_menu(proc.pid), "dismiss tray bookmark context")
+                tray = open_tray(proc.pid, hwnd, ui)
+                target = wait_for(lambda: tray_target(port), "tray for editing a bookmark")
+                assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "收藏夹"))
+                assert set_cursor(*tray_item_point(target, tray, "收藏夹", "Folder"))
+                right_click(tray_item_point(target, tray, "Folder", "Inside"))
+                click(tray_item_point(target, tray, "书签操作", "编辑"))
+                wait_for(lambda: not visible(tray), "tray closes after editing command")
+                wait_for(lambda: eval_js(bookmarks, "document.getElementById('bookmark-name')?.value") == "Inside",
+                         "tray edit opens the selected bookmark")
+                click_label(bookmarks, "取消")
                 activate(hwnd)
                 send_message(hwnd, ACTION, 24, 0)
                 ui.click('#bookmarks-panel [title="Folder"]')
@@ -772,7 +992,7 @@ def check(exe, only):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
-    sections = ("tabs", "reopen", "panels", "menus", "history", "history-write", "bookmarks", "groups", "drafts", "settings", "visibility")
+    sections = ("tabs", "reopen", "panels", "menus", "corners", "history", "history-write", "bookmarks", "groups", "drafts", "settings", "visibility")
     parser.add_argument("--only", choices=("all", *sections), default="all")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)

@@ -6,6 +6,7 @@ use url::Url;
 pub const START_PAGE: &str = "https://traychrome.invalid/";
 pub const BLANK_PAGE: &str = "traychrome:blank";
 pub const DEFAULT_ICON: &str = "pack://application:,,,/Resources/Ampeross-Ampola-Chrome.ico";
+pub(super) const DEFAULT_CORNER_RADIUS: u8 = 8;
 pub(super) const FILE_NAME: &str = "browser-settings.json";
 pub(super) const TIMER: usize = 82;
 pub const ICONS: [(&str, &str); 5] = [
@@ -115,7 +116,7 @@ impl Default for Preferences {
             bottom_toolbar: default_toolbar(),
             address_at_top: false,
             rounded: true,
-            radius: 8,
+            radius: DEFAULT_CORNER_RADIUS,
             icon: DEFAULT_ICON.into(),
             animation: true,
             opacity: None,
@@ -128,6 +129,14 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn corner_radius(&self) -> u8 {
+        if self.rounded {
+            self.radius
+        } else {
+            0
+        }
+    }
+
     pub fn load(root: &Path) -> io::Result<Self> {
         let mut prefs: Self = data::read_json(&root.join(FILE_NAME))?;
         prefs.normalize();

@@ -17,6 +17,8 @@ use windows::core::Interface;
 pub(super) const REQUEST: u32 = WM_APP + 42;
 const FILE_DIALOG: u32 = WM_APP + 41;
 const CLASS: &str = "TrayChromeRustManager";
+const SHADOW_GUTTER: f64 = 16.0;
+const TITLE_HEIGHT: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Panel {
@@ -234,17 +236,20 @@ fn create(
         next
     });
     let label = format!("manager-{}-{generation}", panel.page());
-    let background = if dark {
-        (21, 26, 34, 255)
-    } else {
-        (248, 250, 252, 255)
-    };
-    let context = json!({"panel":panel.page(),"dark":dark,"tab":settings_tab.id()});
+    let context = json!({
+        "panel":panel.page(), "dark":dark, "tab":settings_tab.id(), "title":panel.title(),
+        "radius":corners::radius(), "gutter":SHADOW_GUTTER, "titleHeight":TITLE_HEIGHT
+    });
+    let extra_width = SHADOW_GUTTER * 2.0;
+    let extra_height = extra_width + TITLE_HEIGHT;
     let view = WebviewWindowBuilder::new(handle, label, WebviewUrl::App("manager.html".into()))
         .title(panel.title())
         .window_classname(CLASS)
-        .inner_size(820.0, 620.0)
-        .min_inner_size(360.0, 320.0)
+        .inner_size(820.0 + extra_width, 620.0 + extra_height)
+        .min_inner_size(360.0 + extra_width, 320.0 + extra_height)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
         .visible(false)
         .center()
         .theme(Some(theme(dark)))
@@ -254,7 +259,6 @@ fn create(
         .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
         .devtools(false)
-        .background_color(background.into())
         .initialization_script(format!("window.trayChromeManager = {context};"))
         .on_navigation(|url| {
             url.origin().ascii_serialization() == "http://tauri.localhost"
@@ -433,6 +437,17 @@ pub(super) unsafe fn change_theme(dark: bool) {
     }
 }
 
+fn corner_event(prefs: &preferences::Preferences) -> Value {
+    json!({"event":"corners_changed","rounded":prefs.rounded,"radius":prefs.radius})
+}
+
+pub(super) fn refresh_corners(prefs: &preferences::Preferences) {
+    let open = WINDOWS.with(|windows| windows.borrow().keys().copied().collect::<Vec<_>>());
+    for panel in open {
+        post(panel, corner_event(prefs));
+    }
+}
+
 pub(super) unsafe fn ad_toggled(enabled: bool) {
     post(
         Panel::Settings,
@@ -505,6 +520,13 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
                 window.ready = true;
                 (window.view.clone(), window.bookmark_edit.take())
             });
+            if let Some(event) = APP.with(|app| {
+                app.borrow()
+                    .as_ref()
+                    .map(|app| corner_event(&app.preferences))
+            }) {
+                post(panel, event);
+            }
             let _ = view.show();
             let _ = view.set_focus();
             if panel == Panel::Settings {

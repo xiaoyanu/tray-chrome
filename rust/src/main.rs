@@ -6,6 +6,7 @@ mod bookmarks;
 mod browser;
 mod browser_status;
 mod chrome;
+mod corners;
 mod data;
 mod diagnostics;
 mod find;
@@ -22,6 +23,7 @@ mod preferences;
 mod proxy;
 mod release;
 mod state;
+mod tray_menu;
 mod ui;
 mod userscripts;
 mod window_mouse;
@@ -382,6 +384,7 @@ unsafe fn run() -> Result<()> {
     }
     let preferences = preferences::Preferences::load(&data_root)
         .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
+    corners::set_radius(preferences.corner_radius());
     if let Some(pid) = restart_from {
         use windows::Win32::System::Threading::{
             OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -486,7 +489,8 @@ fn run_window(launch: Launch) -> Result<()> {
     let host = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             chrome::chrome,
-            manager::manager_request
+            manager::manager_request,
+            tray_menu::tray_menu_request
         ])
         .build(tauri::generate_context!())
         .map_err(chrome::error)?;
@@ -836,6 +840,7 @@ unsafe extern "system" fn window_proc(
             | chrome::PAGE_CLICKED
             | chrome::EXIT_WINDOW
             | manager::REQUEST
+            | tray_menu::REQUEST
     ) && APP.with(|state| state.try_borrow_mut().is_err())
     {
         DEFERRED_COMMANDS.with(|queue| queue.borrow_mut().push((msg, wparam, lparam)));
@@ -874,6 +879,7 @@ unsafe extern "system" fn window_proc(
         chrome::INITIALIZE => browser::finish_begin(hwnd),
         chrome::REQUEST => chrome::dispatch(hwnd),
         manager::REQUEST => manager::dispatch_requests(),
+        tray_menu::REQUEST => tray_menu::dispatch(),
         chrome::PAGE_CLICKED => mutate(|app| app.dismiss_chrome()),
         chrome::PAGE_FOCUSED => mutate(|app| {
             if app.active_tab_id() == Some(wparam.0) && !app.chrome.has_focus() {
@@ -1045,7 +1051,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_CLOSE => mutate(|app| app.hide(false)),
         TRAY if lparam.0 as u32 == WM_LBUTTONUP => mutate(|app| app.action(TRAY_SHOW)),
-        TRAY if lparam.0 as u32 == WM_RBUTTONUP => tray_menu(hwnd),
+        TRAY if lparam.0 as u32 == WM_RBUTTONUP => library::tray_menu(hwnd),
         TRAY if lparam.0 as u32 == WM_MBUTTONUP => mutate(|app| {
             app.action(if GetKeyState(VK_CONTROL.0.into()) < 0 {
                 ADD_INSTANCE
@@ -1054,6 +1060,7 @@ unsafe extern "system" fn window_proc(
             });
         }),
         chrome::EXIT_WINDOW => {
+            tray_menu::close();
             manager::close_all();
             mutate(|app| {
                 app.chrome.close_view();
@@ -1067,10 +1074,6 @@ unsafe extern "system" fn window_proc(
         _ => return DefSubclassProc(hwnd, msg, wparam, lparam),
     }
     LRESULT(0)
-}
-
-unsafe fn tray_menu(hwnd: HWND) {
-    library::tray_menu(hwnd);
 }
 
 unsafe fn proxy_menu(hwnd: HWND, point: POINT, align: TRACK_POPUP_MENU_FLAGS) {
@@ -1148,7 +1151,12 @@ impl App {
                     SHORTCUT => window_settings::create_page_shortcut(self).map(|path| {
                         let message =
                             HSTRING::from(format!("桌面快捷方式已创建\n{}", path.display()));
-                        MessageBoxW(Some(self.hwnd), &message, TITLE, MB_OK | MB_ICONINFORMATION);
+                        corners::message_box(
+                            Some(self.hwnd),
+                            &message,
+                            TITLE,
+                            MB_OK | MB_ICONINFORMATION,
+                        );
                     }),
                     ADD_INSTANCE => window_settings::add_instance(self),
                     _ => self.restart_instance(),
@@ -1314,6 +1322,7 @@ impl App {
             self.address_focus = self.chrome.address_has_focus();
         }
         let _ = EndMenu();
+        tray_menu::dismiss();
         let _ = ReleaseCapture();
         self.boss_hidden = boss && self.preferences.pause_on_boss;
         if self.boss_hidden {
@@ -1535,7 +1544,7 @@ fn on_screen_bounds([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
 
 unsafe fn show_error(hwnd: HWND, error: &Error) {
     diagnostics::write(format_args!("{error}"));
-    let _ = MessageBoxW(
+    let _ = corners::message_box(
         Some(hwnd),
         &HSTRING::from(error.to_string()),
         TITLE,

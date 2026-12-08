@@ -6,6 +6,7 @@ export type SettingsTab = "window" | "hotkeys" | "about" | "scripts" | "browser"
 
 export type ManagerEvent =
   | { event: "theme_changed"; dark: boolean }
+  | { event: "corners_changed"; rounded: boolean; radius: number }
   | { event: "settings_tab"; tab: SettingsTab; icon: boolean }
   | { event: "icon_settings" | "bookmarks_changed" | "groups_activated" }
   | { event: "ad_toggled"; enabled: boolean }
@@ -16,7 +17,7 @@ export type ManagerEvent =
   | { event: "bookmark_edit"; id: string }
 
 type Reply = { id: number; data?: unknown; error?: string }
-type Context = { panel: Panel; dark: boolean; tab: SettingsTab }
+type Context = { panel: Panel; dark: boolean; tab: SettingsTab; title: string; radius: number; gutter: number; titleHeight: number }
 
 declare global {
   interface Window {
@@ -45,6 +46,7 @@ window.request = request
 window.receiveManager = data => {
   if ("event" in data) {
     if (data.event === "theme_changed") setTheme(data.dark)
+    if (data.event === "corners_changed") setRadius(data.rounded ? data.radius : 0)
     events.dispatchEvent(new CustomEvent("manager", { detail: data }))
     return
   }
@@ -66,6 +68,10 @@ export function useManagerEvent(callback: (event: ManagerEvent) => void) {
 
 export function setTheme(dark: boolean) {
   document.documentElement.classList.toggle("dark", dark)
+}
+
+export function setRadius(radius: number) {
+  document.documentElement.style.setProperty("--window-radius", radius + "px")
 }
 
 export function message(error: unknown) {

@@ -1,0 +1,44 @@
+html, body {
+  background: transparent;
+}
+
+.tray-menu-anchor {
+  position: fixed;
+  visibility: hidden;
+  width: 0;
+  height: 0;
+}
+
+.tray-menu {
+  --tray-menu-max-width: min(512px, calc(100vw - 10px));
+  min-width: min(8rem, var(--tray-menu-max-width));
+  max-width: var(--tray-menu-max-width);
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  overflow: hidden auto;
+  border-radius: var(--tray-menu-radius);
+  /* Keep menu rows inside the curved corners at larger radii. */
+  padding: clamp(4px, calc(var(--tray-menu-radius) * 0.293),
+    min(calc(var(--tray-menu-max-width) * 0.1465), calc(var(--radix-dropdown-menu-content-available-height, 100vh) * 0.1465)));
+  box-shadow: 0 2px 7px rgb(0 0 0 / 30%);
+  scrollbar-width: thin;
+  /* The native hit region follows the visible menus. */
+  animation: none;
+}
+
+.tray-menu[data-slot="dropdown-menu-sub-content"] {
+  --tray-menu-max-width: min(512px, var(--radix-dropdown-menu-content-available-width, 100vw));
+}
+
+.tray-menu [role^="menuitem"] {
+  line-height: 16px;
+}
+
+.tray-menu [data-slot="dropdown-menu-checkbox-item"] [data-state="checked"] svg {
+  color: var(--primary);
+}
+
+.tray-menu-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}

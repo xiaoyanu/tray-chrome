@@ -84,8 +84,8 @@ function EditorDialog({ editor, close }: { editor: Editor; close: () => void }) 
   return (
     <Dialog open onOpenChange={open => { if (!open && !saving.current) close() }}>
       <DialogContent showCloseButton={false} {...(!editor.description ? { "aria-describedby": undefined } : {})}
-        className="block overflow-hidden rounded-xl p-0 sm:max-w-[576px]">
-        <form id="edit" ref={form} onSubmit={submit} className="grid max-h-[calc(100dvh-24px)] min-h-0 grid-rows-[auto_minmax(0,1fr)_auto]">
+        className="manager-editor block overflow-hidden rounded-xl p-0">
+        <form id="edit" ref={form} onSubmit={submit} className="grid min-h-0 grid-rows-[auto_minmax(0,1fr)_auto]">
           <header className="border-b px-5 py-4">
             <DialogTitle className="text-base">{editor.title}</DialogTitle>
             {editor.description && <DialogDescription className="mt-2">{editor.description}</DialogDescription>}

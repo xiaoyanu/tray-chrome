@@ -13,9 +13,10 @@ from urllib.parse import urlsplit
 
 from desktop_check import (
     bounds, center, click, drag, find_main, foreground, lift,
-    press, send_message, stop, wait_for,
+    press, send_message, stop, visible, wait_for,
 )
 from library_check import ACTION, ChromeUI, ask, capture, click_label, devtools, eval_js, fill_control, panel, set_checked
+from window_parity_check import open_tray
 
 PAGE = b"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Display fixture</title><style>body{min-height:140vh;background:#eaeffc}</style>
@@ -153,6 +154,9 @@ def check(exe, output):
             print("Zoom: fractional input, same-host propagation, other-host default, native desktop zoom", flush=True)
 
             eval_js(desktop, "localStorage.displayCheck='same-profile'")
+            tray = open_tray(proc.pid, hwnd, ui)
+            press(0x1B)
+            wait_for(lambda: not visible(tray), "dismiss tray before proxy restart")
             settings = open_settings(hwnd)
             capture(output, settings, "browser-settings")
             fill_control(settings, "#default-zoom", "90")
@@ -174,6 +178,9 @@ def check(exe, output):
             assert eval_js(restarted, "document.visibilityState") == "visible"
             saved = ask(open_settings(hwnd), "browser_get")
             assert not saved["pending"] and saved["currentZoom"] == "150" and saved["zoom"] == "90"
+            tray = open_tray(proc.pid, hwnd, ui)
+            press(0x1B)
+            wait_for(lambda: not visible(tray), "tray recreated after proxy restart")
 
             proxy_url = "http://traychrome-display-check.test:8080/via-proxy"
             eval_js(restarted, f"setTimeout(() => location.href={proxy_url!r}, 0); true")
