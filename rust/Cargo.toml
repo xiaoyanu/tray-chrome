@@ -43,3 +43,7 @@ windows = { version = "0.62.2", features = [
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"

@@ -1,6 +1,6 @@
 # TrayChrome Rust 重构版
 
-Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳和管理页，两个入口共用 shadcn/ui 组件与 Tailwind CSS 主题。Tauri 透明窗口使用前端动画控制显隐，网页和工具栏由 Windows 合成器一起淡入淡出。Win32 负责托盘、全局快捷键、整窗透明度和点击穿透。工具栏和网页标签共用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。开发构建可能依赖 Visual C++ x64 运行库。打包脚本会静态链接 VC++ 运行库，前端资源嵌入 EXE。
+Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳和管理页，两个入口共用 shadcn/ui 组件与 Tailwind CSS 主题。Tauri 透明窗口使用前端动画控制显隐，网页和工具栏由 Windows 合成器一起淡入淡出。Win32 负责托盘、全局快捷键、整窗透明度和点击穿透。工具栏和网页标签共用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。开发构建可能依赖 Visual C++ x64 运行库。
 
 ## 启动和操作
 
@@ -68,7 +68,14 @@ npm --prefix frontend run build
 cargo +stable-x86_64-pc-windows-msvc build --release --locked
 ~~~
 
-在 `rust` 目录运行 `.\pack.ps1` 安装锁定的前端依赖、构建资源并生成 Windows x64 发行包。压缩包、SHA-256 文件和解包后的 EXE 位于 `target\packages`。GitHub 发行标签使用 `rust-v<版本>`，附件使用脚本生成的 `TrayChrome-Rust-<版本>-win-x64.zip` 文件名。「设置 → 关于 → 检查更新」会查找带有该附件的正式发行，并在有新版时提供下载入口。
+在 `rust` 目录运行 `.\pack.ps1 -Edition Both` 生成两份 Windows x64 单文件 EXE。脚本会安装锁定的前端依赖，并将构建好的前端嵌入 EXE。
+
+- `-Edition Lite` 生成精简版，启用体积优化，使用系统安装的 Microsoft Visual C++ x64 运行库。发行包名称以 `-lite` 结尾。
+- `-Edition Full` 生成完整版，静态链接 VC++ 运行库。这是脚本的默认选项。
+
+两版功能相同，均使用系统安装的 Microsoft Edge WebView2 Runtime。压缩包、SHA-256 文件和解包后的 EXE 位于 `target\packages`。
+
+GitHub 发行标签使用 `rust-v<版本>`，完整版附件使用脚本生成的 `TrayChrome-Rust-<版本>-win-x64.zip` 文件名。「设置 → 关于 → 检查更新」会查找带有该附件的正式发行，并在有新版时提供下载入口。
 
 ## 复测
 
