@@ -19,11 +19,3 @@ Run manual smoke tests on Windows after building. Verify the affected workflow, 
 ## Commits and Pull Requests
 
 Recent commit subjects are short, often `update` with a feature or version. Prefer a concise subject that names the change. Describe the behavior change and verification steps in the pull request, link related issues when available, and include screenshots for visible UI changes.
-
-## 修改范围
-
-- 只做我明确要求的改动，改动尽量小。
-- 不要顺手优化、重构，或修改我没提到的界面、图标、文案和功能。
-- 如果认为其他地方也该改，只在回复里提出，等我同意再改。
-- 需求有多种理解或做法时，先问我。
-- 完成后列出改过的文件和改动内容。
