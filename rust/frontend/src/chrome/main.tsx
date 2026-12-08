@@ -12,9 +12,9 @@ import { animateVisibility } from "./visibility"
 import "@/theme.css"
 import "./chrome.css"
 
-function StartPage({ area }: { area: NonNullable<ChromeState["startArea"]> }) {
+function StartPage({ area, radius }: { area: NonNullable<ChromeState["startArea"]>; radius: number }) {
   return (
-    <main id="start-page" tabIndex={-1} style={place(area)} className="start-page">
+    <main id="start-page" tabIndex={-1} style={{ ...place(area), borderRadius: radius }} className="start-page">
       <div className="mx-auto grid w-full max-w-[320px] justify-items-center gap-5 px-4 py-5">
         <div className="grid justify-items-center gap-3">
           <div className="grid size-13 place-items-center rounded-2xl bg-primary text-primary-foreground shadow-sm">
@@ -48,6 +48,7 @@ function StartPage({ area }: { area: NonNullable<ChromeState["startArea"]> }) {
 function BrowserChrome({ state }: { state: ChromeState }) {
   const [surface, setSurface] = useState<HTMLDivElement | null>(null)
   const showTabs = !state.clean && state.tabs.length > 1
+  const [left, top, width, height] = state.moreRegion ?? [0, 0, 0, 0]
   const styles = {
     "--window-padding": state.layout.padding + "px",
     "--window-radius": state.layout.radius + "px",
@@ -57,10 +58,15 @@ function BrowserChrome({ state }: { state: ChromeState }) {
     "--find": state.layout.find + "px",
     "--tab-offset": (showTabs ? state.layout.tabs : 0) + "px",
     "--nav-offset": (state.top && !state.clean ? state.layout.nav : 0) + "px",
+    "--more-left": left + "px",
+    "--more-top": top + "px",
+    "--more-right": left + width + "px",
+    "--more-bottom": top + height + "px",
   } as CSSProperties
   return (
     <div className="window-shell" style={styles}>
-      <div id="window-content" ref={setSurface} className="window-content select-none" data-dock={state.top ? "top" : "bottom"}
+      <div id="window-content" ref={setSurface} className="window-content select-none"
+        data-dock={state.top ? "top" : "bottom"} data-more-region={state.moreRegion ? "" : undefined}
         onKeyDown={event => {
           if (event.key === "Escape" && state.sheet && !event.defaultPrevented) {
             event.preventDefault()
@@ -69,7 +75,7 @@ function BrowserChrome({ state }: { state: ChromeState }) {
         }} onContextMenu={event => {
           if (!(event.target instanceof HTMLInputElement)) event.preventDefault()
         }}>
-        {state.startArea && <StartPage area={state.startArea} />}
+        {state.startArea && <StartPage area={state.startArea} radius={state.pageRadius} />}
         {showTabs && <TabStrip tabs={state.tabs} active={state.active} top={state.top} />}
         {!state.clean && <Navigation state={state} surface={surface} />}
         {state.find && <FindBar term={state.findTerm} count={state.findCount} />}

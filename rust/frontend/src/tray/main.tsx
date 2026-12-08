@@ -135,6 +135,12 @@ function Popup({ point, name, generation, onDismiss, children, ...props }:
         }} />
       <DropdownMenuContent className="tray-menu" aria-label={name} aria-labelledby={undefined} loop
         align="start" collisionPadding={5} sticky="always" sideOffset={0}
+        onPointerDownOutside={event => {
+          if (event.detail.originalEvent.button === 2) {
+            event.preventDefault()
+            void send({ type: "dismiss", generation }).catch(reportError)
+          }
+        }}
         onCloseAutoFocus={event => event.preventDefault()} {...props}>
         {children}
       </DropdownMenuContent>

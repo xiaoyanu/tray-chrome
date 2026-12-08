@@ -133,6 +133,9 @@ struct App {
     chrome: chrome::Chrome,
     page_host: ui::PageHost,
     more_open: bool,
+    more_height: f64,
+    more_closing: Option<(u32, std::time::Instant)>,
+    more_generation: u32,
     bookmark_sheet: Option<Value>,
     tabs: Vec<Tab>,
     active: usize,
@@ -668,6 +671,9 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
             chrome,
             page_host,
             more_open: false,
+            more_height: 0.0,
+            more_closing: None,
+            more_generation: 0,
             bookmark_sheet: None,
             tabs: Vec::new(),
             active: 0,
@@ -880,7 +886,7 @@ unsafe extern "system" fn window_proc(
         chrome::INITIALIZE => browser::finish_begin(hwnd),
         chrome::REQUEST => chrome::dispatch(hwnd),
         manager::REQUEST => manager::dispatch_requests(),
-        tray_menu::REQUEST => tray_menu::dispatch(),
+        tray_menu::REQUEST => tray_menu::dispatch(hwnd),
         chrome::PAGE_CLICKED => mutate(|app| app.dismiss_chrome()),
         chrome::PAGE_FOCUSED => mutate(|app| {
             if app.active_tab_id() == Some(wparam.0) && !app.chrome.has_focus() {
@@ -911,6 +917,15 @@ unsafe extern "system" fn window_proc(
         WM_TIMER if wparam.0 == window_settings::VISIBILITY_TIMER => {
             mutate(|app| app.check_visibility_timeout());
         }
+        WM_TIMER if wparam.0 == chrome::MORE_CLOSE_TIMER => mutate(|app| {
+            if app
+                .more_closing
+                .is_some_and(|(_, deadline)| std::time::Instant::now() >= deadline)
+            {
+                app.finish_more_close();
+                app.layout();
+            }
+        }),
         WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| {
             app.sync_preferences();
             manager::bookmarks_changed(&app.data_root);
@@ -1236,6 +1251,10 @@ impl App {
                 let opening = !self.more_open;
                 self.dismiss_chrome();
                 if opening {
+                    if self.more_closing.is_none() {
+                        self.more_height = 0.0;
+                    }
+                    self.finish_more_close();
                     self.more_open = true;
                     self.layout();
                     self.chrome.focus("more");
@@ -1292,8 +1311,37 @@ impl App {
             || self.opacity_preview.is_some()
     }
 
+    fn more_sheet(&self) -> bool {
+        self.bookmark_sheet.is_none()
+            && !self.zoom_open
+            && self.opacity_preview.is_none()
+            && (self.more_open || self.more_closing.is_some())
+    }
+
+    unsafe fn finish_more_close(&mut self) {
+        if self.more_closing.take().is_some() {
+            let _ = KillTimer(Some(self.hwnd), chrome::MORE_CLOSE_TIMER);
+        }
+    }
+
     unsafe fn dismiss_chrome(&mut self) {
         let open = self.sheet_open();
+        if self.more_open
+            && self.more_sheet()
+            && self.more_height > 0.0
+            && self.preferences.animation
+            && self.visible
+            && !self.clean
+            && !self.locked
+            && self.proxy_restart.is_none()
+            && SetTimer(Some(self.hwnd), chrome::MORE_CLOSE_TIMER, 250, None) != 0
+        {
+            self.more_generation = self.more_generation.wrapping_add(1);
+            self.more_closing = Some((
+                self.more_generation,
+                std::time::Instant::now() + std::time::Duration::from_millis(240),
+            ));
+        }
         self.more_open = false;
         self.bookmark_sheet = None;
         self.zoom_open = false;
@@ -1339,6 +1387,7 @@ impl App {
 
     unsafe fn finish_hide(&mut self) {
         let _ = ShowWindow(self.hwnd, SW_HIDE);
+        self.finish_more_close();
         self.zoom_open = false;
         self.more_open = false;
         self.bookmark_sheet = None;
@@ -1389,6 +1438,7 @@ impl App {
         window_mouse::passthrough::set_browser_locked(self.locked);
         self.cancel_opacity_preview();
         self.zoom_open = false;
+        self.finish_more_close();
         self.more_open = false;
         self.bookmark_sheet = None;
         self.apply_opacity();

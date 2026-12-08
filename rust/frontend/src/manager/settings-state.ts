@@ -13,7 +13,7 @@ export type SettingsDraft = {
   window: { width: string; height: string; pinned: boolean; clean: boolean; animation: boolean }
   appearance: {
     dark: boolean; addressAtTop: boolean; toolbar: string[]; defaults: string[]
-    rounded: boolean; radius: string; opacity: number; icon: IconSetting
+    rounded: boolean; radius: string; pageRounded: boolean; opacity: number; icon: IconSetting
   }
   hotkeys: {
     enabled: boolean; boss: string; lock: string; pause: boolean; actualBoss: string
@@ -39,7 +39,7 @@ export type EditField = <K extends SettingPage, P extends keyof SettingsDraft[K]
 
 const editable = {
   window: ["width", "height", "pinned", "clean", "animation"],
-  appearance: ["dark", "addressAtTop", "toolbar", "rounded", "radius", "opacity", "icon"],
+  appearance: ["dark", "addressAtTop", "toolbar", "rounded", "radius", "pageRounded", "opacity", "icon"],
   hotkeys: ["enabled", "boss", "lock", "pause"],
   browser: ["mobile", "zoom", "currentZoom", "home", "enabled", "address"],
   ads: ["enabled", "rules", "allow"],

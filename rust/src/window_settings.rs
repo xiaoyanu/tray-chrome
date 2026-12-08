@@ -227,6 +227,7 @@ impl App {
         shared.site_zooms = updated.site_zooms;
         shared.rounded = updated.rounded;
         shared.radius = updated.radius;
+        shared.page_rounded = updated.page_rounded;
         self.apply_preferences(shared);
     }
 

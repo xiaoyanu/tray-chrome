@@ -138,7 +138,14 @@ pub(super) unsafe fn open(
     items: Vec<Item>,
     select: impl FnOnce(usize, library::BookmarkOperation) + 'static,
 ) {
-    hide();
+    if current_generation().is_some() {
+        if let Some(hwnd) = HOST.with(|host| host.borrow().as_ref().map(|host| host.hwnd)) {
+            if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        return;
+    }
     let Some(dark) = APP.with(|state| {
         state
             .borrow()
@@ -247,7 +254,9 @@ pub(super) unsafe fn prepare(owner: HWND) {
                 api.prevent_close();
                 true
             }
-            WindowEvent::Focused(false) => unsafe { IsWindowVisible(window).as_bool() },
+            WindowEvent::Focused(false) => unsafe {
+                IsWindowVisible(window).as_bool() && !pressing_tray_icon(HWND(owner as *mut _))
+            },
             WindowEvent::Destroyed => {
                 let destroyed = HOST.with(|host| {
                     let mut host = host.borrow_mut();
@@ -285,6 +294,21 @@ pub(super) unsafe fn prepare(owner: HWND) {
 
 fn current_generation() -> Option<u32> {
     SESSION.with(|session| session.borrow().as_ref().map(|session| session.generation))
+}
+
+unsafe fn pressing_tray_icon(owner: HWND) -> bool {
+    if GetAsyncKeyState(VK_RBUTTON.0.into()) >= 0 {
+        return false;
+    }
+    let icon = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: owner,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let mut cursor = POINT::default();
+    GetCursorPos(&mut cursor).is_ok()
+        && Shell_NotifyIconGetRect(&icon).is_ok_and(|rect| PtInRect(&rect, cursor).as_bool())
 }
 
 pub(super) fn refresh_corners() {
@@ -398,7 +422,7 @@ unsafe fn enqueue(owner: HWND, host_generation: u32, request: Request) {
     });
 }
 
-pub(super) unsafe fn dispatch() {
+pub(super) unsafe fn dispatch(owner: HWND) {
     for (host_generation, request) in INBOX.with(RefCell::take) {
         if host_generation != HOST_GENERATION.get() {
             continue;
@@ -411,7 +435,9 @@ pub(super) unsafe fn dispatch() {
             Request::Layout { generation, rects } if current_generation() == Some(generation) => {
                 layout(rects)
             }
-            Request::Dismiss { generation } if current_generation() == Some(generation) => {
+            Request::Dismiss { generation }
+                if current_generation() == Some(generation) && !pressing_tray_icon(owner) =>
+            {
                 dismiss()
             }
             Request::Select {

@@ -26,11 +26,16 @@ export interface ChromeState {
   quick: string[]
   bookmarks: BookmarkEntry[] | null
   moreOpen: boolean
+  moreMeasured: boolean
+  moreClosing: number | null
+  moreRegion: Rectangle | null
+  animation: boolean
   sheetKind: "more" | "bookmarks" | "zoom" | "opacity"
   sheet: Rectangle | null
   statusArea: Rectangle | null
   status: string
   startArea: Rectangle | null
+  pageRadius: number
   layout: { edge: number; nav: number; tabs: number; find: number; padding: number; radius: number }
 }
 

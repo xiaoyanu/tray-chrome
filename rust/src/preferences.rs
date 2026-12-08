@@ -93,6 +93,7 @@ pub(super) struct Preferences {
     pub address_at_top: bool,
     pub rounded: bool,
     pub radius: u8,
+    pub page_rounded: bool,
     pub icon: String,
     pub animation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +118,7 @@ impl Default for Preferences {
             address_at_top: false,
             rounded: true,
             radius: DEFAULT_CORNER_RADIUS,
+            page_rounded: true,
             icon: DEFAULT_ICON.into(),
             animation: true,
             opacity: None,

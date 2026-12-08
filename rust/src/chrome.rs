@@ -12,6 +12,7 @@ pub(super) const REQUEST: u32 = WM_APP + 102;
 pub(super) const EXIT_WINDOW: u32 = WM_APP + 104;
 pub(super) const PAGE_FOCUSED: u32 = WM_APP + 103;
 pub(super) const PAGE_CLICKED: u32 = WM_APP + 105;
+pub(super) const MORE_CLOSE_TIMER: usize = 94;
 
 const LABEL: &str = "chrome";
 const ORIGIN: &str = "http://tauri.localhost";
@@ -39,6 +40,7 @@ struct Region {
     size: RECT,
     page: Option<ui::PageClip>,
     sheet: Option<RECT>,
+    more_region: Option<RECT>,
     status: Option<RECT>,
     dpi: i32,
 }
@@ -231,6 +233,7 @@ impl Chrome {
             size: client,
             page,
             sheet: bands.sheet,
+            more_region: bands.more_region,
             status: bands.status,
             dpi: bands.dpi,
         };
@@ -297,8 +300,11 @@ impl View {
                 let _ = DeleteObject(HGDIOBJ(hole.0));
             }
         }
-        for rect in [region.sheet, region.status].into_iter().flatten() {
-            let overlay = if Some(rect) == region.sheet {
+        for rect in [region.more_region.or(region.sheet), region.status]
+            .into_iter()
+            .flatten()
+        {
+            let overlay = if region.more_region.is_none() && Some(rect) == region.sheet {
                 let radius = ui::physical(24, region.dpi);
                 CreateRoundRectRgn(rect.left, rect.top, rect.right, rect.bottom, radius, radius)
             } else {
@@ -319,6 +325,12 @@ impl View {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
     Ready,
+    MoreHeight {
+        height: f64,
+    },
+    MoreClosed {
+        id: u32,
+    },
     VisibilityFrame {
         id: u32,
         level: u8,
@@ -477,6 +489,18 @@ impl App {
     unsafe fn chrome_request(&mut self, request: Request) {
         match request {
             Request::VisibilityFrame { id, level } => self.visibility_frame(id, level),
+            Request::MoreHeight { height } if (1.0..=4096.0).contains(&height) => {
+                if self.more_height != height {
+                    self.more_height = height;
+                    self.layout();
+                }
+            }
+            Request::MoreClosed { id }
+                if self.more_closing.is_some_and(|(closing, _)| closing == id) =>
+            {
+                self.finish_more_close();
+                self.layout();
+            }
             Request::Ready => {
                 if let Some(view) = &mut self.chrome.view {
                     view.ready = true;

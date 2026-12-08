@@ -107,6 +107,7 @@ export function AppearanceSettings({ draft, edit, pickIcon, run }: {
       <Section title="主题与圆角">
         <Toggle id="dark-theme" label="深色模式" checked={draft.dark} onChange={value => edit("appearance", "dark", value)} />
         <Toggle id="rounded-corners" label="启用圆角" checked={draft.rounded} onChange={value => edit("appearance", "rounded", value)} />
+        <Toggle id="page-rounded" label="网页内容圆角" checked={draft.pageRounded} onChange={value => edit("appearance", "pageRounded", value)} />
         <TextField id="corner-radius" label="圆角半径（px）" type="number" min={0} max={200}
           value={draft.radius} className="max-w-32" onValue={value => edit("appearance", "radius", value)} />
       </Section>

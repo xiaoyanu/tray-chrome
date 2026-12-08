@@ -662,11 +662,16 @@ impl App {
         let theme_changed = updated.dark_theme != self.preferences.dark_theme;
         let corners_changed = updated.rounded != self.preferences.rounded
             || updated.radius != self.preferences.radius;
+        let page_corners_changed = updated.page_rounded != self.preferences.page_rounded;
         let toolbar_changed = updated.bottom_toolbar != self.preferences.bottom_toolbar
             || updated.address_at_top != self.preferences.address_at_top;
+        let animation_changed = updated.animation != self.preferences.animation;
         let ad_changed = updated.adblock != self.preferences.adblock;
         let ad_enabled_changed = updated.adblock.enabled != self.preferences.adblock.enabled;
         self.preferences = updated;
+        if animation_changed && !self.preferences.animation {
+            self.finish_more_close();
+        }
         if corners_changed {
             corners::set_radius(self.preferences.corner_radius());
             window_mouse::passthrough::refresh_radius();
@@ -683,7 +688,12 @@ impl App {
             }
             manager::change_theme(dark);
         }
-        if corners_changed || toolbar_changed || theme_changed {
+        if corners_changed
+            || page_corners_changed
+            || toolbar_changed
+            || theme_changed
+            || animation_changed
+        {
             self.layout();
         }
         if ad_changed {
@@ -1058,7 +1068,17 @@ impl App {
                 }
             }
         }
-        self.page_host.layout(client, page_clip);
+        let page_radius = if self.preferences.page_rounded {
+            ui::PAGE_RADIUS
+        } else {
+            0
+        };
+        self.page_host.layout(
+            client,
+            page_clip,
+            ui::physical(page_radius, dpi),
+            self.preferences.dark_theme,
+        );
         let mut back = BOOL::default();
         let mut forward = BOOL::default();
         if let Some(tab) = tab {
@@ -1100,9 +1120,13 @@ impl App {
             "opacity": self.displayed_opacity(), "zoom": preferences::zoom_text(self.page_zoom()),
             "quick": self.preferences.bottom_toolbar,
             "bookmarks": self.bookmark_sheet, "moreOpen": self.more_open,
-            "sheetKind": if self.bookmark_sheet.is_some() { "bookmarks" } else if self.more_open { "more" } else if self.zoom_open { "zoom" } else { "opacity" },
+            "sheetKind": if self.bookmark_sheet.is_some() { "bookmarks" } else if self.more_sheet() { "more" } else if self.zoom_open { "zoom" } else { "opacity" },
+            "moreMeasured": self.more_height > 0.0,
+            "moreClosing": self.more_closing.map(|(id, _)| id),
+            "animation": self.preferences.animation,
+            "moreRegion": page_clip.and(bands.more_region).map(rectangle),
             "sheet": bands.sheet.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,
-            "startArea": start.then(|| rectangle(bands.page)),
+            "startArea": start.then(|| rectangle(bands.page)), "pageRadius": page_radius,
             "layout": {
                 "edge": dip(bands.page.left - bands.content.left), "nav": ui::NAV, "tabs": ui::TABS, "find": ui::FIND_ROW,
                 "padding": dip(bands.content.left), "radius": self.preferences.corner_radius(),

@@ -7,12 +7,15 @@ pub const NAV: i32 = 50;
 pub const TABS: i32 = 36;
 pub const FIND_ROW: i32 = 42;
 pub const STATUS: i32 = 24;
+pub const PAGE_RADIUS: i32 = 8;
+const MORE_SHIFT: i32 = 4;
 
 pub(super) struct Bands {
     pub content: RECT,
     pub page: RECT,
     pub radius: i32,
     pub sheet: Option<RECT>,
+    pub more_region: Option<RECT>,
     pub status: Option<RECT>,
     pub dpi: i32,
 }
@@ -58,18 +61,20 @@ impl Bands {
             right: (content.right - edge).max(content.left + edge),
             bottom,
         };
-        let sheet = if app.sheet_open() {
+        let more = app.more_sheet();
+        let sheet = if more || app.sheet_open() {
             let (width, height) =
                 if let Some(entries) = app.bookmark_sheet.as_ref().and_then(Value::as_array) {
-                    (324, 96 + 36 * entries.len().clamp(1, 6) as i32)
-                } else if app.more_open {
-                    (324, 336)
+                    (324, scale(96 + 36 * entries.len().clamp(1, 6) as i32))
+                } else if more {
+                    let measured = (app.more_height * f64::from(dpi) / 96.0).ceil() as i32;
+                    (324, measured.max(1))
                 } else {
-                    (260, 80)
+                    (260, scale(80))
                 };
             let inset = scale(5);
             let available = (bottom - top - inset * 2).max(0);
-            let height = scale(height).min(available);
+            let height = height.min(available);
             let right = (page.right - inset).max(page.left);
             let left = (right - scale(width)).max(page.left + inset);
             let y = if app.preferences.address_at_top {
@@ -86,6 +91,14 @@ impl Bands {
         } else {
             None
         };
+        let more_region = sheet.filter(|_| more).map(|rect| {
+            let shift = scale(MORE_SHIFT);
+            RECT {
+                top: rect.top - shift,
+                bottom: rect.bottom + shift,
+                ..rect
+            }
+        });
         let status = (!caption.is_empty() && sheet.is_none()).then_some(RECT {
             left: page.left,
             top: (page.bottom - scale(STATUS)).max(page.top),
@@ -97,6 +110,7 @@ impl Bands {
             page,
             radius,
             sheet,
+            more_region,
             status,
             dpi,
         }
@@ -167,6 +181,8 @@ impl PageClip {
 pub(super) struct PageHost {
     pub hwnd: HWND,
     layout: Cell<Option<(RECT, Option<PageClip>)>>,
+    corners: Cell<Option<[HWND; 4]>>,
+    corner_pixels: Cell<Option<(i32, bool)>>,
 }
 
 impl PageHost {
@@ -175,7 +191,7 @@ impl PageHost {
             WS_EX_NOPARENTNOTIFY,
             w!("Static"),
             w!(""),
-            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_CLIPCHILDREN,
             0,
             0,
             0,
@@ -193,10 +209,12 @@ impl PageHost {
         Ok(Self {
             hwnd,
             layout: Cell::new(None),
+            corners: Cell::new(None),
+            corner_pixels: Cell::new(None),
         })
     }
 
-    pub unsafe fn layout(&self, client: RECT, clip: Option<PageClip>) {
+    pub unsafe fn layout(&self, client: RECT, clip: Option<PageClip>, radius: i32, dark: bool) {
         let previous = self.layout.get();
         if previous.is_none_or(|(size, _)| size != client) {
             let _ = SetWindowPos(
@@ -225,8 +243,162 @@ impl PageHost {
                 },
             );
         }
+        let outline = clip.filter(|_| radius > 0);
+        if let Some(clip) = outline {
+            if let Err(error) = self.layout_corners(clip.page, radius, dark) {
+                diagnostics::write(format_args!("Unable to draw page corners: {error}"));
+                self.hide_corners();
+            }
+        } else {
+            self.hide_corners();
+        }
         self.layout.set(Some((client, clip)));
     }
+
+    unsafe fn hide_corners(&self) {
+        for hwnd in self.corners.get().into_iter().flatten() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    unsafe fn layout_corners(&self, page: RECT, radius: i32, dark: bool) -> Result<()> {
+        let radius = radius.min((page.right - page.left).min(page.bottom - page.top) / 2);
+        if radius <= 0 {
+            self.hide_corners();
+            return Ok(());
+        }
+        let windows = match self.corners.get() {
+            Some(windows) => windows,
+            None => {
+                let mut windows = [HWND::default(); 4];
+                for index in 0..windows.len() {
+                    let result = CreateWindowExW(
+                        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
+                        w!("Static"),
+                        w!(""),
+                        WS_CHILD,
+                        0,
+                        0,
+                        radius,
+                        radius,
+                        Some(self.hwnd),
+                        None,
+                        None,
+                        None,
+                    );
+                    match result {
+                        Ok(hwnd) => windows[index] = hwnd,
+                        Err(error) => {
+                            for hwnd in &windows[..index] {
+                                let _ = DestroyWindow(*hwnd);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                self.corners.set(Some(windows));
+                windows
+            }
+        };
+        if self.corner_pixels.get() != Some((radius, dark)) {
+            draw_page_corners(windows, radius, dark)?;
+            self.corner_pixels.set(Some((radius, dark)));
+        }
+        for (index, hwnd) in windows.into_iter().enumerate() {
+            let x = if index % 2 == 0 {
+                page.left
+            } else {
+                page.right - radius
+            };
+            let y = if index < 2 {
+                page.top
+            } else {
+                page.bottom - radius
+            };
+            // WebView2 can insert a native tab above these children.
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn draw_page_corners(windows: [HWND; 4], radius: i32, dark: bool) -> Result<()> {
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: radius,
+        biHeight: -radius,
+        biPlanes: 1,
+        biBitCount: 32,
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return Err(Error::from_thread());
+    }
+    let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(bitmap) => bitmap,
+        Err(error) => {
+            let _ = DeleteDC(dc);
+            return Err(error);
+        }
+    };
+    let previous = SelectObject(dc, bitmap.into());
+    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (radius * radius) as usize);
+    let size = SIZE {
+        cx: radius,
+        cy: radius,
+    };
+    let origin = POINT::default();
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+        ..Default::default()
+    };
+    let result = (|| {
+        for (index, hwnd) in windows.into_iter().enumerate() {
+            for y in 0..radius {
+                for x in 0..radius {
+                    let cx = if index % 2 == 0 { radius - x } else { x + 1 };
+                    let cy = if index < 2 { radius - y } else { y + 1 };
+                    let distance = (f64::from(cx) - 0.5).hypot(f64::from(cy) - 0.5);
+                    let alpha = ((distance - f64::from(radius) + 0.5).clamp(0.0, 1.0) * 255.0)
+                        .round() as u32;
+                    // Match --chrome and premultiply the color for UpdateLayeredWindow.
+                    let [red, green, blue] = if dark { [27, 32, 41] } else { [240, 243, 246] };
+                    let channel = |color| (color * alpha + 127) / 255;
+                    pixels[(y * radius + x) as usize] =
+                        alpha << 24 | channel(red) << 16 | channel(green) << 8 | channel(blue);
+                }
+            }
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(dc),
+                Some(&origin),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )?;
+        }
+        Ok(())
+    })();
+    let _ = SelectObject(dc, previous);
+    let _ = DeleteDC(dc);
+    let _ = DeleteObject(bitmap.into());
+    result
 }
 
 unsafe extern "system" fn page_host_proc(

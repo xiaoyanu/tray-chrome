@@ -2,11 +2,10 @@ import {
   ArrowUpRight, Bookmark, ChevronDown, ChevronUp, History, Lock, Minus, Moon, Network,
   PanelBottom, Pin, Plus, Scan, Search, Settings, Smartphone, X, ZoomIn, type LucideIcon,
 } from "lucide-react"
-import { useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { IconButton } from "@/components/icon-button"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 import { Slider } from "@/components/ui/slider"
 import { action, anchor, place, send, type ChromeState, type Rectangle } from "@/lib/chrome"
@@ -15,6 +14,21 @@ import { BookmarksPanel } from "./bookmarks-panel"
 type MenuItem = { name: string; label: string; icon: LucideIcon; checked?: boolean; detail?: string }
 
 function MoreMenu({ state }: { state: ChromeState }) {
+  const content = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const menu = content.current!
+    const sheet = menu.closest("section")!
+    const measure = () => {
+      const { borderTopWidth, borderBottomWidth } = getComputedStyle(sheet)
+      const height = menu.getBoundingClientRect().height + parseFloat(borderTopWidth) + parseFloat(borderBottomWidth)
+      send("more_height", { height })
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(menu)
+    return () => observer.disconnect()
+  }, [])
+
   const items: MenuItem[] = [
     { name: "new", label: "新建标签页", icon: Plus },
     { name: "bookmarks", label: "收藏夹", icon: Bookmark },
@@ -56,8 +70,8 @@ function MoreMenu({ state }: { state: ChromeState }) {
   }
 
   return (
-    <ScrollArea className="h-full" type="auto">
-      <div id="menu" aria-label="更多操作" className="p-2.5">
+    <div className="more-scroll">
+      <div id="menu" ref={content} aria-label="更多操作" className="p-2.5">
         {quick.length > 0 && (
           <div role="group" aria-label="快捷操作" className="mb-2">
             <div className="mb-1.5 px-0.5 text-[11px] font-medium text-muted-foreground">快捷操作</div>
@@ -67,7 +81,7 @@ function MoreMenu({ state }: { state: ChromeState }) {
         )}
         <div role="group" aria-label="其他操作" className="grid grid-cols-2 gap-x-0.5">{commands(others, false)}</div>
       </div>
-    </ScrollArea>
+    </div>
   )
 }
 
@@ -121,9 +135,19 @@ function ZoomPanel({ zoom }: { zoom: string }) {
 }
 
 export function ControlSheet({ state, area }: { state: ChromeState; area: Rectangle }) {
+  const more = state.sheetKind === "more"
+  const closing = more && state.moreClosing !== null
   return (
-    <section id="sheet" style={place(area)} className="absolute overflow-hidden rounded-lg border bg-card">
-      {state.sheetKind === "more" && <MoreMenu state={state} />}
+    <section id="sheet" style={place(area)} className="absolute overflow-hidden rounded-lg border bg-card"
+      data-more={more ? (closing ? "closing" : state.moreMeasured ? "open" : "measuring") : undefined}
+      data-animate={more && state.animation ? "" : undefined}
+      inert={more && (closing || !state.moreMeasured)}
+      onTransitionEnd={event => {
+        if (closing && event.target === event.currentTarget && event.propertyName === "opacity") {
+          send("more_closed", { id: state.moreClosing })
+        }
+      }}>
+      {more && <MoreMenu state={state} />}
       {state.bookmarks && <BookmarksPanel entries={state.bookmarks} fromMore={state.moreOpen} />}
       {state.sheetKind === "opacity" && <OpacityPanel opacity={state.opacity} />}
       {state.sheetKind === "zoom" && <ZoomPanel zoom={state.zoom} />}

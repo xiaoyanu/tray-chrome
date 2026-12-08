@@ -18,7 +18,7 @@ impl Default for State {
         Self {
             opacity: 100,
             clean: false,
-            pinned: false,
+            pinned: true,
             bounds: None,
             tabs: Vec::new(),
             active: 0,
@@ -137,5 +137,11 @@ mod tests {
         assert_eq!(state.tabs, ["https://example.test/", "about:blank"]);
         assert_eq!(state.active, 1);
         assert_eq!(State::from_json(b"invalid"), State::default());
+    }
+
+    #[test]
+    fn session_defaults_to_pinned_and_preserves_an_explicit_unpin() {
+        assert!(State::from_json(b"{}").pinned);
+        assert!(!State::from_json(br#"{"pinned":false}"#).pinned);
     }
 }

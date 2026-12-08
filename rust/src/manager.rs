@@ -8,7 +8,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use tauri::{
-    webview::NewWindowResponse, AppHandle, Manager, Theme, Webview, WebviewUrl, WebviewWindow,
+    webview::NewWindowResponse, Manager, Theme, Webview, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 use webview2_com::CoTaskMemPWSTR;
@@ -195,11 +195,11 @@ unsafe fn open_at(panel: Panel, install: Option<String>, settings_tab: SettingsT
         }
         return;
     }
-    let Some((handle, root, environment, dark)) = APP.with(|state| {
+    let Some((main, root, environment, dark)) = APP.with(|state| {
         let state = state.borrow();
         let app = state.as_ref()?;
         Some((
-            app.chrome.window.app_handle().clone(),
+            app.chrome.window.clone(),
             app.data_root.clone(),
             app.environment.clone()?,
             app.preferences.dark_theme,
@@ -209,7 +209,7 @@ unsafe fn open_at(panel: Panel, install: Option<String>, settings_tab: SettingsT
     };
     let result = create(
         panel,
-        &handle,
+        &main,
         environment,
         &root,
         install,
@@ -223,7 +223,7 @@ unsafe fn open_at(panel: Panel, install: Option<String>, settings_tab: SettingsT
 
 fn create(
     panel: Panel,
-    handle: &AppHandle,
+    main: &tauri::Window,
     environment: ICoreWebView2Environment,
     root: &Path,
     install: Option<String>,
@@ -242,34 +242,40 @@ fn create(
     });
     let extra_width = f64::from(SHADOW_GUTTER) * 2.0;
     let extra_height = extra_width + TITLE_HEIGHT;
-    let view = WebviewWindowBuilder::new(handle, label, WebviewUrl::App("manager.html".into()))
-        .title(panel.title())
-        .window_classname(CLASS)
-        .inner_size(820.0 + extra_width, 620.0 + extra_height)
-        .min_inner_size(360.0 + extra_width, 320.0 + extra_height)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .visible(false)
-        .center()
-        .theme(Some(theme(dark)))
-        .with_environment(environment)
-        .data_directory(root.join("WebView2"))
-        .incognito(true)
-        .browser_accelerator_keys(false)
-        .disable_drag_drop_handler()
-        .devtools(false)
-        .initialization_script(format!("window.trayChromeManager = {context};"))
-        .on_navigation(|url| {
-            url.origin().ascii_serialization() == "http://tauri.localhost"
-                && url.path() == "/manager.html"
-        })
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .build()
-        .map_err(chrome::error)?;
+    let owner = main.hwnd().map_err(chrome::error)?;
+    let view = WebviewWindowBuilder::new(
+        main.app_handle(),
+        label,
+        WebviewUrl::App("manager.html".into()),
+    )
+    .title(panel.title())
+    .window_classname(CLASS)
+    .owner_raw(owner)
+    .inner_size(820.0 + extra_width, 620.0 + extra_height)
+    .min_inner_size(360.0 + extra_width, 320.0 + extra_height)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .visible(false)
+    .center()
+    .theme(Some(theme(dark)))
+    .with_environment(environment)
+    .data_directory(root.join("WebView2"))
+    .incognito(true)
+    .browser_accelerator_keys(false)
+    .disable_drag_drop_handler()
+    .devtools(false)
+    .initialization_script(format!("window.trayChromeManager = {context};"))
+    .on_navigation(|url| {
+        url.origin().ascii_serialization() == "http://tauri.localhost"
+            && url.path() == "/manager.html"
+    })
+    .on_new_window(|_, _| NewWindowResponse::Deny)
+    .build()
+    .map_err(chrome::error)?;
     set_webview_color_scheme(&view, dark);
     let hwnd = view.hwnd().map_err(chrome::error)?;
-    if !unsafe { SetWindowSubclass(hwnd, Some(file_dialog_proc), 1, 0) }.as_bool() {
+    if !unsafe { SetWindowSubclass(hwnd, Some(window_proc), 1, 0) }.as_bool() {
         let error = Error::from_thread();
         let _ = view.destroy();
         return Err(error);
@@ -277,6 +283,10 @@ fn create(
     if let Err(error) = unsafe { window_mouse::passthrough::attach_manager(hwnd, SHADOW_GUTTER) } {
         let _ = view.destroy();
         return Err(error);
+    }
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_APPWINDOW.0 as isize);
     }
     view.on_window_event(move |event| match event {
         WindowEvent::Destroyed => {
@@ -758,7 +768,8 @@ fn settings_snapshot(app: &App) -> Value {
         },
         "appearance": {
             "dark":prefs.dark_theme, "addressAtTop":prefs.address_at_top, "toolbar":prefs.bottom_toolbar, "defaults":preferences::default_toolbar(),
-            "rounded":prefs.rounded, "radius":prefs.radius, "opacity":app.opacity, "icon":icon_choice,
+            "rounded":prefs.rounded, "radius":prefs.radius, "pageRounded":prefs.page_rounded,
+            "opacity":app.opacity, "icon":icon_choice,
             "customIcon": if icon_choice == "custom" { current_icon } else { "" },
         },
         "hotkeys": hotkeys(app),
@@ -837,6 +848,9 @@ fn update_settings_fields(prefs: &mut preferences::Preferences, args: &Value) ->
     }
     if let Some(rounded) = appearance["rounded"].as_bool() {
         prefs.rounded = rounded;
+    }
+    if let Some(rounded) = appearance["pageRounded"].as_bool() {
+        prefs.page_rounded = rounded;
     }
     if let Some(radius) = appearance.get("radius") {
         prefs.radius = radius
@@ -1136,7 +1150,7 @@ pub(super) unsafe fn dispatch_replies() {
     }
 }
 
-unsafe extern "system" fn file_dialog_proc(
+unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
     wp: WPARAM,
@@ -1148,7 +1162,12 @@ unsafe extern "system" fn file_dialog_proc(
         open_file_dialog(hwnd);
         return LRESULT(0);
     }
-    DefSubclassProc(hwnd, msg, wp, lp)
+    let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if msg == WM_STYLECHANGING && wp.0 as i32 == GWL_EXSTYLE.0 {
+        // Tao omits the taskbar style on owned windows.
+        (*(lp.0 as *mut STYLESTRUCT)).styleNew |= WS_EX_APPWINDOW.0;
+    }
+    result
 }
 
 pub(super) unsafe fn close_all() {
