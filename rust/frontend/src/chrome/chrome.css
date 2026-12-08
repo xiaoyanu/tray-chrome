@@ -68,6 +68,11 @@ html, body, #root {
   background: radial-gradient(ellipse at 50% 40%, var(--tint), transparent 76%), var(--background);
 }
 
+.start-page:focus,
+.start-page:focus-visible {
+  outline: none;
+}
+
 #tabs, #navigation, #find-bar {
   position: absolute;
   left: var(--edge);

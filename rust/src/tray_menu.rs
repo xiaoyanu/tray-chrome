@@ -139,11 +139,7 @@ pub(super) unsafe fn open(
     select: impl FnOnce(usize, library::BookmarkOperation) + 'static,
 ) {
     if current_generation().is_some() {
-        if let Some(hwnd) = HOST.with(|host| host.borrow().as_ref().map(|host| host.hwnd)) {
-            if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() != hwnd {
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
+        focus_webview();
         return;
     }
     let Some(dark) = APP.with(|state| {
@@ -255,7 +251,10 @@ pub(super) unsafe fn prepare(owner: HWND) {
                 true
             }
             WindowEvent::Focused(false) => unsafe {
-                IsWindowVisible(window).as_bool() && !pressing_tray_icon(HWND(owner as *mut _))
+                // WebView2 can report a queued focus loss after the tray window is foreground again.
+                IsWindowVisible(window).as_bool()
+                    && GetForegroundWindow() != window
+                    && !pressing_tray_icon(HWND(owner as *mut _))
             },
             WindowEvent::Destroyed => {
                 let destroyed = HOST.with(|host| {
@@ -294,6 +293,19 @@ pub(super) unsafe fn prepare(owner: HWND) {
 
 fn current_generation() -> Option<u32> {
     SESSION.with(|session| session.borrow().as_ref().map(|session| session.generation))
+}
+
+pub(super) unsafe fn focus_webview() {
+    if let Some((window, hwnd)) =
+        HOST.with(|host| host.borrow().as_ref().map(|h| (h.window.clone(), h.hwnd)))
+    {
+        if IsWindowVisible(hwnd).as_bool() {
+            if GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let _ = window.as_ref().set_focus();
+        }
+    }
 }
 
 unsafe fn pressing_tray_icon(owner: HWND) -> bool {

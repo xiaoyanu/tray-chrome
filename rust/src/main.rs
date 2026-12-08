@@ -1067,6 +1067,10 @@ unsafe extern "system" fn window_proc(
         }
         WM_CLOSE => mutate(|app| app.hide(false)),
         TRAY if lparam.0 as u32 == WM_LBUTTONUP => mutate(|app| app.action(TRAY_SHOW)),
+        TRAY if matches!(lparam.0 as u32, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK) => {
+            // Explorer can omit the button-up callback when the pointer leaves the icon.
+            tray_menu::focus_webview()
+        }
         TRAY if lparam.0 as u32 == WM_RBUTTONUP => library::tray_menu(hwnd),
         TRAY if lparam.0 as u32 == WM_MBUTTONUP => mutate(|app| {
             app.action(if GetKeyState(VK_CONTROL.0.into()) < 0 {

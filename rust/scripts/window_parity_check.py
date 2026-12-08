@@ -328,6 +328,44 @@ def check_tray_and_more(pid, hwnd, port, base):
     send_message(wait_for(lambda: find_owned(pid, "书签管理器"), "bookmarks window"), 0x0010, 0, 0)
     ui = ChromeUI(port, hwnd)
 
+    tray = open_tray(pid, hwnd, ui)
+    target = wait_for(lambda: tray_target(port), "tray page")
+    wait_for(lambda: eval_js(target, "document.hasFocus()"), "tray page receives focus")
+    requests = eval_js(target, """(async () => {
+        const requests = [];
+        const ipc = window.__TAURI_INTERNALS__.convertFileSrc('tray_menu_request', 'ipc');
+        const fetch = window.fetch;
+        const outside = document.body.appendChild(document.createElement('button'));
+        window.fetch = (url, options) => {
+            if (url === ipc) {
+                const {type} = JSON.parse(options.body).request;
+                if (type !== 'layout') requests.push(type);
+                // A right press on the tray icon makes the native host ignore dismissal.
+                if (type === 'dismiss') {
+                    return Promise.resolve(new Response('null', {
+                        headers: {'Tauri-Response': 'ok', 'Content-Type': 'application/json'}
+                    }));
+                }
+            }
+            return fetch(url, options);
+        };
+        try {
+            outside.focus();
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            const row = document.querySelector('[role=menuitem][aria-keyshortcuts=S]');
+            row.click();
+            row.click();
+            return requests;
+        } finally {
+            window.fetch = fetch;
+            outside.remove();
+        }
+    })()""")
+    assert requests == ["dismiss", "select"], requests
+    wait_for(lambda: not visible(tray), "selection after ignored dismissal closes tray")
+    settings = wait_for(lambda: find_owned(pid, "设置"), "selection after ignored dismissal opens Settings")
+    send_message(settings, 0x0010, 0, 0)
+
     def close_native_menu():
         press(0x1B)
         wait_for(lambda: not active_menu(pid), "native menu closes")

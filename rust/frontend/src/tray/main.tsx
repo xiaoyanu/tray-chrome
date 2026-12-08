@@ -127,7 +127,10 @@ function Popup({ point, name, generation, onDismiss, children, ...props }:
   }), [generation])
 
   return (
-    <DropdownMenu open modal={false} onOpenChange={open => { if (!open) onDismiss() }}>
+    <DropdownMenu open modal={false} onOpenChange={open => {
+      // The native host handles loss of focus from the WebView itself.
+      if (!open && document.hasFocus()) onDismiss()
+    }}>
       <DropdownMenuTrigger disabled aria-hidden="true" className="tray-menu-anchor"
         style={{
           left: `clamp(5px, ${point.x}px, 100vw - 5px)`,
@@ -138,7 +141,7 @@ function Popup({ point, name, generation, onDismiss, children, ...props }:
         onPointerDownOutside={event => {
           if (event.detail.originalEvent.button === 2) {
             event.preventDefault()
-            void send({ type: "dismiss", generation }).catch(reportError)
+            onDismiss()
           }
         }}
         onCloseAutoFocus={event => event.preventDefault()} {...props}>
@@ -150,20 +153,20 @@ function Popup({ point, name, generation, onDismiss, children, ...props }:
 
 function TrayMenu({ state }: { state: TrayState }) {
   const [bookmark, showBookmark] = useState<BookmarkMenu | null>(null)
-  const finishing = useRef(false)
+  const selecting = useRef(false)
   const { generation, items } = state
 
-  function finish(request: Selection | Dismiss) {
-    if (finishing.current) return
-    finishing.current = true
-    void send({ ...request, generation }).catch(error => {
-      finishing.current = false
+  function select(id: number, operation: Operation) {
+    if (selecting.current) return
+    selecting.current = true
+    void send({ type: "select", id, operation, generation }).catch(error => {
+      selecting.current = false
       reportError(error)
     })
   }
 
-  function select(id: number, operation: Operation) {
-    finish({ type: "select", id, operation })
+  function dismiss() {
+    if (!selecting.current) void send({ type: "dismiss", generation }).catch(reportError)
   }
 
   function onMnemonic(event: KeyboardEvent<HTMLDivElement>) {
@@ -180,7 +183,7 @@ function TrayMenu({ state }: { state: TrayState }) {
 
   return (
     <Popup key={bookmark ? "bookmark" : "tray"} generation={generation} point={bookmark ?? state}
-      name={bookmark ? "书签操作" : "托盘菜单"} onDismiss={() => finish({ type: "dismiss" })}
+      name={bookmark ? "书签操作" : "托盘菜单"} onDismiss={dismiss}
       onKeyDown={bookmark ? undefined : onMnemonic}>
       {bookmark
         ? (["edit", "delete"] as const).map(operation => (
