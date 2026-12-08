@@ -62,8 +62,15 @@ impl Bands {
             right: (content.right - edge).max(content.left + edge),
             bottom,
         };
-        let sheet = if app.more_open || app.zoom_open || app.opacity_preview.is_some() {
-            let (width, height) = if app.more_open { (324, 336) } else { (260, 80) };
+        let sheet = if app.sheet_open() {
+            let (width, height) =
+                if let Some(entries) = app.bookmark_sheet.as_ref().and_then(Value::as_array) {
+                    (324, 96 + 36 * entries.len().clamp(1, 6) as i32)
+                } else if app.more_open {
+                    (324, 336)
+                } else {
+                    (260, 80)
+                };
             let inset = scale(5);
             let available = (bottom - top - inset * 2).max(0);
             let height = scale(height).min(available);
@@ -316,28 +323,4 @@ pub(super) unsafe fn erase(hwnd: HWND, dc: HDC) {
         DIB_RGB_COLORS,
         SRCCOPY,
     );
-}
-
-pub(super) unsafe fn toolbar_anchor(app: &App) -> (POINT, TRACK_POPUP_MENU_FLAGS) {
-    let rect = content_bounds(app.hwnd).unwrap_or_default();
-    let dpi = GetDpiForWindow(app.hwnd).max(96) as i32;
-    let x = rect.right - physical(EDGE + 28, dpi);
-    let tabs = i32::from(app.tabs.len() > 1 && !app.clean) * TABS;
-    if app.preferences.address_at_top {
-        (
-            POINT {
-                x,
-                y: rect.top + physical(EDGE + tabs + NAV, dpi),
-            },
-            TPM_TOPALIGN | TPM_RIGHTALIGN,
-        )
-    } else {
-        (
-            POINT {
-                x,
-                y: rect.bottom - physical(EDGE + NAV + tabs, dpi),
-            },
-            TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
-        )
-    }
 }

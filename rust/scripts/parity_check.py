@@ -357,19 +357,18 @@ def check(exe, output):
             action(hwnd, 31)
             results.append("Real mouse hover shows link status and Ctrl+Shift+click opens the system browser in desktop and mobile modes")
 
-            def bookmark_menu():
-                for window in collect_windows():
-                    owner = W.DWORD()
-                    window_pid(window, C.byref(owner))
-                    if owner.value == proc.pid and visible(window) and text(window, class_name) == "#32768":
-                        return window
-
             foreground(hwnd)
             press(0x11, 0x10, 0x4F)
-            wait_for(bookmark_menu, "Ctrl+Shift+O opens the bookmarks menu", 6)
+            wait_for(lambda: ui.shown("#bookmarks-panel"), "Ctrl+Shift+O opens the bookmarks panel")
             press(0x1B)
-            wait_for(lambda: not bookmark_menu(), "Escape closes the bookmarks menu")
-            results.append("Ctrl+Shift+O opens the same bookmark menu as the toolbar button")
+            wait_for(lambda: not ui.shown("#bookmarks-panel"), "Escape closes the bookmarks panel")
+            ui.more("bookmarks")
+            wait_for(lambda: ui.shown("#bookmarks-panel"), "quick action opens the same bookmarks panel")
+            press(0x1B)
+            wait_for(lambda: ui.shown("#menu"), "Escape returns to More")
+            press(0x1B)
+            wait_for(lambda: not ui.shown("#menu"), "More closes")
+            results.append("Bookmark shortcut, quick action and Escape use the themed in-window panel")
 
             def devtools_window():
                 return next((window for window in collect_windows()

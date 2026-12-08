@@ -249,6 +249,7 @@ fn create(
         .center()
         .theme(Some(theme(dark)))
         .with_environment(environment)
+        .data_directory(root.join("WebView2"))
         .incognito(true)
         .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
@@ -626,7 +627,9 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
                     Panel::Groups,
                     "show_instance" | "close_instance" | "apply_instance" | "change_instance_icon",
                 ) => instances::command(&root, &op, &args),
-                (Panel::Groups, "icon_preview") => groups::icon_preview(args["icon"].as_str()),
+                (Panel::Groups, "icon_preview") => {
+                    groups::icon_preview(&root, args["icon"].as_str())
+                }
                 (Panel::Groups, "capture") => instances::capture(&root).and_then(|entries| {
                     if args["id"].is_string() {
                         groups::handle(
@@ -836,7 +839,7 @@ fn prepare_icon(app: &App, args: &Value) -> io::Result<Option<(PathBuf, HICON, b
             } else if Some(Path::new(path)) == current_icon {
                 return Ok(None);
             } else if path == app.preferences.icon {
-                (PathBuf::from(path), false)
+                (groups::local_icon(&app.data_root, Path::new(path)), false)
             } else {
                 (
                     super::window_settings::save_icon_file(&app.data_root, Path::new(path))?,

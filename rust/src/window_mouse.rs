@@ -127,8 +127,7 @@ unsafe extern "system" fn window_mouse(code: i32, message: WPARAM, data: LPARAM)
         let main = APP.with(|state| {
             let state = state.try_borrow().ok()?;
             let app = state.as_ref().filter(|app| app.visible && !app.locked)?;
-            let dismiss_sheet =
-                button_down && (app.more_open || app.zoom_open || app.opacity_preview.is_some());
+            let dismiss_sheet = button_down && app.sheet_open();
             if !start_drag && !open_external && !dismiss_sheet {
                 return None;
             }

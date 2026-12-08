@@ -90,7 +90,7 @@ function BrowserChrome({ state }: { state: ChromeState }) {
     <div className="window-shell" style={styles}>
       <div id="window-content" ref={setSurface} className="window-content select-none" data-dock={state.top ? "top" : "bottom"}
         onKeyDown={event => {
-          if (event.key === "Escape" && state.sheet) {
+          if (event.key === "Escape" && state.sheet && !event.defaultPrevented) {
             event.preventDefault()
             send("dismiss")
           }

@@ -90,15 +90,15 @@ pub(super) unsafe fn finish_begin(hwnd: HWND) {
     else {
         return;
     };
-    let Some(window) = APP.with(|state| {
+    let Some((window, profile)) = APP.with(|state| {
         let state = state.borrow();
         let app = state.as_ref()?;
-        Some(app.chrome.window.clone())
+        Some((app.chrome.window.clone(), app.profile.clone()))
     }) else {
         return;
     };
     // Creating the Wry controller pumps native messages. Keep APP available for those messages.
-    match chrome::Chrome::create_view(window, &environment) {
+    match chrome::Chrome::create_view(window, &environment, profile) {
         Ok(view) => mutate(|app| {
             app.chrome.install(view);
             app.environment = Some(environment);
@@ -1090,7 +1090,8 @@ impl App {
             "find": self.find.open, "findTerm": self.find.term, "findCount": self.find.count,
             "opacity": self.displayed_opacity(), "zoom": preferences::zoom_text(self.page_zoom()),
             "quick": self.preferences.bottom_toolbar,
-            "sheetKind": if self.more_open { "more" } else if self.zoom_open { "zoom" } else { "opacity" },
+            "bookmarks": self.bookmark_sheet, "moreOpen": self.more_open,
+            "sheetKind": if self.bookmark_sheet.is_some() { "bookmarks" } else if self.more_open { "more" } else if self.zoom_open { "zoom" } else { "opacity" },
             "sheet": bands.sheet.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,
             "startArea": start.then(|| rectangle(bands.page)),
             "layout": {

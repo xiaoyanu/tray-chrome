@@ -3,19 +3,12 @@ import { useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import type { BookmarkEntry } from "@/lib/bookmarks"
 import { chooseFile, download, request, useManagerEvent } from "@/lib/manager"
 import {
   ActionMenu, Details, Empty, Field, ItemRow, ListRows, PanelHeading, SearchBox, Status, Toolbar, useFeedback,
 } from "./common"
 import { stringField, useEditor } from "./editor"
-
-interface BookmarkEntry {
-  id: string
-  type: "folder" | "url"
-  name: string
-  url?: string
-  children?: BookmarkEntry[]
-}
 
 const folderPrefix = "folder:"
 

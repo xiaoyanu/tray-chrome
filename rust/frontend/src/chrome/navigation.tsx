@@ -16,7 +16,7 @@ export function Navigation({ state, surface }: { state: ChromeState; surface: HT
   const [draft, setDraft] = useState<{ id: number | null; value: string } | null>(null)
   const [engine, setEngine] = useState("google")
   const value = draft && draft.id === state.active ? draft.value : state.url
-  const moreOpen = Boolean(state.sheet) && state.sheetKind === "more"
+  const moreOpen = Boolean(state.sheet) && state.moreOpen
   return (
     <div id="navigation" role="toolbar" aria-label="网页导航" className="flex items-center gap-1">
       <IconButton id="grip" icon={GripVertical} label="拖动窗口，右键调整大小"
@@ -73,7 +73,7 @@ export function Navigation({ state, surface }: { state: ChromeState; surface: HT
           disabled={state.active === null} onClick={() => action("refresh")}
           className={state.loading ? "text-primary [&_svg]:motion-safe:animate-spin" : "text-muted-foreground"} />
       </form>
-      <IconButton id="more" icon={Ellipsis} label="更多" aria-controls={moreOpen ? "menu" : undefined}
+      <IconButton id="more" icon={Ellipsis} label="更多" aria-controls={moreOpen ? (state.bookmarks ? "bookmarks-panel" : "menu") : undefined}
         aria-expanded={moreOpen} className="aria-expanded:bg-accent aria-expanded:text-accent-foreground"
         onClick={() => action("more")} onKeyDown={event => {
           if (event.key !== "ArrowDown" || !moreOpen) return

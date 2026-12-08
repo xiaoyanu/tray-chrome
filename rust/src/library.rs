@@ -16,6 +16,14 @@ enum BookmarkGesture {
     Delete,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BookmarkOperation {
+    Open,
+    Edit,
+    Delete,
+}
+
 struct BookmarkMenuInput {
     editable: Vec<bool>,
     gesture: Option<(usize, BookmarkGesture)>,
@@ -38,7 +46,6 @@ unsafe fn append_bookmarks(
     nodes: &Value,
     items: &mut Vec<MenuBookmark>,
     depth: usize,
-    tray: bool,
 ) {
     if depth >= 36 {
         return;
@@ -52,7 +59,7 @@ unsafe fn append_bookmarks(
             let label = HSTRING::from(name.replace('&', "&&"));
             if node["type"] == "folder" {
                 if let Ok(child) = CreatePopupMenu() {
-                    append_bookmarks(child, &node["children"], items, depth + 1, tray);
+                    append_bookmarks(child, &node["children"], items, depth + 1);
                     if GetMenuItemCount(Some(child)) == 0 {
                         let _ = AppendMenuW(child, MF_STRING | MF_GRAYED, 0, w!("空文件夹"));
                     }
@@ -63,10 +70,7 @@ unsafe fn append_bookmarks(
             } else if let Some(url) = node["url"].as_str().filter(|url| data::is_http_url(url)) {
                 if AppendMenuW(menu, MF_STRING, DYNAMIC + items.len(), &label).is_ok() {
                     items.push(MenuBookmark {
-                        id: node["id"]
-                            .as_str()
-                            .filter(|_| tray || depth == 0)
-                            .map(str::to_owned),
+                        id: node["id"].as_str().map(str::to_owned),
                         name: name.to_owned(),
                         url: url.to_owned(),
                     });
@@ -76,14 +80,14 @@ unsafe fn append_bookmarks(
     }
 }
 
-unsafe fn bookmark_entries(menu: HMENU, root: &Path, tray: bool) -> Vec<MenuBookmark> {
+unsafe fn bookmark_entries(menu: HMENU, root: &Path) -> Vec<MenuBookmark> {
     let mut items = Vec::new();
     let _ = AppendMenuW(menu, MF_STRING, ADD_BOOKMARK, w!("添加到收藏夹"));
     let _ = AppendMenuW(menu, MF_STRING, BOOKMARK_MANAGER, w!("书签管理器"));
     if let Ok(tree) = bookmarks::handle(root, "list", &Value::Null) {
         if tree.as_array().is_some_and(|nodes| !nodes.is_empty()) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            append_bookmarks(menu, &tree, &mut items, 0, tray);
+            append_bookmarks(menu, &tree, &mut items, 0);
         }
     }
     items
@@ -147,7 +151,7 @@ pub(super) unsafe fn pick_themed(
     point: POINT,
     flags: TRACK_POPUP_MENU_FLAGS,
 ) -> usize {
-    let theme = menu_theme::begin(hwnd, menu);
+    let theme = menu_theme::begin(menu, point);
     let command = pick(hwnd, menu, point, flags);
     if theme {
         menu_theme::end();
@@ -201,20 +205,12 @@ unsafe extern "system" fn bookmark_mouse(code: i32, wparam: WPARAM, lparam: LPAR
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-unsafe fn bookmark_gesture(
-    hwnd: HWND,
-    root: &Path,
-    item: &MenuBookmark,
-    gesture: BookmarkGesture,
-    tray: bool,
-) {
+unsafe fn bookmark_gesture(hwnd: HWND, root: &Path, item: &MenuBookmark, gesture: BookmarkGesture) {
     let Some(id) = &item.id else { return };
     if let BookmarkGesture::Context(point) = gesture {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("编辑"));
-        if tray {
-            let _ = AppendMenuW(menu, MF_STRING, 2, w!("删除"));
-        }
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("删除"));
         match pick_themed(hwnd, menu, point, TPM_RIGHTBUTTON) {
             1 => {
                 manager::edit_bookmark(id.clone());
@@ -224,6 +220,11 @@ unsafe fn bookmark_gesture(
             _ => return,
         }
     }
+    delete_bookmark(hwnd, root, item);
+}
+
+unsafe fn delete_bookmark(hwnd: HWND, root: &Path, item: &MenuBookmark) {
+    let Some(id) = &item.id else { return };
     let prompt = HSTRING::from(format!("确定要删除收藏夹 \"{}\" 吗？", item.name));
     if MessageBoxW(
         Some(hwnd),
@@ -240,36 +241,39 @@ unsafe fn bookmark_gesture(
     }
 }
 
-pub(super) unsafe fn bookmark_menu(hwnd: HWND) {
-    bookmark_menu_at(hwnd, None);
+fn find_bookmark<'a>(entries: &'a Value, id: &str) -> Option<&'a Value> {
+    entries.as_array()?.iter().find_map(|node| {
+        if node["id"].as_str() == Some(id) {
+            Some(node)
+        } else {
+            find_bookmark(&node["children"], id)
+        }
+    })
 }
 
-pub(super) unsafe fn bookmark_menu_at(hwnd: HWND, anchor: Option<(POINT, TRACK_POPUP_MENU_FLAGS)>) {
-    let Some(root) = snapshot() else {
+pub(super) unsafe fn bookmark_item(hwnd: HWND, id: &str, operation: BookmarkOperation) {
+    let selected = APP.with(|state| {
+        let state = state.borrow();
+        let app = state.as_ref()?;
+        let node = find_bookmark(app.bookmark_sheet.as_ref()?, id)?;
+        let url = node["url"].as_str().filter(|url| data::is_http_url(url))?;
+        Some((
+            app.data_root.clone(),
+            MenuBookmark {
+                id: Some(id.to_owned()),
+                name: node["name"].as_str().unwrap_or_default().to_owned(),
+                url: url.to_owned(),
+            },
+        ))
+    });
+    let Some((root, item)) = selected else {
         return;
     };
-    let Ok(menu) = CreatePopupMenu() else {
-        return;
-    };
-    let items = bookmark_entries(menu, &root, false);
-    let (point, align) = anchor
-        .or_else(|| {
-            APP.with(|state| {
-                let state = state.borrow();
-                state.as_ref().map(|app| ui::toolbar_anchor(app))
-            })
-        })
-        .unwrap_or_default();
-    let (command, gesture) = pick_bookmark(hwnd, menu, point, align, &items);
-    if let Some((index, gesture)) = gesture {
-        bookmark_gesture(hwnd, &root, &items[index], gesture, false);
-    } else if let Some(item) = command
-        .checked_sub(DYNAMIC)
-        .and_then(|index| items.get(index))
-    {
-        mutate(|app| app.open_library_url(item.url.clone()));
-    } else if command != 0 {
-        mutate(|app| app.action(command));
+    mutate(|app| app.dismiss_chrome());
+    match operation {
+        BookmarkOperation::Open => mutate(|app| app.open_library_url(item.url)),
+        BookmarkOperation::Edit => manager::edit_bookmark(id.to_owned()),
+        BookmarkOperation::Delete => delete_bookmark(hwnd, &root, &item),
     }
 }
 
@@ -317,7 +321,7 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("设置 (&S)"));
     let items = if let Ok(child) = CreatePopupMenu() {
-        let items = bookmark_entries(child, &root, true);
+        let items = bookmark_entries(child, &root);
         if AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("收藏夹")).is_err() {
             let _ = DestroyMenu(child);
             Vec::new()
@@ -374,7 +378,7 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
     let _ = SetForegroundWindow(hwnd);
     let (command, gesture) = pick_bookmark(hwnd, menu, point, TPM_RIGHTBUTTON, &items);
     if let Some((index, gesture)) = gesture {
-        bookmark_gesture(hwnd, &root, &items[index], gesture, true);
+        bookmark_gesture(hwnd, &root, &items[index], gesture);
     } else if let Some(id) = command
         .checked_sub(group_start)
         .and_then(|index| group_ids.get(index))
@@ -444,6 +448,42 @@ impl Hotkey {
 }
 
 impl App {
+    pub(super) unsafe fn toggle_bookmarks(&mut self) {
+        if !self.visible || self.locked {
+            return;
+        }
+        if self.bookmark_sheet.is_some() {
+            self.close_bookmarks();
+            return;
+        }
+        let entries = match bookmarks::handle(&self.data_root, "list", &Value::Null) {
+            Ok(entries) => entries,
+            Err(error) => {
+                show_error(
+                    self.hwnd,
+                    &Error::new(E_FAIL, format!("无法读取收藏夹：{error}")),
+                );
+                return;
+            }
+        };
+        if !self.more_open {
+            self.dismiss_chrome();
+        }
+        self.bookmark_sheet = Some(entries);
+        self.layout();
+        self.chrome.focus("bookmarks-panel");
+    }
+
+    pub(super) unsafe fn close_bookmarks(&mut self) {
+        self.bookmark_sheet = None;
+        self.layout();
+        if self.more_open {
+            self.chrome.focus("more");
+        } else {
+            self.restore_focus();
+        }
+    }
+
     pub(super) unsafe fn bookmark_current(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -503,7 +543,7 @@ impl App {
     }
 
     pub(super) unsafe fn apply_group_icon(&mut self, icon: Option<&str>) -> std::io::Result<()> {
-        let path = group_icon_path(icon);
+        let path = groups::local_icon(&self.data_root, &group_icon_path(icon));
         let icon = groups::load_icon(&path)?;
         self.replace_icon(path, icon);
         self.icon_override = true;
@@ -515,7 +555,8 @@ impl App {
         entry: &Value,
         urls: Vec<String>,
     ) -> std::io::Result<()> {
-        let icon_path = group_icon_path(entry["icon"].as_str());
+        let icon_path =
+            groups::local_icon(&self.data_root, &group_icon_path(entry["icon"].as_str()));
         let new_icon = (self.icon_path.as_ref() != Some(&icon_path))
             .then(|| groups::load_icon(&icon_path))
             .transpose()?;

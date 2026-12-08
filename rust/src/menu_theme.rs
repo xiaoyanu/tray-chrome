@@ -1,22 +1,50 @@
 use super::*;
 use std::mem::size_of;
 
-const BACKGROUND: COLORREF = COLORREF(0x30302d);
-const SELECTED: COLORREF = COLORREF(0x555555);
-const FOREGROUND: COLORREF = COLORREF(0xf2f2f2);
-const MUTED: COLORREF = COLORREF(0xa6a6a6);
-const DIVIDER: COLORREF = COLORREF(0x606060);
+struct Palette {
+    card: COLORREF,
+    accent: COLORREF,
+    accent_text: COLORREF,
+    text: COLORREF,
+    muted: COLORREF,
+    border: COLORREF,
+    primary: COLORREF,
+}
+
+const fn rgb(hex: u32) -> COLORREF {
+    COLORREF(((hex & 0xff) << 16) | (hex & 0xff00) | (hex >> 16))
+}
+
+// Match the menu surfaces and text colors in frontend/src/theme.css.
+const LIGHT: Palette = Palette {
+    card: rgb(0xffffff),
+    accent: rgb(0xe8edfb),
+    accent_text: rgb(0x293d83),
+    text: rgb(0x202537),
+    muted: rgb(0x596376),
+    border: rgb(0xdce1ed),
+    primary: rgb(0x3658c6),
+};
+const DARK: Palette = Palette {
+    card: rgb(0x222936),
+    accent: rgb(0x303e60),
+    accent_text: rgb(0xcfdaff),
+    text: rgb(0xedf0f9),
+    muted: rgb(0xaab5cb),
+    border: rgb(0x373f50),
+    primary: rgb(0xa4b7ff),
+};
 
 struct Item {
     label: Vec<u16>,
     separator: bool,
-    submenu: bool,
 }
 
 struct Theme {
     dpi: i32,
     font: HFONT,
     background: HBRUSH,
+    palette: Palette,
     items: Vec<Item>,
 }
 
@@ -24,17 +52,18 @@ thread_local! {
     static THEME: RefCell<Option<Theme>> = const { RefCell::new(None) };
 }
 
-pub(super) unsafe fn begin(hwnd: HWND, menu: HMENU) -> bool {
+pub(super) unsafe fn begin(menu: HMENU, point: POINT) -> bool {
     let dark = APP.with(|state| {
         state
             .try_borrow()
             .ok()
             .is_some_and(|state| state.as_ref().is_some_and(|app| app.preferences.dark_theme))
     });
-    if !dark || menu.is_invalid() || THEME.with(|theme| theme.borrow().is_some()) {
+    if menu.is_invalid() || THEME.with(|theme| theme.borrow().is_some()) {
         return false;
     }
-    let dpi = GetDpiForWindow(hwnd).max(96);
+    let palette = if dark { DARK } else { LIGHT };
+    let (_, dpi) = startup_screen(Some((point.x, point.y)));
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -44,12 +73,13 @@ pub(super) unsafe fn begin(hwnd: HWND, menu: HMENU) -> bool {
         metrics.cbSize,
         Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),
         0,
-        dpi,
+        dpi as u32,
     );
     let mut theme = Theme {
-        dpi: dpi as i32,
+        dpi,
         font: CreateFontIndirectW(&metrics.lfMenuFont),
-        background: CreateSolidBrush(BACKGROUND),
+        background: CreateSolidBrush(palette.card),
+        palette,
         items: Vec::new(),
     };
     let _ = SetMenuInfo(
@@ -82,7 +112,6 @@ pub(super) unsafe fn begin(hwnd: HWND, menu: HMENU) -> bool {
             items.push(Item {
                 label,
                 separator: info.fType.contains(MFT_SEPARATOR),
-                submenu,
             });
             let child = info.hSubMenu;
             info.fMask = MIIM_FTYPE | MIIM_DATA;
@@ -189,11 +218,11 @@ pub(super) unsafe fn measure(hwnd: HWND, item: &mut MEASUREITEMSTRUCT) -> bool {
             let _ = SelectObject(dc, previous);
             let _ = ReleaseDC(Some(hwnd), dc);
         }
-        item.itemWidth = (bounds.right.min(theme.px(460)) + theme.px(42)) as u32;
+        item.itemWidth = (bounds.right.min(theme.px(460)) + theme.px(52)) as u32;
         item.itemHeight = if row.separator {
             theme.px(8)
         } else {
-            (bounds.bottom + theme.px(8)).max(theme.px(24))
+            (bounds.bottom + theme.px(10)).max(theme.px(28))
         } as u32;
         true
     })
@@ -213,13 +242,35 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
         let rect = item.rcItem;
         let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
         let disabled = item.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
-        let text_color = if disabled { MUTED } else { FOREGROUND };
+        let palette = &theme.palette;
+        let text_color = if disabled {
+            palette.muted
+        } else if selected {
+            palette.accent_text
+        } else {
+            palette.text
+        };
         let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-        SetDCBrushColor(dc, if selected { SELECTED } else { BACKGROUND });
+        SetDCBrushColor(dc, palette.card);
         FillRect(dc, &rect, brush);
+        if selected && !row.separator && !disabled {
+            SetDCBrushColor(dc, palette.accent);
+            let _ = SelectObject(dc, GetStockObject(NULL_PEN));
+            let _ = SelectObject(dc, brush.into());
+            let radius = theme.px(10);
+            let _ = RoundRect(
+                dc,
+                rect.left + theme.px(4),
+                rect.top + theme.px(1),
+                rect.right - theme.px(4),
+                rect.bottom - theme.px(1),
+                radius,
+                radius,
+            );
+        }
         let middle = (rect.top + rect.bottom) / 2;
         if row.separator {
-            SetDCBrushColor(dc, DIVIDER);
+            SetDCBrushColor(dc, palette.border);
             FillRect(
                 dc,
                 &RECT {
@@ -235,9 +286,10 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, text_color);
             if item.itemState.0 & ODS_CHECKED.0 != 0 {
+                SetTextColor(dc, palette.primary);
                 let mut check_area = RECT {
-                    left: rect.left + theme.px(4),
-                    right: rect.left + theme.px(23),
+                    left: rect.left + theme.px(5),
+                    right: rect.left + theme.px(24),
                     ..rect
                 };
                 let _ = DrawTextW(
@@ -246,6 +298,7 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
                     &mut check_area,
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 );
+                SetTextColor(dc, text_color);
             }
             let mut text = RECT {
                 left: rect.left + theme.px(26),
@@ -263,30 +316,6 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
                 &mut text,
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix,
             );
-            if row.submenu {
-                let x = rect.right - theme.px(12);
-                let half = theme.px(3);
-                let _ = SelectObject(dc, GetStockObject(NULL_PEN));
-                let _ = SelectObject(dc, brush.into());
-                SetDCBrushColor(dc, text_color);
-                let _ = Polygon(
-                    dc,
-                    &[
-                        POINT {
-                            x,
-                            y: middle - half,
-                        },
-                        POINT {
-                            x: x + half + 1,
-                            y: middle,
-                        },
-                        POINT {
-                            x,
-                            y: middle + half,
-                        },
-                    ],
-                );
-            }
         }
         let _ = RestoreDC(dc, saved);
         true

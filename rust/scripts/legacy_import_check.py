@@ -91,7 +91,13 @@ def check(exe, csharp=None):
     with tempfile.TemporaryDirectory(prefix="traychrome-legacy-") as temp, serving(Site) as web:
         root = Path(temp)
         source = root / "旧版"
-        destination = root / "导入后的配置"
+        installed = root / "便携版" / exe.name
+        installed.parent.mkdir()
+        shutil.copy2(exe, installed)
+        destination = installed.with_name("data")
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("TRAYCHROME_STATE_DIR", "WEBVIEW2_USER_DATA_FOLDER")}
+        env["LOCALAPPDATA"] = str(root / "旧版 AppData")
         site = f"http://127.0.0.1:{web.server_port}/"
         check_url = site + 'check'
         write(source / "settings.json", {
@@ -116,10 +122,10 @@ def check(exe, csharp=None):
         write(group, {"Name": "工作", "Apps": [{"Url": site}]})
         write(source / "app-groups.json", {"Files": [str(group)], "ActiveFile": str(group)})
         originals = {file: file.read_bytes() for file in source.rglob("*") if file.is_file()}
-        command = [str(exe), "--import-csharp", str(source), "--data-directory", str(destination)]
+        command = [str(installed), "--import-csharp", str(source)]
         if csharp:
             command += ["--import-webview2", str(csharp_profile(csharp, root, site, web))]
-        status = subprocess.run(command, cwd=exe.parent, capture_output=True, encoding='utf-8', timeout=25)
+        status = subprocess.run(command, cwd=root, env=env, capture_output=True, encoding='utf-8', timeout=25)
         assert status.returncode == 0, (status.returncode, status.stderr)
         prefs = json.loads((destination / "browser-settings.json").read_text(encoding="utf-8"))
         assert prefs["dark_theme"] and prefs["opacity"] == 61 and prefs["default_zoom"] == 0.9, prefs
@@ -133,14 +139,16 @@ def check(exe, csharp=None):
         assert (source / "userscripts" / ".values" / "fixture.user.js.json").read_bytes() == (
             destination / "userscripts" / ".values" / "fixture.user.js.json").read_bytes()
         port = debug_port()
-        env = dict(os.environ, TRAYCHROME_DESKTOP_TEST_PORT=str(port))
-        proc = subprocess.Popen([str(exe), "--data-directory", str(destination),
-                                 "--instance-hotkey", "Ctrl+Alt+Shift+F9"], env=env, cwd=exe.parent)
+        env["TRAYCHROME_DESKTOP_TEST_PORT"] = str(port)
+        proc = subprocess.Popen([str(installed), "--instance-hotkey", "Ctrl+Alt+Shift+F9"], env=env, cwd=root)
         hwnd = None
         try:
             hwnd = wait_for(lambda: find_main(proc.pid, "TrayChromeRustPrototype", shown=False),
                             "main window stays hidden after ordinary launch")
             page = wait_for(lambda: page_at(port, check_url), "restored homepage", 25)
+            assert (destination / "WebView2" / "EBWebView" / "Local State").is_file()
+            assert list((destination / "logs").glob(f"TrayChrome-*-{proc.pid}.log"))
+            assert not (Path(env["LOCALAPPDATA"]) / "TrayChromeRustPrototype").exists()
             assert not visible(hwnd)
             assert eval_js(page, "document.body.dataset.importedScript") is None
             if csharp:
@@ -164,7 +172,7 @@ def check(exe, csharp=None):
                 stop(proc)
                 wait_for(lambda: not children(proc.pid), "migrated WebView2 processes exit")
         print("C# settings, external App group, script state and source preservation verified")
-        print("Regular startup stays in the tray and the boss key restores the window")
+        print("Regular startup uses data beside the EXE from a different working directory and the boss key restores the window")
 
 
 if __name__ == "__main__":

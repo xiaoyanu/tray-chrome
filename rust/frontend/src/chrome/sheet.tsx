@@ -10,6 +10,7 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 import { Slider } from "@/components/ui/slider"
 import { action, anchor, place, send, type ChromeState, type Rectangle } from "@/lib/chrome"
+import { BookmarksPanel } from "./bookmarks-panel"
 
 type MenuItem = { name: string; label: string; icon: LucideIcon; checked?: boolean; detail?: string }
 
@@ -40,14 +41,14 @@ function MoreMenu({ state }: { state: ChromeState }) {
       <Button key={name} type="button" variant={shortcuts ? "secondary" : "ghost"} size="sm"
         data-action={name} title={detail ? label + " " + detail : label} aria-pressed={checked}
         className={shortcuts
-          ? "h-11 min-w-0 flex-col gap-0.5 rounded-lg px-1 text-[11px] aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+          ? "h-11 min-w-0 flex-col gap-0.5 rounded-lg border border-transparent px-1 text-[11px] hover:border-primary/50 hover:bg-accent hover:text-accent-foreground aria-pressed:border-primary aria-pressed:bg-primary aria-pressed:text-primary-foreground"
           : "min-w-0 justify-start gap-2 px-2 text-[12px] aria-pressed:bg-accent aria-pressed:text-accent-foreground"}
         onClick={event => {
-          if (name === "proxy" || name === "bookmarks") {
-            send(name === "proxy" ? "proxy_menu" : "bookmark_menu", { point: anchor(event.currentTarget, state.top) })
+          if (name === "proxy") {
+            send("proxy_menu", { point: anchor(event.currentTarget, state.top) })
           } else action(name)
         }}>
-        <Icon className={shortcuts ? "size-4 text-primary" : "size-3.5 text-muted-foreground"} aria-hidden="true" />
+        <Icon className={shortcuts ? (checked ? "size-4" : "size-4 text-primary") : "size-3.5 text-muted-foreground"} aria-hidden="true" />
         <span className="min-w-0 truncate">{label}</span>
         {detail && !shortcuts && <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">{detail}</span>}
       </Button>
@@ -104,16 +105,16 @@ function ZoomPanel({ zoom }: { zoom: string }) {
         <label htmlFor="zoom-input" className="flex-1 text-[13px] font-medium">网页缩放</label>
         <IconButton icon={X} size="icon-xs" label="关闭缩放" data-dismiss onClick={() => send("dismiss")} />
       </header>
-      <div className="flex items-center gap-1">
+      <div className="flex items-center justify-center gap-1">
         <IconButton icon={Minus} size="icon-xs" label="缩小" data-action="zoom_out" onClick={() => action("zoom_out")} />
-        <div className="flex min-w-0 flex-1 items-center rounded-md border bg-background pr-1.5 text-xs text-muted-foreground">
+        <div className="flex w-20 min-w-0 items-center rounded-md border bg-background pr-2 text-xs text-muted-foreground focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
           <Input id="zoom-input" inputMode="decimal" maxLength={10} value={value}
-            className="h-7 min-w-0 border-0 px-1.5 text-right text-xs tabular-nums shadow-none"
+            className="h-7 rounded-none border-0 px-1 text-right text-xs text-foreground tabular-nums shadow-none focus-visible:ring-0 dark:bg-transparent"
             onChange={event => setDraft({ value: event.target.value, previous: zoom })} />
           <span aria-hidden="true">%</span>
         </div>
         <IconButton icon={Plus} size="icon-xs" label="放大" data-action="zoom_in" onClick={() => action("zoom_in")} />
-        <Button type="button" size="xs" variant="secondary" data-action="zoom_reset" onClick={() => action("zoom_reset")}>重置</Button>
+        <Button type="button" size="xs" variant="secondary" className="ml-2" data-action="zoom_reset" onClick={() => action("zoom_reset")}>重置</Button>
       </div>
     </form>
   )
@@ -123,6 +124,7 @@ export function ControlSheet({ state, area }: { state: ChromeState; area: Rectan
   return (
     <section id="sheet" style={place(area)} className="absolute overflow-hidden rounded-lg border bg-card">
       {state.sheetKind === "more" && <MoreMenu state={state} />}
+      {state.bookmarks && <BookmarksPanel entries={state.bookmarks} fromMore={state.moreOpen} />}
       {state.sheetKind === "opacity" && <OpacityPanel opacity={state.opacity} />}
       {state.sheetKind === "zoom" && <ZoomPanel zoom={state.zoom} />}
     </section>

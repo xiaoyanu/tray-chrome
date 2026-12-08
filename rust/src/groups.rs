@@ -702,7 +702,7 @@ fn launch_entries(root: &Path, entries: &[Entry], exe: &Path) -> io::Result<()> 
     for entry in entries {
         if let Some(icon) = &entry.icon {
             // Detect an unusable icon before starting any of the group's processes.
-            let handle = load_icon(Path::new(icon))?;
+            let handle = load_icon(&local_icon(root, Path::new(icon)))?;
             unsafe {
                 let _ = DestroyIcon(handle);
             }
@@ -981,10 +981,22 @@ pub(crate) fn load_icon(path: &Path) -> io::Result<HICON> {
     }
 }
 
-pub(super) fn icon_preview(path: Option<&str>) -> io::Result<Value> {
-    let (ico, bytes) = icon_bytes(Path::new(
-        path.filter(|p| !p.is_empty()).unwrap_or(DEFAULT_ICON),
-    ))?;
+pub(super) fn local_icon(root: &Path, path: &Path) -> PathBuf {
+    // Previously saved icon paths include the old data directory's absolute path.
+    if path.parent().and_then(Path::file_name) == Some("custom-icons".as_ref()) {
+        if let Some(name) = path.file_name() {
+            let current = root.join("custom-icons").join(name);
+            if current.is_file() {
+                return current;
+            }
+        }
+    }
+    path.to_owned()
+}
+
+pub(super) fn icon_preview(root: &Path, path: Option<&str>) -> io::Result<Value> {
+    let path = Path::new(path.filter(|p| !p.is_empty()).unwrap_or(DEFAULT_ICON));
+    let (ico, bytes) = icon_bytes(&local_icon(root, path))?;
     let mime = if ico { "image/x-icon" } else { "image/png" };
     Ok(json!(format!(
         "data:{mime};base64,{}",

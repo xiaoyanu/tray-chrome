@@ -53,7 +53,6 @@ const ACTION: u32 = WM_APP + 2;
 const TAB_DETAILS: u32 = WM_APP + 3;
 const TAB_POPUP: u32 = WM_APP + 4;
 const OPEN_PANEL: u32 = WM_APP + 7;
-const BOOKMARK_MENU: u32 = WM_APP + 8;
 const MANAGER_REPLY: u32 = WM_APP + 9;
 const INSTANCE_UPDATE: u32 = WM_APP + 10;
 const SCRIPT_INSTALL: u32 = WM_APP + 11;
@@ -132,6 +131,7 @@ struct App {
     chrome: chrome::Chrome,
     page_host: ui::PageHost,
     more_open: bool,
+    bookmark_sheet: Option<Value>,
     tabs: Vec<Tab>,
     active: usize,
     next_tab: usize,
@@ -343,13 +343,14 @@ unsafe fn run() -> Result<()> {
         return Ok(());
     }
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let local = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("TEMP"))
-        .ok_or_else(|| Error::new(E_FAIL, "No local directory for TrayChrome"))?;
-    let directory = PathBuf::from(local).join("TrayChromeRustPrototype");
-    let data_root = directory_override
+    let data_root = match directory_override
         .or_else(|| std::env::var_os("TRAYCHROME_STATE_DIR").map(PathBuf::from))
-        .unwrap_or(directory);
+    {
+        Some(path) => path,
+        None => std::env::current_exe()
+            .map_err(|error| Error::new(E_FAIL, format!("无法定位程序文件：{error}")))?
+            .with_file_name("data"),
+    };
     let data_root =
         std::path::absolute(data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     if let Some(source) = import_csharp {
@@ -362,6 +363,12 @@ unsafe fn run() -> Result<()> {
             "--import-webview2 需要配合 --import-csharp 使用",
         ));
     }
+    std::fs::create_dir_all(&data_root).map_err(|error| {
+        Error::new(
+            E_FAIL,
+            format!("无法创建数据目录 {}：{error}", data_root.display()),
+        )
+    })?;
     diagnostics::start(&data_root);
     if let Some(id) = launch_group {
         return std::env::current_exe()
@@ -536,14 +543,16 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
             let path = if path.to_string_lossy().starts_with("pack://") {
                 path
             } else {
-                std::path::absolute(path).map_err(|err| Error::new(E_FAIL, err.to_string()))?
+                let path =
+                    std::path::absolute(path).map_err(|err| Error::new(E_FAIL, err.to_string()))?;
+                groups::local_icon(&data_root, &path)
             };
             let icon =
                 groups::load_icon(&path).map_err(|err| Error::new(E_FAIL, err.to_string()))?;
             (Some(path), Some(icon))
         }
         None => {
-            let path = PathBuf::from(&preferences.icon);
+            let path = groups::local_icon(&data_root, preferences.icon.as_ref());
             let (path, icon) = match groups::load_icon(&path) {
                 Ok(icon) => (path, Some(icon)),
                 Err(_) => {
@@ -654,6 +663,7 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
             chrome,
             page_host,
             more_open: false,
+            bookmark_sheet: None,
             tabs: Vec::new(),
             active: 0,
             next_tab: TAB_BUTTON,
@@ -872,7 +882,6 @@ unsafe extern "system" fn window_proc(
                 app.dismiss_chrome();
             }
         }),
-        BOOKMARK_MENU => library::bookmark_menu(hwnd),
         history::WRITE_FAILED => history::dispatch_failure(hwnd),
         navigation_history::READY => navigation_history::show(hwnd),
         basic_auth::PROMPT => basic_auth::dispatch(hwnd),
@@ -1113,9 +1122,7 @@ impl App {
                 }
             }
             SHOW_INSTANCE => self.show(),
-            BOOKMARKS => {
-                let _ = PostMessageW(Some(self.hwnd), BOOKMARK_MENU, WPARAM(0), LPARAM(0));
-            }
+            BOOKMARKS => self.toggle_bookmarks(),
             BOOKMARK_MANAGER | HISTORY | SETTINGS | SCRIPT_SETTINGS | GROUP_MANAGER
             | AD_SETTINGS | ICON_SETTINGS | PROXY_SETTINGS => {
                 let _ = PostMessageW(Some(self.hwnd), OPEN_PANEL, WPARAM(action), LPARAM(0));
@@ -1269,9 +1276,17 @@ impl App {
         self.restore_focus();
     }
 
+    fn sheet_open(&self) -> bool {
+        self.more_open
+            || self.bookmark_sheet.is_some()
+            || self.zoom_open
+            || self.opacity_preview.is_some()
+    }
+
     unsafe fn dismiss_chrome(&mut self) {
-        let open = self.more_open || self.zoom_open || self.opacity_preview.is_some();
+        let open = self.sheet_open();
         self.more_open = false;
+        self.bookmark_sheet = None;
         self.zoom_open = false;
         if self.opacity_preview.is_some() {
             self.commit_opacity_preview();
@@ -1316,6 +1331,7 @@ impl App {
         let _ = ShowWindow(self.hwnd, SW_HIDE);
         self.zoom_open = false;
         self.more_open = false;
+        self.bookmark_sheet = None;
         self.clear_link_status();
         self.cancel_opacity_preview();
     }
@@ -1371,6 +1387,7 @@ impl App {
         self.cancel_opacity_preview();
         self.zoom_open = false;
         self.more_open = false;
+        self.bookmark_sheet = None;
         self.apply_opacity();
         self.layout();
         self.sync_topmost();
@@ -1571,12 +1588,9 @@ unsafe fn shortcut(key: u32) -> Option<usize> {
         (false, false, false, 0x1b)
             if APP.with(|state| {
                 state.try_borrow().ok().is_some_and(|state| {
-                    state.as_ref().is_some_and(|app| {
-                        app.find.open
-                            && !app.more_open
-                            && !app.zoom_open
-                            && app.opacity_preview.is_none()
-                    })
+                    state
+                        .as_ref()
+                        .is_some_and(|app| app.find.open && !app.sheet_open())
                 })
             }) =>
         {

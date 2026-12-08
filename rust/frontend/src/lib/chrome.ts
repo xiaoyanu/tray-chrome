@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core"
 import type { CSSProperties } from "react"
+import type { BookmarkEntry } from "./bookmarks"
 
 export type Rectangle = [number, number, number, number]
 export type Tab = { id: number; title: string; url: string }
@@ -23,7 +24,9 @@ export interface ChromeState {
   opacity: number
   zoom: string
   quick: string[]
-  sheetKind: "more" | "zoom" | "opacity"
+  bookmarks: BookmarkEntry[] | null
+  moreOpen: boolean
+  sheetKind: "more" | "bookmarks" | "zoom" | "opacity"
   sheet: Rectangle | null
   statusArea: Rectangle | null
   status: string

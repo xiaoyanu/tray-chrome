@@ -27,15 +27,17 @@ Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳
 - 使用同一数据目录的运行中实例会自动同步已保存的不透明度、显示 / 隐藏键、锁定键及老板键媒体设置。实例专用快捷键优先。全局组合键被占用时，实例保留当前绑定，等新组合键空出后重试。
 - 从「更多 → 收起窗口」回到托盘。点托盘图标显示或收起，从托盘右键菜单选「退出」结束进程。
 
-网页数据保存在 `%LOCALAPPDATA%\TrayChromeRustPrototype\WebView2`。通过托盘菜单退出时，浏览器将窗口位置、尺寸、极简模式、HTTP(S) 标签顺序和选中项保存到 `session.json`，下次启动时恢复。并行运行的普通实例中，最先取得会话文件锁的实例保存会话。用 `--url` 或 `--tab` 启动的临时实例也可以保存共享设置。共享不透明度随设置即时保存，旧会话的不透明度仍可在首次读取时恢复。最近关闭列表保留本次运行内最多 20 个网页标签。
+默认在 EXE 所在目录创建 `data` 文件夹。设置、会话、收藏夹、历史、脚本、App 组、自定义图标和日志都保存在这里，网页 Cookie、缓存等由 WebView2 保存在 `data\WebView2`。移动程序时可把 EXE 和 `data` 一起带走。命令行指定 `--data-directory <路径>` 时使用指定目录。
+
+通过托盘菜单退出时，浏览器将窗口位置、尺寸、极简模式、HTTP(S) 标签顺序和选中项保存到 `data\session.json`，下次启动时恢复。并行运行的普通实例中，最先取得会话文件锁的实例保存会话。用 `--url` 或 `--tab` 启动的临时实例也可以保存共享设置。共享不透明度随设置即时保存，旧会话的不透明度仍可在首次读取时恢复。最近关闭列表保留本次运行内最多 20 个网页标签。
 
 ## 书签、历史、脚本和 App 组
 
-- 「更多 → 收藏夹」和 `Ctrl+Shift+O` 都打开收藏菜单，可收藏当前页或进入独立的书签管理器。收藏菜单的顶层书签支持右键编辑、中键确认删除。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，也可用记事本打开配置文件并刷新列表。支持浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
+- 「更多 → 收藏夹」和 `Ctrl+Shift+O` 在主窗口打开收藏面板，可收藏当前页、浏览文件夹或打开书签管理器。书签支持右键编辑和删除，也可用中键确认删除。管理器支持文件夹树、搜索、增加、编辑、拖动和删除，也可用记事本打开配置文件并刷新列表。支持浏览器书签 HTML 导入与导出，以及 Chrome 格式 JSON 导入。
 - 「更多 → 历史记录」或 Ctrl+H 打开历史。所有同数据目录的 Rust 实例共享最近七天成功访问的 HTTP/HTTPS 页面。支持搜索、在当前标签打开和确认后清空。
 - 点「更多 → 设置」或按 Ctrl+Shift+, 打开设置，再选「脚本」。支持启用、停用、新建、编辑、Ctrl+S 保存、URL 预览确认安装、回收站删除及打开脚本目录。网页右键菜单提供「管理脚本」和脚本命令。常见匹配规则、运行时机和 GM 值、样式、资源等 API 已接入。脚本变更后刷新网页生效。原生跨域请求支持 GM_xmlhttpRequest 回调和 GM.xmlHttpRequest Promise。调用须声明对应的 @grant。设置 @connect 后，每次请求及重定向均按域名校验。默认附带目标站点的 WebView2 Cookie，anonymous: true 时不自动附带。匹配的 iframe 也可发起请求。请求使用 Windows 自带的 curl.exe。
 - 托盘右键有「App 组管理」和「加载 App 组」，设置里也能打开管理器。可以在「当前运行中」查看、显示、编辑和关闭实例，或把整组保存下来。管理器会记住上次选中的组。导入会创建独立副本，可以复制成新组、在资源管理器中定位所选文件，或将所选组另存到指定路径。支持 PNG/ICO 图标和桌面快捷方式。加载组时先验证条目并等待新实例进入托盘。失败时只清理本次启动的子实例并恢复当前实例的快捷键。
-- Rust 默认把书签、历史、脚本和 App 组保存在 `%LOCALAPPDATA%\TrayChromeRustPrototype`。也可以用 `--data-directory <路径>` 启动指定的数据目录。
+- 从旧 Rust 版升级时，先从托盘退出所有实例。首次运行新版前，可把 `%LOCALAPPDATA%\TrayChromeRustPrototype` 整个复制到 EXE 旁并命名为 `data`，即可继续用原来的设置、收藏夹和网页数据。
 
 命令行支持 --url、可重复的 --tab、--hidden、--size WIDTHxHEIGHT、--position X,Y、--clean 和 --unclean。尺寸和位置以物理像素计。
 
@@ -46,7 +48,7 @@ Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳
 ~~~powershell
 $exe = (Resolve-Path '.\traychrome-rust.exe').Path
 $legacy = 'C:\AAA\Traychrome'
-$destination = Join-Path $env:LOCALAPPDATA 'TrayChromeRust-Imported'
+$destination = Join-Path (Split-Path -Parent $exe) 'data'
 $arguments = '--import-csharp "{0}" --data-directory "{1}"' -f $legacy, $destination
 $import = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
 if ($import.ExitCode -eq 0) { & $exe --data-directory $destination --open }
@@ -70,7 +72,7 @@ cargo +stable-x86_64-pc-windows-msvc build --release --locked
 
 ## 复测
 
-启动和运行错误记录在 `%LOCALAPPDATA%\TrayChromeRustPrototype\logs`。
+启动和运行错误记录在 `data\logs`。
 
 桌面验收使用 Python 3.11+、Node.js 24 和启用 desktop-test 的构建。脚本会在解锁的 Windows 桌面发出鼠标和键盘输入，并通过测试端口读取工具栏状态。性能脚本只需要 Python 3.11+。
 

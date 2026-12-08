@@ -81,6 +81,7 @@ impl Chrome {
     pub unsafe fn create_view(
         window: tauri::Window,
         env: &ICoreWebView2Environment,
+        profile: PathBuf,
     ) -> Result<View> {
         let hwnd = window.hwnd().map_err(error)?;
         let mut client = RECT::default();
@@ -90,6 +91,7 @@ impl Chrome {
         let label = format!("{LABEL}-{generation}");
         let builder = WebviewBuilder::new(label, WebviewUrl::App("index.html".into()))
             .with_environment(env.clone())
+            .data_directory(profile)
             .incognito(true)
             .focused(false)
             .browser_accelerator_keys(false)
@@ -359,8 +361,9 @@ pub(super) enum Request {
         forward: bool,
         point: [i32; 2],
     },
-    BookmarkMenu {
-        point: [i32; 2],
+    BookmarkItem {
+        id: String,
+        operation: library::BookmarkOperation,
     },
     ProxyMenu {
         point: [i32; 2],
@@ -434,11 +437,7 @@ pub(super) unsafe fn dispatch(hwnd: HWND) {
                     align,
                 );
             }
-            Request::BookmarkMenu { point } => {
-                let (point, align) = menu_anchor(hwnd, point);
-                mutate(|app| app.dismiss_chrome());
-                library::bookmark_menu_at(hwnd, Some((point, align)));
-            }
+            Request::BookmarkItem { id, operation } => library::bookmark_item(hwnd, &id, operation),
             Request::ProxyMenu { point } => {
                 let (point, align) = menu_anchor(hwnd, point);
                 mutate(|app| app.dismiss_chrome());
@@ -498,6 +497,8 @@ impl App {
                     "refresh" => RELOAD,
                     "new" => NEW,
                     "address" => ADDRESS,
+                    "bookmarks" => BOOKMARKS,
+                    "add_bookmark" => ADD_BOOKMARK,
                     "bookmark_manager" => BOOKMARK_MANAGER,
                     "history" => HISTORY,
                     "pin" => PIN,
@@ -528,7 +529,9 @@ impl App {
                     }
                     _ => return,
                 };
-                if self.more_open && action != MORE {
+                if (self.more_open || self.bookmark_sheet.is_some())
+                    && !matches!(action, MORE | BOOKMARKS)
+                {
                     self.dismiss_chrome();
                 }
                 self.action(action);
@@ -553,8 +556,12 @@ impl App {
             Request::CloseTab { id } => self.close_web_tab(id),
             Request::Reorder { id, target } => self.reorder_tab(id, target),
             Request::Dismiss => {
-                self.dismiss_chrome();
-                self.restore_focus();
+                if self.bookmark_sheet.is_some() {
+                    self.close_bookmarks();
+                } else {
+                    self.dismiss_chrome();
+                    self.restore_focus();
+                }
             }
             Request::ResizeGrip => {
                 let _ = ReleaseCapture();

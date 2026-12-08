@@ -1,4 +1,4 @@
-"""Exercise native history and bookmark menus and settings shared by running instances."""
+"""Exercise browser controls, tray menus and settings shared by running instances."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -470,11 +470,10 @@ def check(exe, only):
                 wait_for(lambda: not find_owned(proc.pid, "书签管理器"), "bookmark manager closed")
                 activate(hwnd)
                 send_message(hwnd, ACTION, 24, 0)
-                menu = wait_for(lambda: active_menu(proc.pid), "toolbar bookmarks menu", 4)
-                right_click(highlight_item(menu, labels(menu[1]).index("First bookmark")))
-                edit = wait_for(lambda: (m := active_menu(proc.pid)) and labels(m[1]) == ["编辑"] and m,
-                                "bookmark right-click Edit", 4)
-                click(highlight_item(edit, 0))
+                first_bookmark = f'#bookmarks-panel [title="{base}/first"]'
+                right_click(ui.point(first_bookmark))
+                wait_for(lambda: ui.shown("#bookmarks-panel [role=menuitem]"), "themed bookmark context menu")
+                click_label(ui.target, "编辑书签")
                 bookmarks = wait_for(lambda: panel(port, "bookmarks"), "quick edit opens a fresh manager")
                 wait_for(lambda: eval_js(bookmarks, "document.querySelector('[role=dialog]')?.checkVisibility()"), "editor prefilled")
                 fill_control(bookmarks, "#bookmark-name", "Renamed bookmark")
@@ -486,8 +485,9 @@ def check(exe, only):
                 def confirm_delete(answer):
                     activate(hwnd)
                     send_message(hwnd, ACTION, 24, 0)
-                    menu = wait_for(lambda: active_menu(proc.pid), "reopen bookmarks menu")
-                    click(highlight_item(menu, labels(menu[1]).index("Renamed bookmark")), middle=True)
+                    wait_for(lambda: ui.eval(f"document.querySelector({json.dumps(first_bookmark)})?.textContent") == "Renamed bookmark",
+                             "reopen bookmarks with the new name")
+                    click(ui.point(first_bookmark), middle=True)
                     dialog = wait_for(lambda: find_owned(proc.pid, "删除收藏夹"), "middle-click deletion confirmation", 4)
                     dismiss_dialog(dialog, answer)
 
@@ -518,10 +518,9 @@ def check(exe, only):
                 wait_for(lambda: not active_menu(proc.pid), "dismiss tray bookmark context")
                 activate(hwnd)
                 send_message(hwnd, ACTION, 24, 0)
-                menu = wait_for(lambda: active_menu(proc.pid), "open bookmarks again")
-                highlight_item(menu, labels(menu[1]).index("Folder"))
-                folder_menu = wait_for(lambda: next((m for m in open_menus(proc.pid) if "Inside" in labels(m[1])), None), "toolbar folder submenu")
-                click(highlight_item(folder_menu, labels(folder_menu[1]).index("Inside")))
+                ui.click('#bookmarks-panel [title="Folder"]')
+                inside = f'#bookmarks-panel [title="{base}/inside"]'
+                ui.click(inside)
                 wait_for(lambda: page(port, "/inside") and not page(port, "/first"), "bookmark opens in the current tab")
                 navigate(port, "/inside", "/quick-bookmark", "Quick bookmark fixture")
                 send_message(hwnd, ACTION, 29, 0)
@@ -535,31 +534,24 @@ def check(exe, only):
                 assert sum(item.get("url") == base + "/quick-bookmark" for item in children) == 1
                 activate(hwnd)
                 send_message(hwnd, ACTION, 24, 0)
-                light = wait_for(lambda: active_menu(proc.pid), "light bookmark menu")
-                x, y = item_point(light, 0)
-                light_background = rgb((bounds(light[0])[0] + 8, y))
+                wait_for(lambda: ui.shown("#bookmarks-panel"), "light bookmark panel")
+                background = "getComputedStyle(document.querySelector('#sheet')).backgroundColor"
+                assert ui.eval(background) == "rgb(255, 255, 255)"
                 press(0x1B)
-                wait_for(lambda: not active_menu(proc.pid), "light menu closes")
+                wait_for(lambda: not ui.shown("#bookmarks-panel"), "light bookmark panel closes")
                 send_message(hwnd, ACTION, 40, 0)  # Dark theme
                 send_message(hwnd, ACTION, 24, 0)
-                dark = wait_for(lambda: active_menu(proc.pid), "dark bookmark menu")
-                x, y = item_point(dark, 0)
-                dark_background = rgb((bounds(dark[0])[0] + 8, y))
-                assert max(dark_background) < 105 and min(light_background) > 150, (light_background, dark_background)
-                highlight_item(dark, labels(dark[1]).index("Folder"))
-                dark_folder = wait_for(lambda: next((m for m in open_menus(proc.pid) if "Inside" in labels(m[1])), None),
-                                       "nested dark menu")
+                wait_for(lambda: ui.shown("#bookmarks-panel"), "dark bookmark panel")
+                assert ui.eval(background) == "rgb(34, 41, 54)"
+                ui.click('#bookmarks-panel [title="Folder"]')
                 previous_loads = len(fixture.events.get("/signal/loaded/inside", []))
-                right_click(highlight_item(dark_folder, 0))
-                click(highlight_item(dark_folder, 0))
+                ui.click(inside)
                 wait_for(lambda: fixture.seen("loaded", "inside", previous_loads + 1), "mouse opens a nested dark bookmark")
                 activate(hwnd)
                 ui.more("bookmarks")
-                dark = wait_for(lambda: active_menu(proc.pid), "dark menu reopens for keyboard selection")
-                for index, label in enumerate(labels(dark[1])):
-                    if label:
-                        press(0x28)  # Down skips the separator.
-                        wait_for(lambda: item_highlighted(dark, index), f"keyboard selects {label}", 4)
+                quick_bookmark = f'#bookmarks-panel [title="{base}/quick-bookmark"]'
+                wait_for(lambda: ui.shown(quick_bookmark), "bookmark panel reopens for keyboard selection")
+                ui.eval(f"document.querySelector({json.dumps(quick_bookmark)}).focus()")
                 press(0x0D)
                 wait_for(lambda: page(port, "/quick-bookmark"), "keyboard opens a dark bookmark")
                 send_message(hwnd, ACTION, 40, 0)
