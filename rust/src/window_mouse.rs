@@ -1,6 +1,8 @@
 use super::*;
 use std::{cell::Cell, time::Instant};
 
+pub(super) mod passthrough;
+
 pub(super) const BEGIN: u32 = WM_APP + 20;
 
 thread_local! {
@@ -41,6 +43,7 @@ impl App {
     pub(super) unsafe fn sync_mouse_hook(&mut self) {
         if self.visible && !self.locked {
             if self.mouse.hook.is_none() {
+                passthrough::Target::Browser.seed_buttons();
                 self.mouse.hook =
                     SetWindowsHookExW(WH_MOUSE_LL, Some(window_mouse), Some(self.instance), 0).ok();
             }
@@ -108,11 +111,12 @@ pub(super) fn moving() -> bool {
 }
 
 unsafe extern "system" fn window_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    if code < 0 {
+    if code != HC_ACTION as i32 {
         return CallNextHookEx(None, code, message, data);
     }
 
     let event = message.0 as u32;
+    passthrough::mouse_input(passthrough::Target::Browser, event, data);
     let button_down = matches!(event, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN);
     if button_down {
         EXTERNAL_CLICK.with(|click| click.set(None));

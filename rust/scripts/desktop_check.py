@@ -39,6 +39,7 @@ class_name = signature(USER, "GetClassNameW", C.c_int, W.HWND, W.LPWSTR, C.c_int
 visible = signature(USER, "IsWindowVisible", W.BOOL, W.HWND)
 foreground = signature(USER, "SetForegroundWindow", W.BOOL, W.HWND)
 get_cursor = signature(USER, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
+get_metrics = signature(USER, "GetSystemMetrics", C.c_int, C.c_int)
 set_cursor = signature(USER, "SetCursorPos", W.BOOL, C.c_int, C.c_int)
 get_dc = signature(USER, "GetDC", W.HDC, W.HWND)
 release_dc = signature(USER, "ReleaseDC", C.c_int, W.HWND, W.HDC)
@@ -156,8 +157,17 @@ def check_fade(samples, showing):
                for (page, _), (next_page, _) in zip(samples, samples[1:])), samples
 
 
+def move_pointer(point):
+    # Send a move through WH_MOUSE_LL before injecting any button input.
+    left, top = get_metrics(76), get_metrics(77)  # Virtual screen origin.
+    width, height = get_metrics(78), get_metrics(79)
+    x = ((point[0] - left) * 65536 + width - 1) // width
+    y = ((point[1] - top) * 65536 + height - 1) // height
+    mouse_event(0xC001, x, y, 0, 0)  # Move, absolute coordinates, virtual screen.
+
+
 def click(point, middle=False):
-    set_cursor(*point)
+    move_pointer(point)
     down, up = (0x20, 0x40) if middle else (2, 4)
     mouse_event(down, 0, 0, 0, 0)
     time.sleep(0.04)
@@ -165,11 +175,11 @@ def click(point, middle=False):
 
 
 def drag(origin, target):
-    set_cursor(*origin)
+    move_pointer(origin)
     mouse_event(2, 0, 0, 0, 0)
     time.sleep(0.1)
     for step in range(1, 11):
-        set_cursor(*(a + (b - a) * step // 10 for a, b in zip(origin, target)))
+        move_pointer(tuple(a + (b - a) * step // 10 for a, b in zip(origin, target)))
         time.sleep(0.035)
     mouse_event(4, 0, 0, 0, 0)
 
@@ -436,7 +446,7 @@ def smoke(exe, root):
             wait_for(lambda: motions and motions[-1][0] >= point[0] + 25,
                      "left drag crosses the locked webpage", pump=backdrop.update)
             assert len(received) == click_count + 1
-            set_cursor(*toolbar_point)
+            move_pointer(toolbar_point)
             mouse_event(0x08, 0, 0, 0, 0)
             mouse_event(0x10, 0, 0, 0, 0)
             wait_for(lambda: right_clicks == [toolbar_point],

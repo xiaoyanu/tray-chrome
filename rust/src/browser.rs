@@ -669,6 +669,7 @@ impl App {
         self.preferences = updated;
         if corners_changed {
             corners::set_radius(self.preferences.corner_radius());
+            window_mouse::passthrough::refresh_radius();
             manager::refresh_corners(&self.preferences);
             tray_menu::refresh_corners();
         }

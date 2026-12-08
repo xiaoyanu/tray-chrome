@@ -17,7 +17,7 @@ use windows::core::Interface;
 pub(super) const REQUEST: u32 = WM_APP + 42;
 const FILE_DIALOG: u32 = WM_APP + 41;
 const CLASS: &str = "TrayChromeRustManager";
-const SHADOW_GUTTER: f64 = 40.0;
+const SHADOW_GUTTER: i32 = 40;
 const TITLE_HEIGHT: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -240,7 +240,7 @@ fn create(
         "panel":panel.page(), "dark":dark, "tab":settings_tab.id(), "title":panel.title(),
         "radius":corners::radius(), "gutter":SHADOW_GUTTER, "titleHeight":TITLE_HEIGHT
     });
-    let extra_width = SHADOW_GUTTER * 2.0;
+    let extra_width = f64::from(SHADOW_GUTTER) * 2.0;
     let extra_height = extra_width + TITLE_HEIGHT;
     let view = WebviewWindowBuilder::new(handle, label, WebviewUrl::App("manager.html".into()))
         .title(panel.title())
@@ -271,6 +271,10 @@ fn create(
     let hwnd = view.hwnd().map_err(chrome::error)?;
     if !unsafe { SetWindowSubclass(hwnd, Some(file_dialog_proc), 1, 0) }.as_bool() {
         let error = Error::from_thread();
+        let _ = view.destroy();
+        return Err(error);
+    }
+    if let Err(error) = unsafe { window_mouse::passthrough::attach_manager(hwnd, SHADOW_GUTTER) } {
         let _ = view.destroy();
         return Err(error);
     }

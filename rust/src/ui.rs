@@ -250,13 +250,16 @@ unsafe extern "system" fn page_host_proc(
 }
 
 pub(super) unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    if IsZoomed(hwnd).as_bool() {
+        return LRESULT(HTCLIENT as isize);
+    }
     let Ok(area) = content_bounds(hwnd) else {
         return LRESULT(HTCLIENT as isize);
     };
     let x = lparam.0 as i16 as i32;
     let y = (lparam.0 >> 16) as i16 as i32;
     if x < area.left || x >= area.right || y < area.top || y >= area.bottom {
-        return LRESULT(HTTRANSPARENT as isize);
+        return LRESULT(HTCLIENT as isize);
     }
     let edge = physical(EDGE, GetDpiForWindow(hwnd).max(96) as i32);
     let clean = APP.with(|cell| {

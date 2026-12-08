@@ -606,6 +606,7 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
     );
     instances::register(hwnd, &data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     SetLayeredWindowAttributes(hwnd, COLORREF(0), window_alpha(opacity), LWA_ALPHA)?;
+    window_mouse::passthrough::attach_browser(hwnd)?;
     let mut tray = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -1385,14 +1386,7 @@ impl App {
             let _ = EndMenu();
             let _ = ReleaseCapture();
         }
-        let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-        let mask = WS_EX_TRANSPARENT.0 as isize;
-        let next = if self.locked {
-            style | mask
-        } else {
-            style & !mask
-        };
-        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+        window_mouse::passthrough::set_browser_locked(self.locked);
         self.cancel_opacity_preview();
         self.zoom_open = false;
         self.more_open = false;
