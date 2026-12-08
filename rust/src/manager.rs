@@ -17,7 +17,7 @@ use windows::core::Interface;
 pub(super) const REQUEST: u32 = WM_APP + 42;
 const FILE_DIALOG: u32 = WM_APP + 41;
 const CLASS: &str = "TrayChromeRustManager";
-const SHADOW_GUTTER: f64 = 16.0;
+const SHADOW_GUTTER: f64 = 40.0;
 const TITLE_HEIGHT: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

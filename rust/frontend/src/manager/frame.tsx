@@ -39,7 +39,7 @@ export function ManagerFrame({ title, children }: { title: string; children: Rea
         <button type="button" className="caption-button caption-close" aria-label="关闭窗口" title="关闭窗口"
           onClick={() => handle(host.close())}><X aria-hidden="true" /></button>
       </header>
-      <div className="min-h-0 min-w-0">{children}</div>
+      <div className="manager-body min-h-0 min-w-0">{children}</div>
       {!maximized && <WindowResizeEdges />}
     </div>
   )

@@ -149,8 +149,8 @@ export function Settings({ initial }: { initial: SettingsTab }) {
   const draft = snapshot?.draft
   const page = pages[tab]
   return (
-    <div className="grid h-full min-w-0 grid-rows-[auto_minmax(0,1fr)_auto] min-[600px]:grid-cols-[158px_minmax(0,1fr)] min-[600px]:grid-rows-[minmax(0,1fr)_auto]">
-      <aside className="border-b bg-chrome px-3 py-2.5 min-[600px]:row-span-2 min-[600px]:overflow-y-auto min-[600px]:border-r min-[600px]:border-b-0 min-[600px]:py-4">
+    <div className="manager-settings grid h-full min-w-0 grid-rows-[auto_minmax(0,1fr)_auto] min-[600px]:grid-rows-[minmax(0,1fr)_auto]">
+      <aside className="border-b bg-chrome py-2.5 min-[600px]:row-span-2 min-[600px]:overflow-y-auto min-[600px]:border-r min-[600px]:border-b-0 min-[600px]:pt-4">
         <nav id="nav" aria-label="设置栏目" className="hidden min-[600px]:grid">
           <div className="mb-1.5 px-2.5 text-[11px] font-medium text-muted-foreground">偏好设置</div>
           {preferences.map(pageLink)}
@@ -176,32 +176,34 @@ export function Settings({ initial }: { initial: SettingsTab }) {
           </Select>
         </div>
       </aside>
-      <main ref={main} className="min-w-0 overflow-y-auto [scrollbar-width:thin]">
-        <div className="mx-auto grid min-w-0 max-w-3xl gap-4 px-3.5 py-4 min-[600px]:px-6 min-[600px]:py-5">
-          <PanelHeading title={page.label} icon={page.icon} />
-          <div hidden={tab !== "scripts"}><Scripts /></div>
-          <AboutSettings active={tab === "about"} />
-          {draft && tab !== "scripts" && tab !== "about" && <form id={tab === "ads" ? "ad-settings" : tab + "-settings"}
-            className="grid min-w-0 gap-3"
-            inert={busy} onSubmit={event => {
-              event.preventDefault()
-              run(() => save())
-            }}>
-            {tab === "window" && <WindowSettings draft={draft.window} edit={edit} />}
-            {tab === "appearance" && <AppearanceSettings draft={draft.appearance} edit={edit} pickIcon={pickIcon} run={run} />}
-            {tab === "browser" && <BrowserSettings draft={draft.browser} edit={edit} feedback={proxyFeedback}
-              restart={() => run(async () => {
-                if (!await save()) return
-                try { await request("proxy_restart") }
-                catch (error) { setProxyFeedback({ text: message(error), error: true }) }
-              })} />}
-            {tab === "ads" && <AdsSettings draft={draft.ads} edit={edit} run={run} />}
-            {tab === "hotkeys" && <HotkeysSettings draft={draft.hotkeys} edit={edit} />}
-            <button type="submit" className="sr-only" tabIndex={-1}>应用设置</button>
-          </form>}
-        </div>
-      </main>
-      <footer id="settings-actions" className="flex min-w-0 flex-wrap items-center justify-end gap-2 border-t bg-card px-3.5 py-2.5 min-[600px]:px-5">
+      <div className="manager-settings-content min-h-0 min-w-0">
+        <main ref={main} className="h-full overflow-y-auto [scrollbar-width:thin]">
+          <div className="mx-auto grid min-w-0 max-w-3xl gap-4 px-3.5 py-4 min-[600px]:px-6 min-[600px]:py-5">
+            <PanelHeading title={page.label} icon={page.icon} />
+            <div hidden={tab !== "scripts"}><Scripts /></div>
+            <AboutSettings active={tab === "about"} />
+            {draft && tab !== "scripts" && tab !== "about" && <form id={tab === "ads" ? "ad-settings" : tab + "-settings"}
+              className="grid min-w-0 gap-3"
+              inert={busy} onSubmit={event => {
+                event.preventDefault()
+                run(() => save())
+              }}>
+              {tab === "window" && <WindowSettings draft={draft.window} edit={edit} />}
+              {tab === "appearance" && <AppearanceSettings draft={draft.appearance} edit={edit} pickIcon={pickIcon} run={run} />}
+              {tab === "browser" && <BrowserSettings draft={draft.browser} edit={edit} feedback={proxyFeedback}
+                restart={() => run(async () => {
+                  if (!await save()) return
+                  try { await request("proxy_restart") }
+                  catch (error) { setProxyFeedback({ text: message(error), error: true }) }
+                })} />}
+              {tab === "ads" && <AdsSettings draft={draft.ads} edit={edit} run={run} />}
+              {tab === "hotkeys" && <HotkeysSettings draft={draft.hotkeys} edit={edit} />}
+              <button type="submit" className="sr-only" tabIndex={-1}>应用设置</button>
+            </form>}
+          </div>
+        </main>
+      </div>
+      <footer id="settings-actions" className="flex min-w-0 flex-wrap items-center justify-end gap-2 border-t bg-card">
         <div className="w-full min-[600px]:mr-auto min-[600px]:w-auto min-[600px]:flex-1 empty:hidden">
           {feedback && <Status id="settings-status" feedback={feedback} />}
         </div>

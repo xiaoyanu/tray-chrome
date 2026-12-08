@@ -24,7 +24,10 @@ html::before {
 
 body {
   margin: 0;
-  /* Clip portaled menus and dialogs to the same window shape. */
+}
+
+/* Portals live outside the frame, so clip the body only while a portal is mounted. */
+body:has(> [data-radix-popper-content-wrapper], > [data-slot="dialog-overlay"], > [data-slot="dialog-content"]) {
   clip-path: inset(var(--frame-padding) round var(--frame-radius));
 }
 
@@ -35,17 +38,55 @@ body {
 #manager-frame {
   position: relative;
   display: grid;
-  grid-template-rows: var(--window-title-height) minmax(0, 1fr);
+  grid-template-rows: calc(var(--window-title-height) + var(--frame-content-padding)) minmax(0, 1fr);
   height: 100%;
   border: 1px solid var(--border);
   border-radius: var(--frame-radius);
   background: var(--background);
-  /* Keep title and footer controls inside the curve at large radii. */
-  padding: var(--frame-content-padding);
+  overflow: hidden;
 }
 
 :root[data-maximized] #manager-frame {
   border: 0;
+}
+
+#manager-frame > header {
+  padding: var(--frame-content-padding) var(--frame-content-padding) 0;
+}
+
+:root:not([data-panel="scripts"]) .manager-body {
+  padding: 0 var(--frame-content-padding) var(--frame-content-padding);
+}
+
+.manager-settings > aside {
+  padding-inline: calc(.75rem + var(--frame-content-padding));
+}
+
+.manager-settings-content {
+  padding-inline: var(--frame-content-padding);
+}
+
+#settings-actions {
+  padding: .625rem calc(.875rem + var(--frame-content-padding)) calc(.625rem + var(--frame-content-padding));
+}
+
+@media (min-width: 600px) {
+  .manager-settings {
+    grid-template-columns: calc(158px + var(--frame-content-padding)) minmax(0, 1fr);
+  }
+
+  .manager-settings > aside {
+    padding-inline-end: .75rem;
+    padding-block-end: calc(1rem + var(--frame-content-padding));
+  }
+
+  .manager-settings-content {
+    padding-inline-start: 0;
+  }
+
+  #settings-actions {
+    padding-inline: 1.25rem calc(1.25rem + var(--frame-content-padding));
+  }
 }
 
 .manager-editor {
