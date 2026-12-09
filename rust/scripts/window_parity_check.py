@@ -366,10 +366,6 @@ def check_tray_and_more(pid, hwnd, port, base):
     settings = wait_for(lambda: find_owned(pid, "设置"), "selection after ignored dismissal opens Settings")
     send_message(settings, 0x0010, 0, 0)
 
-    def close_native_menu():
-        press(0x1B)
-        wait_for(lambda: not active_menu(pid), "native menu closes")
-
     def check_tray_theme(target, name, dark):
         select = json.dumps(f'[role=menu][aria-label="{name}"]')
         expected = "rgb(34, 41, 54)" if dark else "rgb(255, 255, 255)"
@@ -393,8 +389,12 @@ def check_tray_and_more(pid, hwnd, port, base):
         wait_for(lambda: ui.shown("#menu"), "more menu")
         assert ui.eval("document.querySelector('[data-action=theme]').getAttribute('aria-pressed')") == str(dark).lower()
         ui.more("proxy")
-        check_menu_theme(wait_for(lambda: active_menu(pid), "proxy menu"), dark)
-        close_native_menu()
+        check_tray_theme(target, "代理", dark)
+        for label in ("启用代理", "代理设置", "重启实例（使代理生效）"):
+            tray_item_point(target, tray, "代理", label)
+        assert not active_menu(pid), "proxy opens in the HTML menu host"
+        press(0x1B)
+        wait_for(lambda: not visible(tray), "proxy menu closes")
 
     open_tray(pid, hwnd, ui)
     press(0x53)  # S, Settings mnemonic

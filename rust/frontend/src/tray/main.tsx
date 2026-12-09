@@ -30,7 +30,7 @@ type TrayCommand = {
 
 type TrayItem = { kind: "separator" } | { kind: "submenu"; label: string; items: TrayItem[] } | TrayCommand
 type MenuPoint = { x: number; y: number }
-type TrayState = MenuPoint & { generation: number; radius: number; dark: boolean; items: TrayItem[] }
+type TrayState = MenuPoint & { generation: number; radius: number; dark: boolean; above: boolean | null; items: TrayItem[] }
 type BookmarkMenu = MenuPoint & { id: number }
 type Operation = "open" | "edit" | "delete"
 type Selection = { type: "select"; id: number; operation: Operation }
@@ -115,10 +115,11 @@ function MenuItems({ items, select, showBookmark }: {
   })
 }
 
-function Popup({ point, name, generation, onDismiss, children, ...props }:
+function Popup({ point, name, side, generation, onDismiss, children, ...props }:
   Pick<ComponentProps<typeof DropdownMenuContent>, "children" | "onKeyDown"> & {
     point: MenuPoint
     name: string
+    side: "top" | "bottom"
     generation: number
     onDismiss: () => void
   }) {
@@ -137,7 +138,7 @@ function Popup({ point, name, generation, onDismiss, children, ...props }:
           top: `clamp(5px, ${point.y}px, 100vh - 5px)`,
         }} />
       <DropdownMenuContent className="tray-menu" aria-label={name} aria-labelledby={undefined} loop
-        align="start" collisionPadding={5} sticky="always" sideOffset={0}
+        side={side} align="start" collisionPadding={5} sticky="always" sideOffset={0}
         onPointerDownOutside={event => {
           if (event.detail.originalEvent.button === 2) {
             event.preventDefault()
@@ -183,7 +184,8 @@ function TrayMenu({ state }: { state: TrayState }) {
 
   return (
     <Popup key={bookmark ? "bookmark" : "tray"} generation={generation} point={bookmark ?? state}
-      name={bookmark ? "书签操作" : "托盘菜单"} onDismiss={dismiss}
+      name={bookmark ? "书签操作" : state.above === null ? "托盘菜单" : "代理"} onDismiss={dismiss}
+      side={!bookmark && state.above ? "top" : "bottom"}
       onKeyDown={bookmark ? undefined : onMnemonic}>
       {bookmark
         ? (["edit", "delete"] as const).map(operation => (

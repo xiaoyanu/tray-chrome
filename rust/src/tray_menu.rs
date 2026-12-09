@@ -90,6 +90,11 @@ impl Item {
     }
 }
 
+pub(super) struct Anchor {
+    pub point: POINT,
+    pub above: bool,
+}
+
 struct Host {
     window: WebviewWindow,
     hwnd: HWND,
@@ -100,6 +105,7 @@ struct Session {
     items: Vec<Item>,
     select: Box<dyn FnOnce(usize, library::BookmarkOperation)>,
     anchor: POINT,
+    above: Option<bool>,
     work: RECT,
     scale: f64,
     dark: bool,
@@ -135,6 +141,7 @@ thread_local! {
 
 pub(super) unsafe fn open(
     owner: HWND,
+    anchor: Option<Anchor>,
     items: Vec<Item>,
     select: impl FnOnce(usize, library::BookmarkOperation) + 'static,
 ) {
@@ -150,10 +157,15 @@ pub(super) unsafe fn open(
     }) else {
         return;
     };
-    let mut anchor = POINT::default();
-    if GetCursorPos(&mut anchor).is_err() {
-        return;
-    }
+    let (anchor, above) = if let Some(anchor) = anchor {
+        (anchor.point, Some(anchor.above))
+    } else {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return;
+        }
+        (cursor, None)
+    };
     let (work, dpi) = startup_screen(Some((anchor.x, anchor.y)));
     if work.right <= work.left || work.bottom <= work.top {
         return;
@@ -165,6 +177,7 @@ pub(super) unsafe fn open(
         items,
         select: Box::new(select),
         anchor,
+        above,
         work,
         scale: f64::from(dpi) / 96.0,
         dark,
@@ -182,7 +195,9 @@ pub(super) unsafe fn prepare(owner: HWND) {
     }
     let Some((app, environment, profile)) = APP.with(|state| {
         let state = state.borrow();
-        let app = state.as_ref().filter(|app| app.proxy_restart.is_none())?;
+        // Restart takes the old environment. finish_begin retries pending menus once
+        // the new environment is installed.
+        let app = state.as_ref()?;
         Some((
             app.chrome.window.app_handle().clone(),
             app.environment.clone()?,
@@ -352,6 +367,7 @@ unsafe fn present() {
             generation,
             items,
             anchor,
+            above,
             work,
             scale,
             dark,
@@ -361,6 +377,7 @@ unsafe fn present() {
             *work,
             json!({
                 "generation":generation, "items":items, "radius":corners::radius(), "dark":dark,
+                "above":above,
                 "x":f64::from(anchor.x - work.left) / scale,
                 "y":f64::from(anchor.y - work.top) / scale,
             }),

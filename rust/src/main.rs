@@ -1123,30 +1123,27 @@ unsafe extern "system" fn window_proc(
     LRESULT(0)
 }
 
-unsafe fn proxy_menu(hwnd: HWND, point: POINT, align: TRACK_POPUP_MENU_FLAGS) {
+unsafe fn proxy_menu(hwnd: HWND, point: POINT, above: bool) {
     let enabled = APP.with(|state| {
         state
             .borrow()
             .as_ref()
             .is_some_and(|app| app.preferences.proxy.enabled)
     });
-    let Ok(menu) = CreatePopupMenu() else { return };
-    append_proxy_menu(menu, enabled);
-    let selection = library::pick_themed(hwnd, menu, point, align);
-    if selection != 0 {
-        mutate(|app| app.action(selection));
-    }
-}
-
-unsafe fn append_proxy_menu(menu: HMENU, enabled: bool) {
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED },
-        PROXY_TOGGLE,
-        w!("启用代理"),
+    use tray_menu::Item;
+    let items = vec![
+        Item::command("启用代理", PROXY_TOGGLE).with_check(enabled),
+        Item::command("代理设置", PROXY_SETTINGS),
+        Item::command("重启实例（使代理生效）", PROXY_RESTART),
+    ];
+    tray_menu::open(
+        hwnd,
+        Some(tray_menu::Anchor { point, above }),
+        items,
+        |selection, _| {
+            mutate(|app| app.action(selection));
+        },
     );
-    let _ = AppendMenuW(menu, MF_STRING, PROXY_SETTINGS, w!("代理设置"));
-    let _ = AppendMenuW(menu, MF_STRING, PROXY_RESTART, w!("重启实例（使代理生效）"));
 }
 
 impl App {

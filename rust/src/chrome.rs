@@ -453,7 +453,7 @@ pub(super) unsafe fn dispatch(hwnd: HWND) {
             Request::ProxyMenu { point } => {
                 let (point, align) = menu_anchor(hwnd, point);
                 mutate(|app| app.dismiss_chrome());
-                proxy_menu(hwnd, point, align);
+                proxy_menu(hwnd, point, align == TPM_BOTTOMALIGN);
             }
             _ => mutate(|app| app.chrome_request(request)),
         }

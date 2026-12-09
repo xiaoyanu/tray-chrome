@@ -260,7 +260,7 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
         Item::Separator,
         Item::command("关闭实例", EXIT).with_mnemonic('Q'),
     ]);
-    tray_menu::open(hwnd, menu, move |command, operation| {
+    tray_menu::open(hwnd, None, menu, move |command, operation| {
         if let Some(id) = command
             .checked_sub(group_start)
             .and_then(|index| group_ids.get(index))
