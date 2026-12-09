@@ -129,15 +129,51 @@ struct Host {
     owner: HWND,
     window: WebviewWindow,
     hwnd: HWND,
-    mouse_hook: HHOOK,
+    layered: bool,
+    mouse_hook: Cell<Option<HHOOK>>,
+    escape_hotkey: Cell<bool>,
+}
+
+impl Host {
+    unsafe fn start_input(&self) {
+        if self.layered && self.mouse_hook.get().is_none() {
+            match install_mouse_hook() {
+                Ok(hook) => self.mouse_hook.set(Some(hook)),
+                Err(error) => diagnostics::write(format_args!(
+                    "Unable to install tray menu mouse hook: {error}"
+                )),
+            }
+        }
+        if !self.escape_hotkey.get() {
+            self.escape_hotkey.set(
+                RegisterHotKey(
+                    Some(self.owner),
+                    ESCAPE_HOTKEY,
+                    MOD_NOREPEAT,
+                    u32::from(VK_ESCAPE.0),
+                )
+                .is_ok(),
+            );
+        }
+    }
+
+    unsafe fn unregister_escape(&self) {
+        if self.escape_hotkey.replace(false) {
+            let _ = UnregisterHotKey(Some(self.owner), ESCAPE_HOTKEY);
+        }
+    }
+
+    unsafe fn stop_input(&self) {
+        if let Some(hook) = self.mouse_hook.take() {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        self.unregister_escape();
+    }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        unsafe {
-            let _ = UnhookWindowsHookEx(self.mouse_hook);
-            let _ = UnregisterHotKey(Some(self.owner), ESCAPE_HOTKEY);
-        }
+        unsafe { self.stop_input() };
     }
 }
 
@@ -324,18 +360,22 @@ pub(super) unsafe fn prepare(owner: HWND) {
                     "Unable to disable tray window transitions: {error}"
                 ));
             }
-            let mouse_hook = match install_mouse_hook(hwnd) {
-                Ok(hook) => hook,
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+            let layered = match SetLayeredWindowAttributes(hwnd, COLORREF(0), u8::MAX, LWA_ALPHA) {
+                Ok(()) => true,
                 Err(error) => {
-                    let _ = window.destroy();
-                    return Err(error);
+                    diagnostics::write(format_args!("Unable to make tray menu layered: {error}"));
+                    false
                 }
             };
             Ok(Host {
                 owner,
                 window,
                 hwnd,
-                mouse_hook,
+                layered,
+                mouse_hook: Cell::new(None),
+                escape_hotkey: Cell::new(false),
             })
         });
     CREATING.set(false);
@@ -373,17 +413,17 @@ pub(super) unsafe fn prepare(owner: HWND) {
                 let destroyed = HOST.with(|host| {
                     let mut host = host.borrow_mut();
                     if host.as_ref().is_some_and(|host| host.hwnd == window) {
-                        host.take();
-                        true
+                        host.take()
                     } else {
-                        false
+                        None
                     }
                 });
-                if destroyed {
+                if let Some(host) = destroyed {
+                    HIT_REGION.take();
+                    drop(host);
                     HOST_GENERATION.set(host_generation.wrapping_add(1));
                     READY.set(false);
                     SESSION.take();
-                    HIT_REGION.take();
                     finish_close(HWND(owner as *mut _));
                 }
                 false
@@ -612,11 +652,9 @@ unsafe fn layout(generation: u32, rects: Vec<MenuRect>) {
     }) else {
         return;
     };
-    let Some((window, hwnd, owner)) = HOST.with(|host| {
-        host.borrow()
-            .as_ref()
-            .map(|h| (h.window.clone(), h.hwnd, h.owner))
-    }) else {
+    let Some((window, hwnd)) =
+        HOST.with_borrow(|host| host.as_ref().map(|h| (h.window.clone(), h.hwnd)))
+    else {
         return;
     };
     let region = CreateRectRgn(0, 0, 0, 0);
@@ -673,15 +711,27 @@ unsafe fn layout(generation: u32, rects: Vec<MenuRect>) {
         let _ = DeleteObject(region.into());
         return;
     }
-    HIT_REGION.set(Some(hit));
-    if !IsWindowVisible(hwnd).as_bool() {
-        // Escape stays available while the shadow is passing clicks through the WebView.
-        let _ = RegisterHotKey(
-            Some(owner),
-            ESCAPE_HOTKEY,
-            MOD_NOREPEAT,
-            u32::from(VK_ESCAPE.0),
-        );
+    let showing = !IsWindowVisible(hwnd).as_bool();
+    if showing {
+        set_click_through(hwnd, false);
+    }
+    let hooked = HOST.with_borrow(|host| {
+        host.as_ref().is_some_and(|host| {
+            if showing {
+                // Escape stays available while the shadow passes clicks through the WebView.
+                host.start_input();
+            }
+            host.mouse_hook.get().is_some()
+        })
+    });
+    if hooked {
+        HIT_REGION.set(Some(hit));
+        let mut point = POINT::default();
+        if GetPhysicalCursorPos(&mut point).is_ok() {
+            update_hit_test(|| point);
+        }
+    }
+    if showing {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = window.set_focus();
@@ -689,25 +739,18 @@ unsafe fn layout(generation: u32, rects: Vec<MenuRect>) {
         if let Err(error) = window.eval(format!("showTrayMenu({generation})")) {
             diagnostics::write(format_args!("Unable to show tray menu: {error}"));
             hide();
-            return;
         }
-    }
-    let mut point = POINT::default();
-    if GetPhysicalCursorPos(&mut point).is_ok() {
-        update_hit_test(point);
     }
 }
 
-unsafe fn install_mouse_hook(hwnd: HWND) -> Result<HHOOK> {
-    let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
-    SetLayeredWindowAttributes(hwnd, COLORREF(0), u8::MAX, LWA_ALPHA)?;
+unsafe fn install_mouse_hook() -> Result<HHOOK> {
     let module = HINSTANCE(GetModuleHandleW(None)?.0);
     SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_input), Some(module), 0)
 }
 
 unsafe extern "system" fn mouse_input(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
+        && data.0 != 0
         && matches!(
             msg.0 as u32,
             WM_MOUSEMOVE
@@ -719,19 +762,23 @@ unsafe extern "system" fn mouse_input(code: i32, msg: WPARAM, data: LPARAM) -> L
                 | WM_XBUTTONDOWN
         )
     {
-        update_hit_test((*(data.0 as *const MSLLHOOKSTRUCT)).pt);
+        update_hit_test(|| (*(data.0 as *const MSLLHOOKSTRUCT)).pt);
     }
     CallNextHookEx(None, code, msg, data)
 }
 
-unsafe fn update_hit_test(point: POINT) {
-    let hit = HIT_REGION.with_borrow(|hit| {
-        let hit = hit.as_ref()?;
-        Some((
-            hit.hwnd,
-            PtInRegion(hit.region, point.x - hit.work.left, point.y - hit.work.top).as_bool(),
-        ))
-    });
+unsafe fn update_hit_test(point: impl FnOnce() -> POINT) {
+    let hit = HIT_REGION
+        .try_with(|hit| {
+            let hit = hit.try_borrow().ok()?;
+            let hit = hit.as_ref()?;
+            let point = point();
+            let x = point.x.saturating_sub(hit.work.left);
+            let y = point.y.saturating_sub(hit.work.top);
+            Some((hit.hwnd, PtInRegion(hit.region, x, y).as_bool()))
+        })
+        .ok()
+        .flatten();
     if let Some((hwnd, inside)) = hit {
         set_click_through(hwnd, !inside);
     }
@@ -749,14 +796,24 @@ unsafe fn set_click_through(hwnd: HWND, through: bool) {
 
 pub(super) unsafe fn escape(owner: HWND) {
     let foreground = GetForegroundWindow();
-    if HOST.with_borrow(|host| host.as_ref().is_some_and(|host| host.hwnd == foreground)) {
+    let close = HOST.with_borrow(|host| {
+        let Some(host) = host.as_ref() else {
+            return false;
+        };
+        if host.hwnd == foreground {
+            return true;
+        }
+        // This Escape is already consumed. Release the shortcut for the foreground app.
+        host.unregister_escape();
+        false
+    });
+    if close {
         begin_close(owner);
     }
 }
 
 unsafe fn begin_close(owner: HWND) -> Option<Session> {
     let session = SESSION.take()?;
-    let _ = UnregisterHotKey(Some(owner), ESCAPE_HOTKEY);
     if !session.animation {
         hide_window();
         return Some(session);
@@ -765,6 +822,7 @@ unsafe fn begin_close(owner: HWND) -> Option<Session> {
     let host = HOST.with_borrow(|host| host.as_ref().map(|h| (h.window.clone(), h.hwnd)));
     if let Some((window, hwnd)) = host.filter(|(_, hwnd)| IsWindowVisible(*hwnd).as_bool()) {
         set_click_through(hwnd, true);
+        stop_input();
         if SetTimer(Some(owner), CLOSE_TIMER, 250, None) != 0 {
             let generation = session.generation;
             CLOSING.set(Some((
@@ -801,8 +859,17 @@ unsafe fn finish_close(owner: HWND) {
     }
 }
 
-unsafe fn hide_window() {
+unsafe fn stop_input() {
     HIT_REGION.take();
+    HOST.with_borrow(|host| {
+        if let Some(host) = host {
+            host.stop_input();
+        }
+    });
+}
+
+unsafe fn hide_window() {
+    stop_input();
     if let Some((window, hwnd)) = HOST.with(|host| {
         host.borrow()
             .as_ref()
@@ -817,10 +884,9 @@ unsafe fn hide_window() {
 
 unsafe fn hide() {
     if SESSION.take().is_some() {
-        if let Some(owner) = HOST.with_borrow(|host| host.as_ref().map(|host| host.owner)) {
-            let _ = UnregisterHotKey(Some(owner), ESCAPE_HOTKEY);
-        }
         hide_window();
+    } else {
+        stop_input();
     }
 }
 
