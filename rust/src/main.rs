@@ -35,10 +35,12 @@ use serde_json::{json, Value};
 use state::{State, Store};
 use std::{cell::RefCell, os::windows::ffi::OsStrExt, rc::Rc};
 use std::{fs::File, path::PathBuf};
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2Environment,
+};
 use window_settings::{OpacityPreview, VisibilityFade};
 use windows::{
-    core::{w, Error, Result, HSTRING, PCWSTR},
+    core::{w, Error, Result, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
@@ -384,6 +386,31 @@ unsafe fn run() -> Result<()> {
         return std::env::current_exe()
             .and_then(|exe| groups::launch_file(&data_root, std::path::Path::new(&path), &exe))
             .map_err(|err| Error::new(E_FAIL, err.to_string()));
+    }
+    let mut version = PWSTR::null();
+    let runtime = GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version);
+    CoTaskMemFree(Some(version.0.cast()));
+    if let Err(error) = runtime {
+        if error.code() != ERROR_FILE_NOT_FOUND.to_hresult() {
+            return Err(error);
+        }
+        diagnostics::write(format_args!("未找到可用的 WebView2 运行时：{error}"));
+        if MessageBoxW(
+            None,
+            w!("未找到可用的 Microsoft Edge WebView2 运行时。\n\n点击“确定”打开微软官方下载页。安装后请重新启动 TrayChrome。"),
+            TITLE,
+            MB_OKCANCEL | MB_ICONWARNING,
+        ) == IDOK
+        {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+            let opened = window_settings::open_external(
+                HWND::default(),
+                "https://developer.microsoft.com/microsoft-edge/webview2/consumer/",
+            );
+            CoUninitialize();
+            opened?;
+        }
+        std::process::exit(1);
     }
     let preferences = preferences::Preferences::load(&data_root)
         .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
