@@ -23,6 +23,7 @@ if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE" }
 if ($LASTEXITCODE -ne 0) { throw "Vite build failed with exit code $LASTEXITCODE" }
 
 $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$previousLite = $env:TRAYCHROME_PACKAGE_LITE
 try {
     foreach ($currentEdition in $editions) {
         $name = $baseName
@@ -34,6 +35,7 @@ try {
             $crtFeature = '-crt-static'
         }
 
+        $env:TRAYCHROME_PACKAGE_LITE = if ($currentEdition -eq 'Lite') { '1' } else { $null }
         $env:CARGO_ENCODED_RUSTFLAGS = "-Ctarget-feature=$crtFeature"
         $buildArguments = @("+stable-$target", 'build', '--manifest-path', $manifest, '--locked',
             '--profile', $profile, '--target', $target, '--target-dir', $buildDirectory)
@@ -56,4 +58,5 @@ try {
 }
 finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
+    $env:TRAYCHROME_PACKAGE_LITE = $previousLite
 }
