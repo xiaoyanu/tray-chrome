@@ -457,6 +457,7 @@ pub(super) enum Request {
         point: [i32; 2],
     },
     Dismiss,
+    DismissOutside,
     ResizeGrip,
     AddressFocus {
         focused: bool,
@@ -663,6 +664,7 @@ impl App {
                     self.restore_focus();
                 }
             }
+            Request::DismissOutside => self.dismiss_chrome(),
             Request::ResizeGrip => {
                 let _ = ReleaseCapture();
                 let _ = PostMessageW(

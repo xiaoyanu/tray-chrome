@@ -748,7 +748,20 @@ def check(exe, only):
                     assert viewport() == before, f"{action} keeps the viewport from the top"
                     press(0x1B)
                     wait_for(lambda: not ui.shown(selector), f"{action} closes")
-                print("Quick controls: bottom and top placement, actual pointer hit testing, dismissal, and unchanged viewport", flush=True)
+                send_message(hwnd, ACTION, 5, 0)  # New tab
+                left, top, _, bottom = wait_for(lambda: ui.rect("#start-page"), "start page")
+                blank = (left + 25, (top + bottom) // 2)
+                for click_blank in (click, right_click, lambda point: click(point, middle=True)):
+                    ui.click("#more")
+                    wait_for(lambda: ui.shown("#menu"), "More on the start page")
+                    click_blank(blank)
+                    wait_for(lambda: not ui.shown("#sheet"), "start page blank click dismisses More")
+                ui.click("#more")
+                wait_for(lambda: ui.shown("#menu"), "More is open before clicking the address")
+                ui.click("#address")
+                wait_for(lambda: not ui.shown("#sheet"), "address click dismisses More")
+                assert ui.eval("document.activeElement?.id === 'address'"), "address retains focus"
+                print("Quick controls: bottom and top placement, pointer hit testing, outside dismissal, address focus, and unchanged viewport", flush=True)
 
             if only == "reopen":
                 send_message(hwnd, ACTION, 5, 0)

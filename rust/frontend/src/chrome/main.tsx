@@ -1,5 +1,5 @@
 import { ArrowUpRight, Bookmark, Compass, History } from "lucide-react"
-import { useState, type CSSProperties } from "react"
+import { useEffect, useState, type CSSProperties } from "react"
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import { Button } from "@/components/ui/button"
@@ -47,6 +47,21 @@ function StartPage({ area, radius }: { area: NonNullable<ChromeState["startArea"
 
 function BrowserChrome({ state }: { state: ChromeState }) {
   const [surface, setSurface] = useState<HTMLDivElement | null>(null)
+  const sheetOpen = state.sheet !== null && state.moreClosing === null
+
+  useEffect(() => {
+    if (!sheetOpen) return
+    function dismissOutside(event: PointerEvent) {
+      // More handles its own toggle on click.
+      if (event.target instanceof Element && !event.target.closest("#sheet, #more")) {
+        send("dismiss_outside")
+      }
+    }
+
+    document.addEventListener("pointerdown", dismissOutside, true)
+    return () => document.removeEventListener("pointerdown", dismissOutside, true)
+  }, [sheetOpen])
+
   const showTabs = !state.clean && state.tabs.length > 1
   const [left, top, width, height] = state.sheetRegion ?? [0, 0, 0, 0]
   const styles = {
