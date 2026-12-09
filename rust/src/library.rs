@@ -80,42 +80,6 @@ fn bookmark_entries(root: &Path) -> (Vec<Item>, Vec<MenuBookmark>) {
     (items, bookmarks)
 }
 
-pub(super) unsafe fn pick(
-    hwnd: HWND,
-    menu: HMENU,
-    point: POINT,
-    flags: TRACK_POPUP_MENU_FLAGS,
-) -> usize {
-    let selected = corners::menu(|| {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | flags,
-            point.x,
-            point.y,
-            Some(0),
-            hwnd,
-            None,
-        )
-    });
-    let _ = DestroyMenu(menu);
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-    selected.0.max(0) as usize
-}
-
-pub(super) unsafe fn pick_themed(
-    hwnd: HWND,
-    menu: HMENU,
-    point: POINT,
-    flags: TRACK_POPUP_MENU_FLAGS,
-) -> usize {
-    let theme = menu_theme::begin(menu, point);
-    let command = pick(hwnd, menu, point, flags);
-    if theme {
-        menu_theme::end();
-    }
-    command
-}
-
 unsafe fn delete_bookmark(hwnd: HWND, root: &Path, item: &MenuBookmark) {
     let Some(id) = &item.id else { return };
     let prompt = HSTRING::from(format!("确定要删除收藏夹 \"{}\" 吗？", item.name));
@@ -260,21 +224,27 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
         Item::Separator,
         Item::command("关闭实例", EXIT).with_mnemonic('Q'),
     ]);
-    tray_menu::open(hwnd, None, menu, move |command, operation| {
-        if let Some(id) = command
-            .checked_sub(group_start)
-            .and_then(|index| group_ids.get(index))
-        {
-            manager::launch_from_tray(hwnd, root, id.clone());
-        } else if let Some(item) = command
-            .checked_sub(DYNAMIC)
-            .and_then(|index| bookmarks.get(index))
-        {
-            apply_bookmark_operation(hwnd, &root, item, operation);
-        } else {
-            mutate(|app| app.action(command));
-        }
-    });
+    tray_menu::open(
+        hwnd,
+        tray_menu::Menu::Tray,
+        None,
+        menu,
+        move |command, operation| {
+            if let Some(id) = command
+                .checked_sub(group_start)
+                .and_then(|index| group_ids.get(index))
+            {
+                manager::launch_from_tray(hwnd, root, id.clone());
+            } else if let Some(item) = command
+                .checked_sub(DYNAMIC)
+                .and_then(|index| bookmarks.get(index))
+            {
+                apply_bookmark_operation(hwnd, &root, item, operation);
+            } else {
+                mutate(|app| app.action(command));
+            }
+        },
+    );
 }
 
 pub(super) unsafe fn begin_group_switch() -> bool {

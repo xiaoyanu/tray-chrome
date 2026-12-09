@@ -410,6 +410,7 @@ impl App {
             return;
         }
         self.startup_error(&error);
+        dismiss_tab_menus();
         self.tabs.remove(index).close();
         if !self.tabs.is_empty() {
             let selected = if self.active == index {
@@ -832,6 +833,9 @@ impl App {
     }
 
     pub(super) unsafe fn apply_tab_urls(&mut self, targets: Vec<String>) {
+        if targets.len() < self.tabs.len() {
+            dismiss_tab_menus();
+        }
         let order: Vec<_> = (self.active < self.tabs.len())
             .then_some(self.active)
             .into_iter()
@@ -867,6 +871,7 @@ impl App {
             self.hide(false);
             return;
         }
+        dismiss_tab_menus();
         let tab = self.tabs.remove(index);
         let url = tab.session_url();
         if tab.reopens.is_none()
@@ -902,6 +907,7 @@ impl App {
 
     unsafe fn switch_tab(&mut self, index: usize, focus_address: bool) {
         if self.active != index {
+            dismiss_tab_menus();
             self.clear_link_status();
             self.dismiss_chrome();
         }
@@ -1292,53 +1298,78 @@ unsafe fn menu_action(
     Ok(item)
 }
 
-pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize, anchor: POINT, align: TRACK_POPUP_MENU_FLAGS) {
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(menu, MF_STRING, 1, w!("刷新标签页"));
-    let _ = AppendMenuW(menu, MF_STRING, 2, w!("复制标签页"));
-    let _ = AppendMenuW(menu, MF_STRING, 3, w!("关闭标签页"));
-    let _ = AppendMenuW(menu, MF_STRING, 4, w!("关闭其他标签页"));
-    let _ = AppendMenuW(menu, MF_STRING, 5, w!("用新窗口打开"));
-    let _ = AppendMenuW(menu, MF_STRING, 6, w!("关闭右侧标签页"));
-    let action = library::pick_themed(hwnd, menu, anchor, TPM_RIGHTBUTTON | align);
-    mutate(|app| {
-        let Some(index) = app.tabs.iter().position(|tab| tab.id == id) else {
-            return;
-        };
-        match action {
-            1 => {
-                app.tabs[index].with_view(|view| {
-                    let _ = view.Reload();
-                });
-            }
-            2 => app.new_tab(app.tabs[index].session_url(), false),
-            3 => app.close_tab(index),
-            4 | 6 => {
-                let start = if action == 6 { index + 1 } else { 0 };
-                for other in (start..app.tabs.len()).rev() {
-                    if other != index {
-                        app.close_tab(other);
+pub(super) unsafe fn dismiss_tab_menus() {
+    navigation_history::invalidate();
+    tray_menu::dismiss_tab_menus();
+}
+
+pub(super) unsafe fn tab_menu(hwnd: HWND, id: usize, anchor: tray_menu::Anchor) {
+    if !APP.with_borrow(|state| {
+        state
+            .as_ref()
+            .is_some_and(|app| app.tabs.iter().any(|tab| tab.id == id))
+    }) {
+        return;
+    }
+    dismiss_tab_menus();
+    use tray_menu::Item;
+    let items = vec![
+        Item::command("刷新标签页", 1),
+        Item::command("复制标签页", 2),
+        Item::command("关闭标签页", 3),
+        Item::command("关闭其他标签页", 4),
+        Item::command("用新窗口打开", 5),
+        Item::command("关闭右侧标签页", 6),
+    ];
+    tray_menu::open(
+        hwnd,
+        tray_menu::Menu::Tab,
+        Some(anchor),
+        items,
+        move |action, _| {
+            mutate(|app| {
+                if !app.visible || app.locked {
+                    return;
+                }
+                let Some(index) = app.tabs.iter().position(|tab| tab.id == id) else {
+                    return;
+                };
+                match action {
+                    1 => {
+                        app.tabs[index].with_view(|view| {
+                            let _ = view.Reload();
+                        });
                     }
+                    2 => app.new_tab(app.tabs[index].session_url(), false),
+                    3 => app.close_tab(index),
+                    4 | 6 => {
+                        let start = if action == 6 { index + 1 } else { 0 };
+                        for other in (start..app.tabs.len()).rev() {
+                            if other != index {
+                                app.close_tab(other);
+                            }
+                        }
+                    }
+                    5 => {
+                        let result = app.instance_command().and_then(|mut command| {
+                            command.args([
+                                "--url",
+                                &app.tabs[index].session_url(),
+                                "--open",
+                                "--no-instance-hotkey",
+                            ]);
+                            app.window_arguments(&mut command);
+                            command.spawn()
+                        });
+                        if let Err(error) = result {
+                            show_error(hwnd, &Error::new(E_FAIL, error.to_string()));
+                        }
+                    }
+                    _ => {}
                 }
-            }
-            5 => {
-                let result = app.instance_command().and_then(|mut command| {
-                    command.args([
-                        "--url",
-                        &app.tabs[index].session_url(),
-                        "--open",
-                        "--no-instance-hotkey",
-                    ]);
-                    app.window_arguments(&mut command);
-                    command.spawn()
-                });
-                if let Err(error) = result {
-                    show_error(hwnd, &Error::new(E_FAIL, error.to_string()));
-                }
-            }
-            _ => {}
-        }
-    });
+            });
+        },
+    );
 }
 
 impl Tab {

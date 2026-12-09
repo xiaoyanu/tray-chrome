@@ -26,7 +26,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn label(&self) -> HSTRING {
+    fn label(&self) -> String {
         let title = if self.title.trim().is_empty() {
             &self.url
         } else {
@@ -41,28 +41,26 @@ impl Entry {
         if chars.next().is_some() {
             label.push('…');
         }
-        HSTRING::from(label.replace('&', "&&"))
+        label
     }
 }
 
 struct HistoryMenu {
     request_id: u64,
     tab: usize,
-    point: POINT,
-    align: TRACK_POPUP_MENU_FLAGS,
+    anchor: tray_menu::Anchor,
+    forward: bool,
     entries: Vec<Entry>,
 }
 
-pub(super) unsafe fn request(
-    hwnd: HWND,
-    direction: usize,
-    point: POINT,
-    align: TRACK_POPUP_MENU_FLAGS,
-) {
-    let request_id = REQUEST_ID.with(|value| {
-        value.set(value.get().wrapping_add(1));
-        value.get()
-    });
+pub(super) fn invalidate() {
+    REQUEST_ID.set(REQUEST_ID.get().wrapping_add(1));
+    MENU.take();
+}
+
+pub(super) unsafe fn request(hwnd: HWND, forward: bool, anchor: tray_menu::Anchor) {
+    browser::dismiss_tab_menus();
+    let request_id = REQUEST_ID.get();
     let Some((tab, view)) = APP.with(|state| {
         let state = state.try_borrow().ok()?;
         let app = state.as_ref().filter(|app| app.visible && !app.locked)?;
@@ -86,7 +84,7 @@ pub(super) unsafe fn request(
             if current_index >= entries.len() {
                 return Ok(());
             }
-            if direction == BACK {
+            if !forward {
                 entries.truncate(current_index);
                 entries.reverse();
             } else {
@@ -98,8 +96,8 @@ pub(super) unsafe fn request(
                     *pending.borrow_mut() = Some(HistoryMenu {
                         request_id,
                         tab,
-                        point,
-                        align,
+                        anchor,
+                        forward,
                         entries,
                     })
                 });
@@ -114,14 +112,14 @@ pub(super) unsafe fn show(hwnd: HWND) {
     let Some(HistoryMenu {
         request_id,
         tab,
-        point,
-        align,
+        anchor,
+        forward,
         entries,
     }) = MENU.with(|pending| pending.borrow_mut().take())
     else {
         return;
     };
-    let still_active = |app: &App| {
+    let still_active = move |app: &App| {
         REQUEST_ID.with(Cell::get) == request_id
             && app.visible
             && !app.locked
@@ -135,25 +133,37 @@ pub(super) unsafe fn show(hwnd: HWND) {
     }) {
         return;
     }
-    let Ok(menu) = CreatePopupMenu() else { return };
-    for (index, entry) in entries.iter().enumerate() {
-        let _ = AppendMenuW(menu, MF_STRING, index + 1, &entry.label());
-    }
-    let command = library::pick(hwnd, menu, point, align);
-    let Some(entry) = command.checked_sub(1).and_then(|index| entries.get(index)) else {
-        return;
-    };
-    mutate(|app| {
-        let Some(tab) = app.tabs.get(app.active).filter(|_| still_active(app)) else {
-            return;
-        };
-        let args = HSTRING::from(json!({"entryId": entry.id}).to_string());
-        tab.with_view(move |view| {
-            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
-            let _ =
-                view.CallDevToolsProtocolMethod(w!("Page.navigateToHistoryEntry"), &args, &done);
-        });
-        app.address_focus = false;
-        app.restore_focus();
-    });
+    let items = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| tray_menu::Item::command(entry.label(), index + 1))
+        .collect();
+    tray_menu::open(
+        hwnd,
+        tray_menu::Menu::History { forward },
+        Some(anchor),
+        items,
+        move |command, _| {
+            let Some(entry) = command.checked_sub(1).and_then(|index| entries.get(index)) else {
+                return;
+            };
+            mutate(|app| {
+                let Some(tab) = app.tabs.get(app.active).filter(|_| still_active(app)) else {
+                    return;
+                };
+                let args = HSTRING::from(json!({"entryId": entry.id}).to_string());
+                tab.with_view(move |view| {
+                    let done =
+                        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = view.CallDevToolsProtocolMethod(
+                        w!("Page.navigateToHistoryEntry"),
+                        &args,
+                        &done,
+                    );
+                });
+                app.address_focus = false;
+                app.restore_focus();
+            });
+        },
+    );
 }

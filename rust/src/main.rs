@@ -15,7 +15,6 @@ mod history;
 mod instances;
 mod library;
 mod manager;
-mod menu_theme;
 mod migration;
 mod navigation_history;
 mod page_display;
@@ -45,7 +44,7 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::GetModuleHandleW},
-        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 
@@ -875,6 +874,7 @@ unsafe extern "system" fn window_proc(
             | chrome::EXIT_WINDOW
             | manager::REQUEST
             | tray_menu::REQUEST
+            | navigation_history::READY
     ) && APP.with(|state| state.try_borrow_mut().is_err())
     {
         DEFERRED_COMMANDS.with(|queue| queue.borrow_mut().push((msg, wparam, lparam)));
@@ -889,26 +889,6 @@ unsafe extern "system" fn window_proc(
         WM_ERASEBKGND => {
             ui::erase(hwnd, HDC(wparam.0 as *mut _));
             return LRESULT(1);
-        }
-        WM_MEASUREITEM if wparam.0 == 0 && lparam.0 != 0 => {
-            let item = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
-            if item.CtlType == ODT_MENU && menu_theme::measure(hwnd, item) {
-                return LRESULT(1);
-            }
-            return DefSubclassProc(hwnd, msg, wparam, lparam);
-        }
-        WM_DRAWITEM if wparam.0 == 0 && lparam.0 != 0 => {
-            let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
-            if item.CtlType == ODT_MENU && menu_theme::draw(item) {
-                return LRESULT(1);
-            }
-            return DefSubclassProc(hwnd, msg, wparam, lparam);
-        }
-        WM_MENUCHAR => {
-            if let Some(result) = menu_theme::mnemonic(HMENU(lparam.0 as *mut _), wparam.0 as u16) {
-                return result;
-            }
-            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
         chrome::INITIALIZE => browser::finish_begin(hwnd),
         chrome::REQUEST => chrome::dispatch(hwnd),
@@ -1128,7 +1108,7 @@ unsafe extern "system" fn window_proc(
     LRESULT(0)
 }
 
-unsafe fn proxy_menu(hwnd: HWND, point: POINT, above: bool) {
+unsafe fn proxy_menu(hwnd: HWND, anchor: tray_menu::Anchor) {
     let enabled = APP.with(|state| {
         state
             .borrow()
@@ -1143,7 +1123,8 @@ unsafe fn proxy_menu(hwnd: HWND, point: POINT, above: bool) {
     ];
     tray_menu::open(
         hwnd,
-        Some(tray_menu::Anchor { point, above }),
+        tray_menu::Menu::Proxy,
+        Some(anchor),
         items,
         |selection, _| {
             mutate(|app| app.action(selection));
@@ -1428,6 +1409,7 @@ impl App {
             self.address_focus = self.chrome.address_has_focus();
         }
         let _ = EndMenu();
+        navigation_history::invalidate();
         tray_menu::dismiss();
         let _ = ReleaseCapture();
         self.boss_hidden = boss && self.preferences.pause_on_boss;
@@ -1488,6 +1470,7 @@ impl App {
         self.locked = !self.locked;
         self.sync_mouse_hook();
         if self.locked {
+            browser::dismiss_tab_menus();
             self.clear_link_status();
             let _ = EndMenu();
             let _ = ReleaseCapture();

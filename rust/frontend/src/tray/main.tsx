@@ -30,7 +30,7 @@ type TrayCommand = {
 
 type TrayItem = { kind: "separator" } | { kind: "submenu"; label: string; items: TrayItem[] } | TrayCommand
 type MenuPoint = { x: number; y: number }
-type TrayState = MenuPoint & { generation: number; radius: number; dark: boolean; above: boolean | null; animation: boolean; items: TrayItem[] }
+type TrayState = MenuPoint & { generation: number; name: string; radius: number; dark: boolean; above: boolean | null; animation: boolean; items: TrayItem[] }
 type BookmarkMenu = MenuPoint & { id: number }
 type Operation = "open" | "edit" | "delete"
 type Selection = { type: "select"; id: number; operation: Operation }
@@ -187,7 +187,7 @@ function TrayMenu({ state }: { state: TrayState }) {
 
   return (
     <Popup key={bookmark ? "bookmark" : "tray"} generation={generation} point={bookmark ?? state}
-      name={bookmark ? "书签操作" : state.above === null ? "托盘菜单" : "代理"} onDismiss={dismiss}
+      name={bookmark ? "书签操作" : state.name} onDismiss={dismiss}
       side={!bookmark && state.above ? "top" : "bottom"}
       onKeyDown={bookmark ? undefined : onMnemonic}>
       {bookmark

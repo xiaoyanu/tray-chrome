@@ -47,10 +47,6 @@ pub(super) unsafe fn apply_popup(hwnd: HWND) {
     }
 }
 
-pub(super) unsafe fn menu<T>(show: impl FnOnce() -> T) -> T {
-    with_popup(w!("#32768"), show)
-}
-
 pub(super) unsafe fn message_box(
     owner: Option<HWND>,
     text: impl Param<PCWSTR>,
@@ -61,7 +57,7 @@ pub(super) unsafe fn message_box(
 }
 
 unsafe fn with_popup<T>(class: PCWSTR, show: impl FnOnce() -> T) -> T {
-    // User32 creates the menu or dialog HWND inside its modal loop.
+    // User32 creates the dialog HWND inside its modal loop.
     let previous = POPUP_CLASS.replace(Some(class));
     let hook = if previous.is_none() {
         SetWinEventHook(

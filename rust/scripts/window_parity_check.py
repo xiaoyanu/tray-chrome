@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from desktop_check import (
     C, GDI, W, USER, Fixture, ancestor, bounds, center, class_name, click, collect_windows, drag,
-    find_main, foreground, get_cursor, layer, lift, move_pointer, native_text, press, rgb, send_message, set_cursor, signature, stop,
+    find_main, foreground, layer, lift, move_pointer, native_text, press, rgb, send_message, set_cursor, signature, stop,
     set_text, text, visible, wait_for, window_order, window_pid,
 )
 from library_check import (
@@ -24,10 +24,6 @@ from library_check import (
 from parity_check import check_shortcut_icon, png_image
 
 MAIN_CLASS = "TrayChromeRustPrototype"
-get_menu_count = signature(USER, "GetMenuItemCount", C.c_int, W.HMENU)
-get_menu_text = signature(USER, "GetMenuStringW", C.c_int, W.HMENU, W.UINT, W.LPWSTR, C.c_int, W.UINT)
-get_menu_rect = signature(USER, "GetMenuItemRect", W.BOOL, W.HWND, W.HMENU, W.UINT, C.POINTER(W.RECT))
-get_menu_state = signature(USER, "GetMenuState", W.UINT, W.HMENU, W.UINT, W.UINT)
 find_item = signature(USER, "GetDlgItem", W.HWND, W.HWND, C.c_int)
 get_foreground = signature(USER, "GetForegroundWindow", W.HWND)
 window_from_point = signature(USER, "WindowFromPoint", W.HWND, W.POINT)
@@ -63,38 +59,6 @@ def active_menu(pid):
     return next(open_menus(pid), None)
 
 
-def labels(menu):
-    result = []
-    for index in range(get_menu_count(menu)):
-        label = C.create_unicode_buffer(512)
-        get_menu_text(menu, index, label, len(label), 0x0400)  # MF_BYPOSITION
-        result.append(label.value)
-    return result
-
-
-def item_point(menu, index):
-    hwnd, handle = menu
-    rect = W.RECT()
-    assert get_menu_rect(None, handle, index, C.byref(rect)), (bounds(hwnd), index)
-    return (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
-
-
-def item_highlighted(menu, index):
-    state = get_menu_state(menu[1], index, 0x0400)  # MF_BYPOSITION
-    return visible(menu[0]) and state != 0xffffffff and state & 0x0080  # MF_HILITE
-
-
-def highlight_item(menu, index):
-    x, y = item_point(menu, index)
-    cursor = W.POINT()
-    assert get_cursor(C.byref(cursor)), C.WinError(C.get_last_error())
-    if (cursor.x, cursor.y) == (x, y):
-        x -= 2
-    assert set_cursor(x, y), C.WinError(C.get_last_error())
-    wait_for(lambda: item_highlighted(menu, index), "highlight the menu item", 4)
-    return x, y
-
-
 def right_click(point):
     move_pointer(point)
     USER.mouse_event(0x0008, 0, 0, 0, 0)
@@ -126,12 +90,6 @@ def dismiss_dialog(dialog, answer=None):
 def opacity_is(hwnd, percent):
     alpha = W.BYTE()
     return layer(hwnd, None, C.byref(alpha), None) and alpha.value == (percent * 255 + 50) // 100
-
-
-def check_menu_theme(menu, dark):
-    _, y = item_point(menu, 0)
-    sample = rgb((bounds(menu[0])[0] + 8, y))
-    assert (max(sample) < 105 if dark else min(sample) > 160), sample
 
 
 def open_tray(pid, hwnd, ui):
@@ -171,6 +129,35 @@ def tray_item_point(target, hwnd, name, label):
     }})()"""), f"{label} in {name}")
     left, top, _, _ = bounds(hwnd)
     return left + round(rect[0]), top + round(rect[1])
+
+
+def click_tray_item(target, tray, name, label):
+    point = tray_item_point(target, tray, name, label)
+    hover_tray(point)
+    wait_for(lambda: eval_js(target, f"""
+        document.querySelector('[role=menuitem][data-highlighted]')?.textContent === {json.dumps(label)} &&
+          getComputedStyle(document.querySelector('.tray-menu')).opacity === "1"
+    """), f"highlight {label} in the fully shown {name}")
+    USER.mouse_event(0x0002, 0, 0, 0, 0)
+    time.sleep(0.04)
+    USER.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def check_tray_theme(target, name, dark):
+    select = json.dumps(f'[role=menu][aria-label="{name}"]')
+    expected = "rgb(34, 41, 54)" if dark else "rgb(255, 255, 255)"
+    wait_for(lambda: eval_js(target, f"""(() => {{
+        const menu = document.querySelector({select});
+        return menu && getComputedStyle(menu).backgroundColor;
+    }})()""") == expected, f"{name} uses selected theme", 5)
+
+def menu_labels(target, name):
+    selector = json.dumps(f'[role=menu][aria-label="{name}"] [role=menuitem] .tray-menu-label')
+    return eval_js(target, f"""
+        document.hasFocus() && document.documentElement.dataset.trayPhase === "shown"
+            ? [...document.querySelectorAll({selector})].map(item => item.textContent)
+            : []
+    """)
 
 
 def check_tray_animation(pid, hwnd, ui, port):
@@ -460,14 +447,6 @@ def check_tray_and_more(pid, hwnd, port, base):
     wait_for(lambda: not visible(tray), "selection after ignored dismissal closes tray")
     settings = wait_for(lambda: find_owned(pid, "设置"), "selection after ignored dismissal opens Settings")
     send_message(settings, 0x0010, 0, 0)
-
-    def check_tray_theme(target, name, dark):
-        select = json.dumps(f'[role=menu][aria-label="{name}"]')
-        expected = "rgb(34, 41, 54)" if dark else "rgb(255, 255, 255)"
-        wait_for(lambda: eval_js(target, f"""(() => {{
-            const menu = document.querySelector({select});
-            return menu && getComputedStyle(menu).backgroundColor;
-        }})()""") == expected, f"{name} uses selected theme", 5)
 
     for dark in (False, True):
         if dark:
@@ -805,30 +784,72 @@ def check(exe, only):
                 print("Reopen: controller retry, final failure, repeated key and successful restoration", flush=True)
 
             if only in ("all", "history"):
+                special_title = 'Same URL & <new> "entry"'
                 navigate(port, "/first", "/second")
-                navigate(port, "/second", "/first", "Same URL & new entry")
+                navigate(port, "/second", "/first", special_title)
                 navigate(port, "/first", "/third")
                 activate(hwnd)
                 right_click(ui.point("#back"))
-                menu = wait_for(lambda: active_menu(proc.pid), "right-click Back opens native history", 4)
-                assert labels(menu[1]) == ["Same URL && new entry", "/second", "/first"]
-                click(highlight_item(menu, 2))
+                tray = wait_for(lambda: find_owned(proc.pid, "TrayChrome 托盘菜单"), "WebView history menu", 4)
+                target = wait_for(lambda: tray_target(port), "history menu WebView")
+                wait_for(lambda: menu_labels(target, "后退历史") == [special_title, "/second", "/first"],
+                         "back entries include the literal title")
+                click_tray_item(target, tray, "后退历史", "/first")
                 wait_for(lambda: page(port, "/first"), "jump past a duplicate URL")
+                wait_for(lambda: not visible(tray), "back menu closes")
+                activate(hwnd)
                 right_click(ui.point("#forward"))
-                menu = wait_for(lambda: active_menu(proc.pid), "right-click Forward opens native history", 4)
-                assert labels(menu[1]) == ["/second", "Same URL && new entry", "/third"]
-                click(highlight_item(menu, 2))
+                wait_for(lambda: menu_labels(target, "前进历史") == ["/second", special_title, "/third"],
+                         "forward entries preserve order")
+                click_tray_item(target, tray, "前进历史", "/third")
                 wait_for(lambda: page(port, "/third"), "multi-step forward preserves history")
+                wait_for(lambda: not visible(tray), "forward menu closes")
+                activate(hwnd)
                 right_click(ui.point("#forward"))
                 time.sleep(0.25)
-                assert not active_menu(proc.pid), "no forward menu at the end of history"
+                assert not visible(tray), "no forward menu at the end of history"
                 send_message(hwnd, ACTION, 5, 0)  # new tab, with no back stack
-                wait_for(lambda: len([view for view in devtools(port) if view["url"] != "http://tauri.localhost/"]) == 2, "new tab WebView")
+                wait_for(lambda: len([view for view in devtools(port) if view["url"] not in (
+                    "http://tauri.localhost/", "http://tauri.localhost/tray.html",
+                )]) == 2, "new tab WebView")
                 right_click(ui.point("#back"))
                 time.sleep(0.25)
-                assert not active_menu(proc.pid), "history must be scoped to the current tab"
+                assert not visible(tray), "history must be scoped to the current tab"
                 send_message(hwnd, ACTION, 6, 0)
-                print("Navigation: right-click menus, repeated URLs, multi-step jumps and tab isolation", flush=True)
+
+                long_path = "/empty-" + "x" * 160
+                navigate(port, "/third", long_path)
+                eval_js(page(port, long_path), "document.title = ''")
+                navigate(port, long_path, "/list")
+                right_click(ui.point("#back"))
+                wait_for(lambda: (base + long_path)[:72] + "…" in menu_labels(target, "后退历史"),
+                         "empty title uses the truncated URL")
+                send_message(hwnd, ACTION, 19, 0)
+                wait_for(lambda: not visible(tray), "hiding the main window dismisses history")
+                wait_for(lambda: not visible(hwnd), "main window finishes hiding")
+                send_message(hwnd, ACTION, 30, 0)
+                wait_for(lambda: visible(hwnd), "main window reopens")
+                activate(hwnd)
+                view = page(port, "/list")
+                eval_js(view, """
+                    for (let index = 0; index < 105; index++) history.pushState({}, '', '#' + index);
+                    true;
+                """)
+                count = min(100, cdp(view, "Page.getNavigationHistory", {})["currentIndex"])
+                assert count >= 40, count
+                right_click(ui.point("#back"))
+                wait_for(lambda: len(menu_labels(target, "后退历史")) == count, f"{count} history rows")
+                assert eval_js(target, """(() => {
+                    const menu = document.querySelector('[aria-label="后退历史"]');
+                    const { top, bottom } = menu.getBoundingClientRect();
+                    menu.scrollTop = menu.scrollHeight;
+                    return menu.querySelectorAll('[role=menuitem]').length <= 100 &&
+                      top >= 0 && bottom <= innerHeight && menu.scrollTop > 0;
+                })()"""), "history scrolls within the work area and is capped at 100 entries"
+                send_message(hwnd, ACTION, 5, 0)
+                wait_for(lambda: not visible(tray), "switching tabs dismisses history")
+                send_message(hwnd, ACTION, 6, 0)
+                print("Navigation: WebView labels, repeated URLs, multi-step jumps, scrolling and tab isolation", flush=True)
 
             if only == "tabs":
                 long_title = "Complete tab title & " + "long title text " * 5 + "end"
@@ -842,14 +863,17 @@ def check(exe, only):
                 activate(hwnd)
                 send_message(hwnd, ACTION, 40, 0)
                 right_click(ui.point(f'[data-tab="{tab_id}"] .tab-select'))
-                tab_menu = wait_for(lambda: active_menu(proc.pid), "native tab right-click menu")
-                _, y = item_point(tab_menu, 0)
-                assert max(rgb((bounds(tab_menu[0])[0] + 8, y))) < 105
+                tray = wait_for(lambda: find_owned(proc.pid, "TrayChrome 托盘菜单"), "WebView tab menu")
+                target = wait_for(lambda: tray_target(port), "tab menu WebView")
+                check_tray_theme(target, "标签页菜单", True)
+                assert menu_labels(target, "标签页菜单") == [
+                    "刷新标签页", "复制标签页", "关闭标签页", "关闭其他标签页", "用新窗口打开", "关闭右侧标签页",
+                ]
                 press(0x1B)
-                wait_for(lambda: not active_menu(proc.pid), "dark tab menu closes")
+                wait_for(lambda: not visible(tray), "dark tab menu closes")
                 send_message(hwnd, ACTION, 40, 0)
                 send_message(hwnd, ACTION, 6, 0)
-                print("Tabs: title tooltip contains untruncated title and URL, with a dark native context menu", flush=True)
+                print("Tabs: title tooltip contains untruncated title and URL, with a dark WebView context menu", flush=True)
 
             if only in ("all", "bookmarks"):
                 send_message(hwnd, ACTION, 27, 0)

@@ -513,42 +513,32 @@ pub(super) unsafe fn dispatch(hwnd: HWND) {
         }
         match request {
             Request::TabMenu { id, point } => {
-                let (point, align) = menu_anchor(hwnd, point);
-                browser::tab_menu(hwnd, id, point, align);
+                browser::tab_menu(hwnd, id, menu_anchor(hwnd, point));
             }
             Request::HistoryMenu { forward, point } => {
-                let (point, align) = menu_anchor(hwnd, point);
-                navigation_history::request(
-                    hwnd,
-                    if forward { FORWARD } else { BACK },
-                    point,
-                    align,
-                );
+                navigation_history::request(hwnd, forward, menu_anchor(hwnd, point));
             }
             Request::BookmarkItem { id, operation } => library::bookmark_item(hwnd, &id, operation),
             Request::ProxyMenu { point } => {
-                let (point, align) = menu_anchor(hwnd, point);
+                let anchor = menu_anchor(hwnd, point);
                 mutate(|app| app.dismiss_chrome());
-                proxy_menu(hwnd, point, align == TPM_BOTTOMALIGN);
+                proxy_menu(hwnd, anchor);
             }
             _ => mutate(|app| app.chrome_request(request)),
         }
     }
 }
 
-unsafe fn menu_anchor(hwnd: HWND, point: [i32; 2]) -> (POINT, TRACK_POPUP_MENU_FLAGS) {
-    let align = APP.with(|state| {
-        let state = state.borrow();
-        if state
+unsafe fn menu_anchor(hwnd: HWND, point: [i32; 2]) -> tray_menu::Anchor {
+    let address_at_top = APP.with_borrow(|state| {
+        state
             .as_ref()
             .is_some_and(|app| app.preferences.address_at_top)
-        {
-            TPM_TOPALIGN
-        } else {
-            TPM_BOTTOMALIGN
-        }
     });
-    (screen(hwnd, point), align)
+    tray_menu::Anchor {
+        point: screen(hwnd, point),
+        above: !address_at_top,
+    }
 }
 
 unsafe fn screen(hwnd: HWND, [x, y]: [i32; 2]) -> POINT {

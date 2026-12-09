@@ -105,6 +105,26 @@ pub(super) struct Anchor {
     pub above: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Menu {
+    Tray,
+    Proxy,
+    Tab,
+    History { forward: bool },
+}
+
+impl Menu {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tray => "托盘菜单",
+            Self::Proxy => "代理",
+            Self::Tab => "标签页菜单",
+            Self::History { forward: false } => "后退历史",
+            Self::History { forward: true } => "前进历史",
+        }
+    }
+}
+
 struct Host {
     owner: HWND,
     window: WebviewWindow,
@@ -143,6 +163,7 @@ pub(super) struct MenuRect {
 
 struct Session {
     generation: u32,
+    menu: Menu,
     items: Vec<Item>,
     select: Box<dyn FnOnce(usize, library::BookmarkOperation)>,
     anchor: POINT,
@@ -188,10 +209,14 @@ thread_local! {
 
 pub(super) unsafe fn open(
     owner: HWND,
+    menu: Menu,
     anchor: Option<Anchor>,
     items: Vec<Item>,
     select: impl FnOnce(usize, library::BookmarkOperation) + 'static,
 ) {
+    if matches!(menu, Menu::Tray) {
+        dismiss_tab_menus();
+    }
     if current_generation().is_some() {
         focus_webview();
         return;
@@ -222,6 +247,7 @@ pub(super) unsafe fn open(
     NEXT_SESSION.set(generation);
     SESSION.set(Some(Session {
         generation,
+        menu,
         items,
         select: Box::new(select),
         anchor,
@@ -442,6 +468,7 @@ unsafe fn present() {
         let session = session.borrow();
         let Session {
             generation,
+            menu,
             items,
             anchor,
             above,
@@ -454,7 +481,8 @@ unsafe fn present() {
         Some((
             *work,
             json!({
-                "generation":generation, "items":items, "radius":corners::radius(), "dark":dark,
+                "generation":generation, "name":menu.name(), "items":items,
+                "radius":corners::radius(), "dark":dark,
                 "above":above, "animation":animation,
                 "x":f64::from(anchor.x - work.left) / scale,
                 "y":f64::from(anchor.y - work.top) / scale,
@@ -793,6 +821,16 @@ unsafe fn hide() {
             let _ = UnregisterHotKey(Some(owner), ESCAPE_HOTKEY);
         }
         hide_window();
+    }
+}
+
+pub(super) unsafe fn dismiss_tab_menus() {
+    if SESSION.with_borrow(|session| {
+        session
+            .as_ref()
+            .is_some_and(|session| matches!(session.menu, Menu::Tab | Menu::History { .. }))
+    }) {
+        hide();
     }
 }
 
