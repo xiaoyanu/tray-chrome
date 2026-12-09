@@ -29,12 +29,12 @@ html, body, #root {
   pointer-events: none;
 }
 
-/* Let the native page show through the extra area reserved for the menu transition. */
-.window-content[data-more-region]::before {
+/* Keep the native page visible beneath the sheet as it fades. */
+.window-content[data-sheet-region]::before {
   clip-path: polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0,
-    var(--more-left) var(--more-top), var(--more-right) var(--more-top),
-    var(--more-right) var(--more-bottom), var(--more-left) var(--more-bottom),
-    var(--more-left) var(--more-top));
+    var(--sheet-left) var(--sheet-top), var(--sheet-right) var(--sheet-top),
+    var(--sheet-right) var(--sheet-bottom), var(--sheet-left) var(--sheet-bottom),
+    var(--sheet-left) var(--sheet-top));
 }
 
 .more-scroll {
@@ -44,20 +44,25 @@ html, body, #root {
   overscroll-behavior: contain;
 }
 
-#sheet[data-more] { --more-shift: 4px; }
-[data-dock="top"] #sheet[data-more] { --more-shift: -4px; }
-#sheet[data-more][data-animate] { transition: opacity 150ms ease, transform 150ms ease; }
+#sheet { --more-shift: 4px; }
+[data-dock="top"] #sheet { --more-shift: -4px; }
+#sheet[data-more][data-animate] { transition: opacity 150ms ease; }
 #sheet[data-more="measuring"] { visibility: hidden; }
 #sheet[data-more="measuring"], #sheet[data-more="closing"] { opacity: 0; }
-#sheet[data-more="measuring"][data-animate], #sheet[data-more="closing"][data-animate] {
-  transform: translateY(var(--more-shift));
+
+.sheet-content { height: 100%; }
+#sheet[data-animate] > .sheet-content { animation: sheet-enter 150ms ease backwards; }
+#sheet[data-more="measuring"] > .sheet-content { animation: none; }
+#sheet[data-more][data-animate] > .sheet-content { transition: transform 150ms ease; }
+#sheet[data-more="closing"][data-animate] > .sheet-content { transform: translateY(var(--more-shift)); }
+
+@keyframes sheet-enter {
+  from { opacity: 0; transform: translateY(var(--more-shift)); }
+  to { opacity: 1; transform: none; }
 }
 
 @starting-style {
-  #sheet[data-more="open"][data-animate] {
-    opacity: 0;
-    transform: translateY(var(--more-shift));
-  }
+  #sheet[data-more="open"][data-animate] { opacity: 0; }
 }
 
 .start-page {

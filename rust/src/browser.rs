@@ -1040,7 +1040,33 @@ impl App {
                 .map(|(text, _)| text.clone())
                 .unwrap_or_default()
         };
-        let bands = ui::Bands::new(self, client, dpi, &caption);
+        let mut bands = ui::Bands::new(self, client, dpi, &caption);
+        let sheet_kind = if self.bookmark_sheet.is_some() {
+            "bookmarks"
+        } else if self.more_sheet() {
+            "more"
+        } else if self.zoom_open {
+            "zoom"
+        } else {
+            "opacity"
+        };
+        let sheet_visible = sheet_kind != "more" || self.more_height > 0.0;
+        let animation = self.preferences.animation;
+        // Use the same rectangle for the WebView clip and the rendered sheet on each frame.
+        // The hidden measuring pass stays out of the native input region.
+        let sheet = if sheet_visible {
+            self.chrome.sheet_frame(
+                self.hwnd,
+                sheet_kind,
+                bands.sheet.filter(|_| self.visible && !self.locked),
+                animation && self.more_closing.is_none(),
+            )
+        } else {
+            let _ = KillTimer(Some(self.hwnd), chrome::SHEET_FRAME_TIMER);
+            None
+        };
+        let sheet_area = sheet.or(bands.sheet);
+        bands.sheet = sheet;
         let showing = self.visible || self.visibility_fade.is_some();
         let page_clip = (showing
             && !start
@@ -1120,12 +1146,12 @@ impl App {
             "opacity": self.displayed_opacity(), "zoom": preferences::zoom_text(self.page_zoom()),
             "quick": self.preferences.bottom_toolbar,
             "bookmarks": self.bookmark_sheet, "moreOpen": self.more_open,
-            "sheetKind": if self.bookmark_sheet.is_some() { "bookmarks" } else if self.more_sheet() { "more" } else if self.zoom_open { "zoom" } else { "opacity" },
+            "sheetKind": sheet_kind,
             "moreMeasured": self.more_height > 0.0,
             "moreClosing": self.more_closing.map(|(id, _)| id),
-            "animation": self.preferences.animation,
-            "moreRegion": page_clip.and(bands.more_region).map(rectangle),
-            "sheet": bands.sheet.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,
+            "animation": animation,
+            "sheetRegion": page_clip.and(sheet).map(rectangle),
+            "sheet": sheet_area.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,
             "startArea": start.then(|| rectangle(bands.page)), "pageRadius": page_radius,
             "layout": {
                 "edge": dip(bands.page.left - bands.content.left), "nav": ui::NAV, "tabs": ui::TABS, "find": ui::FIND_ROW,

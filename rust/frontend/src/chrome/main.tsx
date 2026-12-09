@@ -48,7 +48,7 @@ function StartPage({ area, radius }: { area: NonNullable<ChromeState["startArea"
 function BrowserChrome({ state }: { state: ChromeState }) {
   const [surface, setSurface] = useState<HTMLDivElement | null>(null)
   const showTabs = !state.clean && state.tabs.length > 1
-  const [left, top, width, height] = state.moreRegion ?? [0, 0, 0, 0]
+  const [left, top, width, height] = state.sheetRegion ?? [0, 0, 0, 0]
   const styles = {
     "--window-padding": state.layout.padding + "px",
     "--window-radius": state.layout.radius + "px",
@@ -58,15 +58,15 @@ function BrowserChrome({ state }: { state: ChromeState }) {
     "--find": state.layout.find + "px",
     "--tab-offset": (showTabs ? state.layout.tabs : 0) + "px",
     "--nav-offset": (state.top && !state.clean ? state.layout.nav : 0) + "px",
-    "--more-left": left + "px",
-    "--more-top": top + "px",
-    "--more-right": left + width + "px",
-    "--more-bottom": top + height + "px",
+    "--sheet-left": left + "px",
+    "--sheet-top": top + "px",
+    "--sheet-right": left + width + "px",
+    "--sheet-bottom": top + height + "px",
   } as CSSProperties
   return (
     <div className="window-shell" style={styles}>
       <div id="window-content" ref={setSurface} className="window-content select-none"
-        data-dock={state.top ? "top" : "bottom"} data-more-region={state.moreRegion ? "" : undefined}
+        data-dock={state.top ? "top" : "bottom"} data-sheet-region={state.sheetRegion ? "" : undefined}
         onKeyDown={event => {
           if (event.key === "Escape" && state.sheet && !event.defaultPrevented) {
             event.preventDefault()
@@ -85,7 +85,7 @@ function BrowserChrome({ state }: { state: ChromeState }) {
             {state.status}
           </div>
         )}
-        {state.sheet && <ControlSheet key={state.sheetKind} state={state} area={state.sheet} />}
+        {state.sheet && <ControlSheet state={state} area={state.sheet} />}
         <WindowResizeEdges />
         {state.clean && <div id="clean-grip" data-tauri-drag-region aria-hidden="true"
           className="absolute top-0 right-1/3 left-1/3 z-20 h-1.5 cursor-grab" />}

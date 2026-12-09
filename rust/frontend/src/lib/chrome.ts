@@ -28,7 +28,7 @@ export interface ChromeState {
   moreOpen: boolean
   moreMeasured: boolean
   moreClosing: number | null
-  moreRegion: Rectangle | null
+  sheetRegion: Rectangle | null
   animation: boolean
   sheetKind: "more" | "bookmarks" | "zoom" | "opacity"
   sheet: Rectangle | null

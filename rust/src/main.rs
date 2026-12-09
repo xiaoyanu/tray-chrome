@@ -944,6 +944,9 @@ unsafe extern "system" fn window_proc(
         WM_TIMER if wparam.0 == window_settings::VISIBILITY_TIMER => {
             mutate(|app| app.check_visibility_timeout());
         }
+        WM_TIMER if wparam.0 == chrome::SHEET_FRAME_TIMER => mutate(|app| {
+            app.layout();
+        }),
         WM_TIMER if wparam.0 == chrome::MORE_CLOSE_TIMER => mutate(|app| {
             if app
                 .more_closing
@@ -1276,15 +1279,22 @@ impl App {
             }
             HIDE => self.hide(false),
             MORE if self.visible && !self.clean && !self.locked => {
-                let opening = !self.more_open;
-                self.dismiss_chrome();
-                if opening {
-                    if self.more_closing.is_none() {
+                if self.more_open && self.more_sheet() {
+                    self.dismiss_chrome();
+                } else {
+                    if !self.sheet_open() && self.more_closing.is_none() {
                         self.more_height = 0.0;
                     }
                     self.finish_more_close();
+                    self.bookmark_sheet = None;
+                    self.zoom_open = false;
                     self.more_open = true;
-                    self.layout();
+                    if self.opacity_preview.is_some() {
+                        self.commit_opacity_preview();
+                        self.cancel_opacity_preview();
+                    } else {
+                        self.layout();
+                    }
                     self.chrome.focus("more");
                 }
             }
@@ -1302,9 +1312,12 @@ impl App {
                 self.layout();
             }
             OPACITY if self.visible && !self.clean && !self.locked => {
-                let was_open = self.opacity_preview.is_some();
-                self.dismiss_chrome();
-                if !was_open {
+                if self.opacity_preview.is_some() {
+                    self.close_opacity();
+                } else {
+                    if !(self.more_open && self.more_sheet()) {
+                        self.dismiss_chrome();
+                    }
                     self.opacity_preview = Some(OpacityPreview::new(self.opacity));
                     self.layout();
                     self.chrome.focus("opacity-slider");
@@ -1329,7 +1342,21 @@ impl App {
     unsafe fn close_zoom(&mut self) {
         self.zoom_open = false;
         self.layout();
-        self.restore_focus();
+        self.focus_after_sheet();
+    }
+
+    unsafe fn close_opacity(&mut self) {
+        self.commit_opacity_preview();
+        self.cancel_opacity_preview();
+        self.focus_after_sheet();
+    }
+
+    unsafe fn focus_after_sheet(&self) {
+        if self.more_open {
+            self.chrome.focus("more");
+        } else {
+            self.restore_focus();
+        }
     }
 
     fn sheet_open(&self) -> bool {

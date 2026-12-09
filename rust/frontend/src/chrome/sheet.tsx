@@ -140,17 +140,19 @@ export function ControlSheet({ state, area }: { state: ChromeState; area: Rectan
   return (
     <section id="sheet" style={place(area)} className="absolute overflow-hidden rounded-lg border bg-card"
       data-more={more ? (closing ? "closing" : state.moreMeasured ? "open" : "measuring") : undefined}
-      data-animate={more && state.animation ? "" : undefined}
+      data-animate={state.animation ? "" : undefined}
       inert={more && (closing || !state.moreMeasured)}
       onTransitionEnd={event => {
         if (closing && event.target === event.currentTarget && event.propertyName === "opacity") {
           send("more_closed", { id: state.moreClosing })
         }
       }}>
-      {more && <MoreMenu state={state} />}
-      {state.bookmarks && <BookmarksPanel entries={state.bookmarks} fromMore={state.moreOpen} />}
-      {state.sheetKind === "opacity" && <OpacityPanel opacity={state.opacity} />}
-      {state.sheetKind === "zoom" && <ZoomPanel zoom={state.zoom} />}
+      <div className="sheet-content" key={state.sheetKind}>
+        {more && <MoreMenu state={state} />}
+        {state.bookmarks && <BookmarksPanel entries={state.bookmarks} fromMore={state.moreOpen} />}
+        {state.sheetKind === "opacity" && <OpacityPanel opacity={state.opacity} />}
+        {state.sheetKind === "zoom" && <ZoomPanel zoom={state.zoom} />}
+      </div>
     </section>
   )
 }

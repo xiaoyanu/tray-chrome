@@ -351,20 +351,25 @@ impl App {
         };
         if !self.more_open {
             self.dismiss_chrome();
+        } else {
+            self.zoom_open = false;
+            if self.opacity_preview.is_some() {
+                self.commit_opacity_preview();
+            }
         }
         self.bookmark_sheet = Some(entries);
-        self.layout();
+        if self.opacity_preview.is_some() {
+            self.cancel_opacity_preview();
+        } else {
+            self.layout();
+        }
         self.chrome.focus("bookmarks-panel");
     }
 
     pub(super) unsafe fn close_bookmarks(&mut self) {
         self.bookmark_sheet = None;
         self.layout();
-        if self.more_open {
-            self.chrome.focus("more");
-        } else {
-            self.restore_focus();
-        }
+        self.focus_after_sheet();
     }
 
     pub(super) unsafe fn bookmark_current(&mut self) {

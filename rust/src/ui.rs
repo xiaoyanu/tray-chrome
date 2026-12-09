@@ -8,14 +8,12 @@ pub const TABS: i32 = 36;
 pub const FIND_ROW: i32 = 42;
 pub const STATUS: i32 = 24;
 pub const PAGE_RADIUS: i32 = 8;
-const MORE_SHIFT: i32 = 4;
 
 pub(super) struct Bands {
     pub content: RECT,
     pub page: RECT,
     pub radius: i32,
     pub sheet: Option<RECT>,
-    pub more_region: Option<RECT>,
     pub status: Option<RECT>,
     pub dpi: i32,
 }
@@ -91,14 +89,6 @@ impl Bands {
         } else {
             None
         };
-        let more_region = sheet.filter(|_| more).map(|rect| {
-            let shift = scale(MORE_SHIFT);
-            RECT {
-                top: rect.top - shift,
-                bottom: rect.bottom + shift,
-                ..rect
-            }
-        });
         let status = (!caption.is_empty() && sheet.is_none()).then_some(RECT {
             left: page.left,
             top: (page.bottom - scale(STATUS)).max(page.top),
@@ -110,7 +100,6 @@ impl Bands {
             page,
             radius,
             sheet,
-            more_region,
             status,
             dpi,
         }

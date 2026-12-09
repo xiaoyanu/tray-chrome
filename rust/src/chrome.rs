@@ -1,6 +1,7 @@
 use super::*;
 use serde::Deserialize;
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 use tauri::{
     webview::{NewWindowResponse, WebviewBuilder},
     PhysicalPosition, PhysicalSize, WebviewUrl,
@@ -13,6 +14,8 @@ pub(super) const EXIT_WINDOW: u32 = WM_APP + 104;
 pub(super) const PAGE_FOCUSED: u32 = WM_APP + 103;
 pub(super) const PAGE_CLICKED: u32 = WM_APP + 105;
 pub(super) const MORE_CLOSE_TIMER: usize = 94;
+pub(super) const SHEET_FRAME_TIMER: usize = 95;
+const SHEET_DURATION: Duration = Duration::from_millis(150);
 
 const LABEL: &str = "chrome";
 const ORIGIN: &str = "http://tauri.localhost";
@@ -33,6 +36,7 @@ pub(super) struct View {
     visible: Cell<Option<bool>>,
     state: RefCell<Value>,
     region: Cell<Option<Region>>,
+    sheet: Cell<Option<SheetFrame>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,9 +44,16 @@ struct Region {
     size: RECT,
     page: Option<ui::PageClip>,
     sheet: Option<RECT>,
-    more_region: Option<RECT>,
     status: Option<RECT>,
     dpi: i32,
+}
+
+#[derive(Clone, Copy)]
+struct SheetFrame {
+    kind: &'static str,
+    target: RECT,
+    current: RECT,
+    transition: Option<(RECT, Instant)>,
 }
 
 thread_local! {
@@ -140,6 +151,7 @@ impl Chrome {
                 visible: Cell::new(None),
                 state: RefCell::new(Value::Null),
                 region: Cell::new(None),
+                sheet: Cell::new(None),
             })
         })();
         if result.is_err() {
@@ -221,6 +233,66 @@ impl Chrome {
         }
     }
 
+    pub unsafe fn sheet_frame(
+        &self,
+        hwnd: HWND,
+        kind: &'static str,
+        target: Option<RECT>,
+        animate: bool,
+    ) -> Option<RECT> {
+        let Some(view) = &self.view else {
+            let _ = KillTimer(Some(hwnd), SHEET_FRAME_TIMER);
+            return target;
+        };
+        let Some(target) = target else {
+            view.sheet.set(None);
+            let _ = KillTimer(Some(hwnd), SHEET_FRAME_TIMER);
+            return None;
+        };
+        let previous = view.sheet.get();
+        let now = Instant::now();
+        let transition = previous
+            .filter(|_| animate && view.ready)
+            .and_then(|frame| {
+                if frame.kind == kind && frame.target == target {
+                    frame.transition
+                } else if (frame.kind != kind || frame.transition.is_some())
+                    && frame.current != target
+                    && SetTimer(Some(hwnd), SHEET_FRAME_TIMER, 15, None) != 0
+                {
+                    Some((frame.current, now))
+                } else {
+                    None
+                }
+            });
+        let mut frame = SheetFrame {
+            kind,
+            target,
+            current: target,
+            transition: None,
+        };
+        if let Some((from, start)) = transition {
+            let progress = now.duration_since(start).as_secs_f64() / SHEET_DURATION.as_secs_f64();
+            if progress < 1.0 {
+                let eased = 1.0 - (1.0 - progress).powi(3);
+                let edge =
+                    |from: i32, to: i32| from + (f64::from(to - from) * eased).round() as i32;
+                frame.current = RECT {
+                    left: edge(from.left, target.left),
+                    top: edge(from.top, target.top),
+                    right: edge(from.right, target.right),
+                    bottom: edge(from.bottom, target.bottom),
+                };
+                frame.transition = Some((from, start));
+            }
+        }
+        if frame.transition.is_none() {
+            let _ = KillTimer(Some(hwnd), SHEET_FRAME_TIMER);
+        }
+        view.sheet.set(Some(frame));
+        Some(frame.current)
+    }
+
     pub unsafe fn render(
         &self,
         client: RECT,
@@ -233,7 +305,6 @@ impl Chrome {
             size: client,
             page,
             sheet: bands.sheet,
-            more_region: bands.more_region,
             status: bands.status,
             dpi: bands.dpi,
         };
@@ -300,13 +371,18 @@ impl View {
                 let _ = DeleteObject(HGDIOBJ(hole.0));
             }
         }
-        for rect in [region.more_region.or(region.sheet), region.status]
-            .into_iter()
-            .flatten()
-        {
-            let overlay = if region.more_region.is_none() && Some(rect) == region.sheet {
-                let radius = ui::physical(24, region.dpi);
-                CreateRoundRectRgn(rect.left, rect.top, rect.right, rect.bottom, radius, radius)
+        for rect in [region.sheet, region.status].into_iter().flatten() {
+            let overlay = if Some(rect) == region.sheet {
+                // Match the sheet's 12px rounded-lg radius.
+                let diameter = ui::physical(24, region.dpi);
+                CreateRoundRectRgn(
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    diameter,
+                    diameter,
+                )
             } else {
                 CreateRectRgnIndirect(&rect)
             };
@@ -553,9 +629,15 @@ impl App {
                     }
                     _ => return,
                 };
-                if (self.more_open || self.bookmark_sheet.is_some())
-                    && !matches!(action, MORE | BOOKMARKS)
-                {
+                let from_more = self.more_open && self.more_sheet();
+                let keep_sheet = match action {
+                    MORE | BOOKMARKS => true,
+                    OPACITY => from_more || self.opacity_preview.is_some(),
+                    ZOOM => from_more || self.zoom_open,
+                    ZOOM_DOWN | ZOOM_UP | ZOOM_RESET => self.zoom_open,
+                    _ => false,
+                };
+                if (self.more_open || self.bookmark_sheet.is_some()) && !keep_sheet {
                     self.dismiss_chrome();
                 }
                 self.action(action);
@@ -582,6 +664,10 @@ impl App {
             Request::Dismiss => {
                 if self.bookmark_sheet.is_some() {
                     self.close_bookmarks();
+                } else if self.zoom_open {
+                    self.close_zoom();
+                } else if self.opacity_preview.is_some() {
+                    self.close_opacity();
                 } else {
                     self.dismiss_chrome();
                     self.restore_focus();

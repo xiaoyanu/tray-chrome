@@ -617,7 +617,40 @@ def check(exe, only):
                     nav = ui.rect("#navigation")
                     assert popup[3] <= nav[1] if above else popup[1] >= nav[3]
 
+                def check_more_switches():
+                    for action, selector in (("zoom", "#zoom-panel"), ("opacity", "#opacity-panel"),
+                                             ("bookmarks", "#bookmarks-panel")):
+                        if not ui.shown("#menu"):
+                            ui.click("#more")
+                        wait_for(lambda: ui.shown("#menu"), "More is measured")
+                        ui.eval('''(() => {
+                            const sheet = window.testSheet = document.querySelector('#sheet');
+                            window.testSizes = [];
+                            window.testResize?.disconnect();
+                            window.testResize = new ResizeObserver(([entry]) =>
+                                window.testSizes.push([entry.contentRect.width, entry.contentRect.height]));
+                            window.testResize.observe(sheet);
+                        })()''')
+                        ui.more(action)
+                        wait_for(lambda: ui.shown(selector), f"{action} opens from More")
+                        assert ui.eval("window.testSheet === document.querySelector('#sheet')"), "sheet persists across a switch"
+                        wait_for(lambda: ui.eval("new Set(testSizes.map(size => JSON.stringify(size))).size > 2"),
+                                 f"{action} has intermediate sizes")
+                        assert viewport() == before, f"{action} keeps the page viewport"
+                        ui.eval("testSizes.length = 0")
+                        ui.click(selector + " [data-dismiss]")
+                        wait_for(lambda: ui.shown("#menu"), f"{action} X returns to More")
+                        wait_for(lambda: ui.eval("new Set(testSizes.map(size => JSON.stringify(size))).size > 2"),
+                                 f"{action} return has intermediate sizes")
+                    ui.more("opacity")
+                    wait_for(lambda: ui.shown("#opacity-panel"), "opacity from More")
+                    ui.click("#more")
+                    wait_for(lambda: ui.shown("#menu"), "More button returns from opacity")
+                    press(0x1B)
+                    wait_for(lambda: not ui.shown("#sheet"), "More closing handshake completes")
+
                 before = viewport()
+                check_more_switches()
                 for action, selector in (("zoom", "#zoom-input"), ("opacity", "#opacity-slider")):
                     ui.more(action)
                     check_overlay(selector, above=True)
@@ -632,6 +665,7 @@ def check(exe, only):
                 ui.more("address_position")
                 wait_for(lambda: ui.eval("!!document.querySelector('[data-dock=top]')"), "toolbar at top")
                 before = viewport()
+                check_more_switches()
                 for action, selector in (("zoom", "#zoom-input"), ("opacity", "#opacity-slider")):
                     ui.more(action)
                     check_overlay(selector, above=False)
