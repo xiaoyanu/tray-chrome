@@ -25,10 +25,10 @@ html, body {
   animation: none;
 }
 
-[data-tray-phase="pending"] .tray-menu { opacity: 0; }
-[data-tray-phase="shown"] .tray-menu[data-state="open"] { animation: tray-enter 150ms ease backwards; }
-[data-tray-phase="shown"] .tray-menu[data-state="closed"],
-[data-tray-phase="closing"] .tray-menu {
+[data-tray-animate][data-tray-phase="pending"] .tray-menu { opacity: 0; }
+[data-tray-animate][data-tray-phase="shown"] .tray-menu[data-state="open"] { animation: tray-enter 150ms ease backwards; }
+[data-tray-animate][data-tray-phase="shown"] .tray-menu[data-state="closed"],
+[data-tray-animate][data-tray-phase="closing"] .tray-menu {
   animation: tray-exit 150ms ease both;
   pointer-events: none;
 }

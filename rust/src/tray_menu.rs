@@ -150,6 +150,7 @@ struct Session {
     work: RECT,
     scale: f64,
     dark: bool,
+    animation: bool,
 }
 
 #[derive(Deserialize)]
@@ -196,11 +197,11 @@ pub(super) unsafe fn open(
         return;
     }
     finish_close(owner);
-    let Some(dark) = APP.with(|state| {
+    let Some((dark, animation)) = APP.with(|state| {
         state
             .borrow()
             .as_ref()
-            .map(|app| app.preferences.dark_theme)
+            .map(|app| (app.preferences.dark_theme, app.animations_enabled()))
     }) else {
         return;
     };
@@ -228,6 +229,7 @@ pub(super) unsafe fn open(
         work,
         scale: f64::from(dpi) / 96.0,
         dark,
+        animation,
     }));
     prepare(owner);
 }
@@ -446,13 +448,14 @@ unsafe fn present() {
             work,
             scale,
             dark,
+            animation,
             ..
         } = session.as_ref()?;
         Some((
             *work,
             json!({
                 "generation":generation, "items":items, "radius":corners::radius(), "dark":dark,
-                "above":above,
+                "above":above, "animation":animation,
                 "x":f64::from(anchor.x - work.left) / scale,
                 "y":f64::from(anchor.y - work.top) / scale,
             }),
@@ -726,6 +729,10 @@ pub(super) unsafe fn escape(owner: HWND) {
 unsafe fn begin_close(owner: HWND) -> Option<Session> {
     let session = SESSION.take()?;
     let _ = UnregisterHotKey(Some(owner), ESCAPE_HOTKEY);
+    if !session.animation {
+        hide_window();
+        return Some(session);
+    }
     HIT_REGION.take();
     let host = HOST.with_borrow(|host| host.as_ref().map(|h| (h.window.clone(), h.hwnd)));
     if let Some((window, hwnd)) = host.filter(|(_, hwnd)| IsWindowVisible(*hwnd).as_bool()) {

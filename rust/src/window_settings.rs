@@ -322,6 +322,19 @@ impl App {
         false
     }
 
+    pub(super) unsafe fn animations_enabled(&self) -> bool {
+        let mut enabled = BOOL::default();
+        self.preferences.animation
+            && SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&mut enabled as *mut BOOL).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+            && enabled.as_bool()
+    }
+
     pub(super) unsafe fn begin_visibility_fade(&mut self, target: u8) -> bool {
         let from = self.visibility_fade.as_ref().map_or_else(
             || {
@@ -334,20 +347,11 @@ impl App {
             |fade| fade.level,
         );
         self.cancel_visibility_fade();
-        let mut enabled = BOOL::default();
         if from == target
-            || !self.preferences.animation
             || self.locked
             || self.displayed_opacity() == 0
             || IsIconic(self.hwnd).as_bool()
-            || SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&mut enabled as *mut BOOL).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_err()
-            || !enabled.as_bool()
+            || !self.animations_enabled()
         {
             return false;
         }

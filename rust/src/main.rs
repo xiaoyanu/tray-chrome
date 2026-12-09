@@ -1386,7 +1386,7 @@ impl App {
         if self.more_open
             && self.more_sheet()
             && self.more_height > 0.0
-            && self.preferences.animation
+            && self.animations_enabled()
             && self.visible
             && !self.clean
             && !self.locked

@@ -1051,7 +1051,10 @@ impl App {
             "opacity"
         };
         let sheet_visible = sheet_kind != "more" || self.more_height > 0.0;
-        let animation = self.preferences.animation;
+        let animation = self.animations_enabled();
+        if !animation && self.more_closing.is_some() && !self.sheet_open() {
+            bands.sheet = None;
+        }
         // Use the same rectangle for the WebView clip and the rendered sheet on each frame.
         // The hidden measuring pass stays out of the native input region.
         let sheet = if sheet_visible {
@@ -1065,6 +1068,7 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), chrome::SHEET_FRAME_TIMER);
             None
         };
+        let closing = if animation { self.more_closing } else { None };
         let sheet_area = sheet.or(bands.sheet);
         bands.sheet = sheet;
         let showing = self.visible || self.visibility_fade.is_some();
@@ -1148,7 +1152,7 @@ impl App {
             "bookmarks": self.bookmark_sheet, "moreOpen": self.more_open,
             "sheetKind": sheet_kind,
             "moreMeasured": self.more_height > 0.0,
-            "moreClosing": self.more_closing.map(|(id, _)| id),
+            "moreClosing": closing.map(|(id, _)| id),
             "animation": animation,
             "sheetRegion": page_clip.and(sheet).map(rectangle),
             "sheet": sheet_area.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,

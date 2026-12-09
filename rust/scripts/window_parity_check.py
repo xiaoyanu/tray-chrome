@@ -214,6 +214,48 @@ def check_tray_animation(pid, hwnd, ui, port):
     print("Tray animation: 10 successive opens and closes on one native host, with shadow click-through", flush=True)
 
 
+def check_animation_preference(pid, hwnd, ui, port):
+    tray = open_tray(pid, hwnd, ui)
+    target = wait_for(lambda: tray_target(port), "animation preference tray")
+    click(tray_item_point(target, tray, "托盘菜单", "启用动画"))
+    wait_for(lambda: not visible(tray), "animation checkbox closes")
+    open_tray(pid, hwnd, ui)
+    assert eval_js(target, "getComputedStyle(document.querySelector('.tray-menu')).animationName") == "none"
+    exits = eval_js(target, "window.trayExits")
+    press(0x1B)
+    wait_for(lambda: not visible(tray), "tray also closes with animation off")
+    assert eval_js(target, "window.trayExits") == exits
+
+    activate(hwnd)
+    assert ui.activate("#more")
+    wait_for(lambda: ui.shown("#menu"), "More opens with animation off")
+    for name in ("opacity", "zoom", "bookmarks"):
+        assert ui.activate(f"#menu [data-action='{name}']")
+        wait_for(lambda: ui.shown(f"#{name}-panel"), f"{name} opens")
+        assert ui.eval("document.querySelector('#sheet').hasAttribute('data-animate')") is False
+        assert ui.activate(f"#{name}-panel [data-dismiss]")
+        wait_for(lambda: ui.shown("#menu"), f"{name} returns with animation off")
+    assert ui.activate("#menu [data-action=proxy]")
+    wait_for(lambda: eval_js(target, "!!document.querySelector('[aria-label=代理]')"), "proxy with animation off")
+    assert eval_js(target, "getComputedStyle(document.querySelector('.tray-menu')).animationName") == "none"
+    press(0x1B)
+    wait_for(lambda: not visible(tray), "proxy closes with animation off")
+
+    open_tray(pid, hwnd, ui)
+    click(tray_item_point(target, tray, "托盘菜单", "设置"))
+    settings = wait_for(lambda: panel(port, "scripts"), "settings for animation preference")
+    settings_hwnd = wait_for(lambda: find_owned(pid, "设置"), "settings window")
+    assert signature(USER, "GetWindow", W.HWND, W.HWND, W.UINT)(settings_hwnd, 4) == hwnd, "settings is owned by the browser"
+    ask(settings, "settings_save", {"window": {"animation": True}})
+    send_message(settings_hwnd, 0x0010, 0, 0)
+    open_tray(pid, hwnd, ui)
+    wait_for(lambda: eval_js(target, "getComputedStyle(document.querySelector('.tray-menu')).animationName") == "tray-enter",
+             "settings re-enables tray animation without restarting")
+    press(0x1B)
+    wait_for(lambda: not visible(tray), "animated tray closes again")
+    print("Animation preference: tray checkbox, More panels and proxy, re-enable from Settings", flush=True)
+
+
 def tray_radius_is(target, label, radius):
     selector = json.dumps(f'[role=menu][aria-label="{label}"]')
     return eval_js(target, f"""(() => {{
@@ -601,6 +643,7 @@ def check(exe, only):
             if only == "menus":
                 check_tray_and_more(proc.pid, hwnd, port, base)
                 check_tray_animation(proc.pid, hwnd, ui, port)
+                check_animation_preference(proc.pid, hwnd, ui, port)
 
             if only == "corners":
                 check_corners(proc.pid, hwnd, port)

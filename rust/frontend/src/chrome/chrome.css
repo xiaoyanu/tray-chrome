@@ -50,6 +50,8 @@ html, body, #root {
 #sheet[data-more="measuring"] { visibility: hidden; }
 #sheet[data-more="measuring"], #sheet[data-more="closing"] { opacity: 0; }
 
+#sheet:not([data-animate]) [data-slot="context-menu-content"] { animation: none; }
+
 .sheet-content { height: 100%; }
 #sheet[data-animate] > .sheet-content { animation: sheet-enter 150ms ease backwards; }
 #sheet[data-more="measuring"] > .sheet-content { animation: none; }

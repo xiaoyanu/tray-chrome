@@ -30,7 +30,7 @@ type TrayCommand = {
 
 type TrayItem = { kind: "separator" } | { kind: "submenu"; label: string; items: TrayItem[] } | TrayCommand
 type MenuPoint = { x: number; y: number }
-type TrayState = MenuPoint & { generation: number; radius: number; dark: boolean; above: boolean | null; items: TrayItem[] }
+type TrayState = MenuPoint & { generation: number; radius: number; dark: boolean; above: boolean | null; animation: boolean; items: TrayItem[] }
 type BookmarkMenu = MenuPoint & { id: number }
 type Operation = "open" | "edit" | "delete"
 type Selection = { type: "select"; id: number; operation: Operation }
@@ -218,6 +218,7 @@ window.setTrayRadius = radius => {
 }
 window.renderTrayMenu = state => {
   generation = state?.generation
+  html.toggleAttribute("data-tray-animate", state?.animation === true)
   if (state) {
     html.dataset.trayPhase = "pending"
     html.classList.toggle("dark", state.dark)
