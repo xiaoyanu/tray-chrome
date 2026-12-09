@@ -53,14 +53,27 @@ export function Settings({ initial }: { initial: SettingsTab }) {
   }, [])
 
   function choose(next: SettingsTab, icon = false) {
-    main.current?.scrollTo(0, 0)
+    if (!icon) main.current?.scrollTo(0, 0)
     setTab(next)
     if (icon) targetIcon(value => value + 1)
   }
 
   useEffect(() => {
     if (iconTarget && tab === "appearance" && snapshot) {
-      document.getElementById("icon-settings")?.scrollIntoView({ block: "center" })
+      const container = main.current
+      const section = document.getElementById("icon-settings")
+      if (container && section) {
+        const viewportTop = container.getBoundingClientRect().top + container.clientTop
+        const viewportBottom = viewportTop + container.clientHeight
+        const { top, bottom, height } = section.getBoundingClientRect()
+        if (top < viewportTop && bottom <= viewportBottom) {
+          const offset = height <= container.clientHeight ? top - viewportTop : bottom - viewportBottom
+          container.scrollTo({ top: Math.floor(container.scrollTop + offset) })
+        } else if (bottom > viewportBottom && top >= viewportTop) {
+          const offset = height <= container.clientHeight ? bottom - viewportBottom : top - viewportTop
+          container.scrollTo({ top: Math.ceil(container.scrollTop + offset) })
+        }
+      }
       targetIcon(0)
     }
   }, [iconTarget, tab, snapshot])
@@ -183,7 +196,7 @@ export function Settings({ initial }: { initial: SettingsTab }) {
             <div hidden={tab !== "scripts"}><Scripts /></div>
             <AboutSettings active={tab === "about"} />
             {draft && tab !== "scripts" && tab !== "about" && <form id={tab === "ads" ? "ad-settings" : tab + "-settings"}
-              className="grid min-w-0 gap-3"
+              className="relative grid min-w-0 gap-3"
               inert={busy} onSubmit={event => {
                 event.preventDefault()
                 run(() => save())

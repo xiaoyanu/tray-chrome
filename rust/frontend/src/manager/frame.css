@@ -11,6 +11,7 @@
 
 html, body, #root {
   background: transparent;
+  overflow: clip;
 }
 
 html::before {
@@ -43,7 +44,7 @@ body:has(> [data-radix-popper-content-wrapper], > [data-slot="dialog-overlay"], 
   border: 1px solid var(--border);
   border-radius: var(--frame-radius);
   background: var(--background);
-  overflow: hidden;
+  overflow: clip;
 }
 
 :root[data-maximized] #manager-frame {
