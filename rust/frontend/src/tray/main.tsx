@@ -37,12 +37,15 @@ type Selection = { type: "select"; id: number; operation: Operation }
 type Dismiss = { type: "dismiss" }
 type Request =
   | { type: "ready" }
+  | { type: "closed"; generation: number }
   | { type: "layout"; generation: number; rects: MenuRect[] }
   | ((Selection | Dismiss) & { generation: number })
 
 declare global {
   interface Window {
     renderTrayMenu: (state: TrayState | null) => void
+    showTrayMenu: (generation: number) => void
+    closeTrayMenu: (generation: number) => void
     setTrayRadius: (radius: number) => void
   }
 }
@@ -200,15 +203,38 @@ function TrayMenu({ state }: { state: TrayState }) {
 }
 
 const root = createRoot(document.getElementById("root")!)
+const html = document.documentElement
+let generation: number | undefined
+document.addEventListener("animationend", event => {
+  if (event.animationName === "tray-exit" && html.dataset.trayPhase === "closing" &&
+      generation !== undefined &&
+      (event.target as Element).matches('.tray-menu[data-slot="dropdown-menu-content"]')) {
+    void send({ type: "closed", generation }).catch(reportError)
+  }
+})
 document.addEventListener("contextmenu", event => event.preventDefault())
 window.setTrayRadius = radius => {
   document.documentElement.style.setProperty("--tray-menu-radius", radius + "px")
 }
 window.renderTrayMenu = state => {
+  generation = state?.generation
   if (state) {
-    document.documentElement.classList.toggle("dark", state.dark)
+    html.dataset.trayPhase = "pending"
+    html.classList.toggle("dark", state.dark)
     window.setTrayRadius(state.radius)
+  } else {
+    delete html.dataset.trayPhase
   }
   flushSync(() => root.render(state && <TrayMenu key={state.generation} state={state} />))
+}
+window.showTrayMenu = id => {
+  if (generation === id && html.dataset.trayPhase === "pending") html.dataset.trayPhase = "shown"
+}
+window.closeTrayMenu = id => {
+  if (generation !== id) return
+  document.querySelectorAll<HTMLElement>(".tray-menu").forEach(menu => {
+    menu.style.setProperty("--tray-exit-opacity", getComputedStyle(menu).opacity)
+  })
+  html.dataset.trayPhase = "closing"
 }
 void send({ type: "ready" }).catch(reportError)

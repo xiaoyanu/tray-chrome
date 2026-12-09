@@ -10,10 +10,11 @@ import subprocess
 import tempfile
 import time
 import tkinter as tk
+from urllib.parse import urlsplit
 
 from desktop_check import (
     C, GDI, W, USER, Fixture, ancestor, bounds, center, class_name, click, collect_windows, drag,
-    find_main, foreground, get_cursor, layer, lift, native_text, press, rgb, send_message, set_cursor, signature, stop,
+    find_main, foreground, get_cursor, layer, lift, move_pointer, native_text, press, rgb, send_message, set_cursor, signature, stop,
     set_text, text, visible, wait_for, window_order, window_pid,
 )
 from library_check import (
@@ -95,7 +96,7 @@ def highlight_item(menu, index):
 
 
 def right_click(point):
-    assert set_cursor(*point), C.WinError(C.get_last_error())
+    move_pointer(point)
     USER.mouse_event(0x0008, 0, 0, 0, 0)
     time.sleep(0.04)
     USER.mouse_event(0x0010, 0, 0, 0, 0)
@@ -138,12 +139,23 @@ def open_tray(pid, hwnd, ui):
     assert set_cursor(*ui.point("#more"))
     assert post_message(hwnd, 0x8001, 0, 0x0205)  # Tray callback / WM_RBUTTONUP
     tray = wait_for(lambda: find_owned(pid, "TrayChrome 托盘菜单"), "HTML tray menu")
-    wait_for(lambda: get_foreground() == tray, "tray menu gets keyboard focus")
+    wait_for(lambda: get_foreground() == tray, "tray menu gets its native foreground window")
+    port = urlsplit(ui.target["webSocketDebuggerUrl"]).port
+    target = wait_for(lambda: tray_target(port), "tray WebView")
+    wait_for(lambda: eval_js(target, "document.hasFocus() && !!document.querySelector('[role=menu]')"),
+             "tray menu gets WebView keyboard focus")
     return tray
 
 
 def tray_target(port):
     return next((target for target in devtools(port) if target["url"] == "http://tauri.localhost/tray.html"), None)
+
+
+def hover_tray(point):
+    x, y = point
+    move_pointer((x - 2, y))
+    time.sleep(0.025)
+    move_pointer(point)
 
 
 def tray_item_point(target, hwnd, name, label):
@@ -159,6 +171,47 @@ def tray_item_point(target, hwnd, name, label):
     }})()"""), f"{label} in {name}")
     left, top, _, _ = bounds(hwnd)
     return left + round(rect[0]), top + round(rect[1])
+
+
+def check_tray_animation(pid, hwnd, ui, port):
+    tray = open_tray(pid, hwnd, ui)
+    target = wait_for(lambda: tray_target(port), "tray animation page")
+    wait_for(lambda: eval_js(target, "getComputedStyle(document.querySelector('.tray-menu')).animationName") == "tray-enter",
+             "tray CSS enter animation")
+    eval_js(target, '''(() => {
+        window.trayEnters = 0;
+        window.trayExits = 0;
+        document.addEventListener("animationstart", event => {
+            if (!event.target.matches('.tray-menu[data-slot="dropdown-menu-content"]')) return;
+            if (event.animationName === "tray-enter") window.trayEnters++;
+            if (event.animationName === "tray-exit") window.trayExits++;
+        });
+    })()''')
+    press(0x1B)
+    wait_for(lambda: not visible(tray), "tray closes after animation")
+    assert eval_js(target, "window.trayExits") == 1
+    for index in range(10):
+        assert open_tray(pid, hwnd, ui) == tray, "reuse the tray host"
+        wait_for(lambda: eval_js(target, "window.trayEnters") == index + 1, "each open animates")
+        press(0x1B)
+        wait_for(lambda: not visible(tray), "tray hides after animation")
+    assert eval_js(target, "window.trayExits") == 11
+    assert open_tray(pid, hwnd, ui) == tray
+    x, y = eval_js(target, """(() => {
+        const {left, top, bottom} = document.querySelector('.tray-menu').getBoundingClientRect();
+        return [(left - 9) * devicePixelRatio, (top + bottom) / 2 * devicePixelRatio];
+    })()""")
+    left, top, _, _ = bounds(tray)
+    shadow = (left + round(x), top + round(y))
+    move_pointer(shadow)
+    wait_for(lambda: ancestor(window_from_point(W.POINT(*shadow)), 2) != tray,
+             "the native shadow pixels pass through")
+    press(0x1B)
+    wait_for(lambda: not visible(tray), "Escape closes with the cursor in the shadow")
+    assert open_tray(pid, hwnd, ui) == tray
+    click(shadow)
+    wait_for(lambda: not visible(tray), "clicking through the shadow dismisses the menu")
+    print("Tray animation: 10 successive opens and closes on one native host, with shadow click-through", flush=True)
 
 
 def tray_radius_is(target, label, radius):
@@ -243,7 +296,7 @@ def check_corners(pid, hwnd, port):
         tray = open_tray(pid, hwnd, ui)
         target = wait_for(lambda: tray_target(port), "HTML tray menu page")
         wait_for(lambda: tray_radius_is(target, "托盘菜单", radius), f"tray menu uses {radius}px", 5)
-        assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "加载 App 组"))
+        hover_tray(tray_item_point(target, tray, "托盘菜单", "加载 App 组"))
         wait_for(lambda: tray_radius_is(target, "加载 App 组", radius), f"tray submenu uses {radius}px", 5)
         if change_to is not None:
             ask(settings, "settings_save", {"appearance": {"radius": change_to}})
@@ -380,7 +433,7 @@ def check_tray_and_more(pid, hwnd, port, base):
         tray = open_tray(pid, hwnd, ui)
         target = wait_for(lambda: tray_target(port), "tray page")
         check_tray_theme(target, "托盘菜单", dark)
-        assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "加载 App 组"))
+        hover_tray(tray_item_point(target, tray, "托盘菜单", "加载 App 组"))
         check_tray_theme(target, "加载 App 组", dark)
         click(ui.point("#address"))
         wait_for(lambda: not visible(tray), "tray dismisses when clicking another window")
@@ -403,8 +456,8 @@ def check_tray_and_more(pid, hwnd, port, base):
 
     def bookmark_point():
         tray = open_tray(pid, hwnd, ui)
-        assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "收藏夹"))
-        assert set_cursor(*tray_item_point(target, tray, "收藏夹", "Theme & folder"))
+        hover_tray(tray_item_point(target, tray, "托盘菜单", "收藏夹"))
+        hover_tray(tray_item_point(target, tray, "收藏夹", "Theme & folder"))
         return tray, tray_item_point(target, tray, "Theme & folder", "Tray & bookmark")
 
     tray, point = bookmark_point()
@@ -547,6 +600,7 @@ def check(exe, only):
             ui = ChromeUI(port, hwnd)
             if only == "menus":
                 check_tray_and_more(proc.pid, hwnd, port, base)
+                check_tray_animation(proc.pid, hwnd, ui, port)
 
             if only == "corners":
                 check_corners(proc.pid, hwnd, port)
@@ -800,8 +854,8 @@ def check(exe, only):
                 check_config_button(bookmarks, root)
                 tray = open_tray(proc.pid, hwnd, ui)
                 target = wait_for(lambda: tray_target(port), "tray for editing a bookmark")
-                assert set_cursor(*tray_item_point(target, tray, "托盘菜单", "收藏夹"))
-                assert set_cursor(*tray_item_point(target, tray, "收藏夹", "Folder"))
+                hover_tray(tray_item_point(target, tray, "托盘菜单", "收藏夹"))
+                hover_tray(tray_item_point(target, tray, "收藏夹", "Folder"))
                 right_click(tray_item_point(target, tray, "Folder", "Inside"))
                 click(tray_item_point(target, tray, "书签操作", "编辑"))
                 wait_for(lambda: not visible(tray), "tray closes after editing command")

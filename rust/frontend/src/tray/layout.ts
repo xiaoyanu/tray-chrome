@@ -1,4 +1,4 @@
-export type MenuRect = [left: number, top: number, right: number, bottom: number]
+export type MenuRect = { bounds: [left: number, top: number, right: number, bottom: number]; interactive: boolean }
 
 export function observeMenuLayout(report: (rects: MenuRect[]) => void) {
   let active = true
@@ -16,7 +16,7 @@ export function observeMenuLayout(report: (rects: MenuRect[]) => void) {
         observed.delete(menu)
       }
     }
-    for (const menu of document.querySelectorAll<HTMLElement>(".tray-menu[data-state=open]")) {
+    for (const menu of document.querySelectorAll<HTMLElement>(".tray-menu")) {
       if (!observed.has(menu)) {
         resize.observe(menu)
         observed.add(menu)
@@ -26,9 +26,9 @@ export function observeMenuLayout(report: (rects: MenuRect[]) => void) {
       if (!width || !height || right <= 0 || bottom <= 0 ||
           left >= window.innerWidth || top >= window.innerHeight ||
           getComputedStyle(menu).visibility !== "visible") continue
-      rects.push([left, top, right, bottom])
+      rects.push({ bounds: [left, top, right, bottom], interactive: menu.dataset.state === "open" })
     }
-    const layout = JSON.stringify(rects)
+    const layout = JSON.stringify([rects, document.documentElement.style.getPropertyValue("--tray-menu-radius")])
     if (rects.length && layout !== previous) {
       previous = layout
       report(rects)

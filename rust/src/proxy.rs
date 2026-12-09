@@ -58,7 +58,7 @@ impl App {
         });
         self.reset_find();
         basic_auth::cancel(self.hwnd);
-        tray_menu::close();
+        tray_menu::close(self.hwnd);
         manager::close_all();
         self.dismiss_chrome();
         self.chrome.close_view();

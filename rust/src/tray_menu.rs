@@ -1,11 +1,21 @@
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 use tauri::{
     webview::NewWindowResponse, Manager, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
 };
 
+use windows::{
+    core::BOOL,
+    Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED},
+};
+
+pub(super) const ESCAPE_HOTKEY: i32 = 0x5452;
+pub(super) const CLOSE_TIMER: usize = 96;
 pub(super) const REQUEST: u32 = WM_APP + 43;
 const LABEL_PREFIX: &str = "tray-menu-";
 const CLASS: &str = "TrayChromeRustTrayMenu";
@@ -96,8 +106,39 @@ pub(super) struct Anchor {
 }
 
 struct Host {
+    owner: HWND,
     window: WebviewWindow,
     hwnd: HWND,
+    mouse_hook: HHOOK,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.mouse_hook);
+            let _ = UnregisterHotKey(Some(self.owner), ESCAPE_HOTKEY);
+        }
+    }
+}
+
+struct HitRegion {
+    hwnd: HWND,
+    work: RECT,
+    region: HRGN,
+}
+
+impl Drop for HitRegion {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.region.into());
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct MenuRect {
+    bounds: [f64; 4],
+    interactive: bool,
 }
 
 struct Session {
@@ -117,7 +158,10 @@ pub(super) enum Request {
     Ready,
     Layout {
         generation: u32,
-        rects: Vec<[f64; 4]>,
+        rects: Vec<MenuRect>,
+    },
+    Closed {
+        generation: u32,
     },
     Dismiss {
         generation: u32,
@@ -135,6 +179,8 @@ thread_local! {
     static READY: Cell<bool> = const { Cell::new(false) };
     static CREATING: Cell<bool> = const { Cell::new(false) };
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static CLOSING: Cell<Option<(u32, Instant)>> = const { Cell::new(None) };
+    static HIT_REGION: RefCell<Option<HitRegion>> = const { RefCell::new(None) };
     static NEXT_SESSION: Cell<u32> = const { Cell::new(0) };
     static INBOX: RefCell<Vec<(u32, Request)>> = const { RefCell::new(Vec::new()) };
 }
@@ -149,6 +195,7 @@ pub(super) unsafe fn open(
         focus_webview();
         return;
     }
+    finish_close(owner);
     let Some(dark) = APP.with(|state| {
         state
             .borrow()
@@ -238,7 +285,30 @@ pub(super) unsafe fn prepare(owner: HWND) {
         .map_err(chrome::error)
         .and_then(|window| {
             let hwnd = window.hwnd().map_err(chrome::error)?;
-            Ok(Host { window, hwnd })
+            let disabled = BOOL(1);
+            if let Err(error) = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&disabled as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            ) {
+                diagnostics::write(format_args!(
+                    "Unable to disable tray window transitions: {error}"
+                ));
+            }
+            let mouse_hook = match install_mouse_hook(hwnd) {
+                Ok(hook) => hook,
+                Err(error) => {
+                    let _ = window.destroy();
+                    return Err(error);
+                }
+            };
+            Ok(Host {
+                owner,
+                window,
+                hwnd,
+                mouse_hook,
+            })
         });
     CREATING.set(false);
     if host_generation != HOST_GENERATION.get() {
@@ -285,6 +355,8 @@ pub(super) unsafe fn prepare(owner: HWND) {
                     HOST_GENERATION.set(host_generation.wrapping_add(1));
                     READY.set(false);
                     SESSION.take();
+                    HIT_REGION.take();
+                    finish_close(HWND(owner as *mut _));
                 }
                 false
             }
@@ -311,6 +383,9 @@ fn current_generation() -> Option<u32> {
 }
 
 pub(super) unsafe fn focus_webview() {
+    if current_generation().is_none() {
+        return;
+    }
     if let Some((window, hwnd)) =
         HOST.with(|host| host.borrow().as_ref().map(|h| (h.window.clone(), h.hwnd)))
     {
@@ -462,12 +537,19 @@ pub(super) unsafe fn dispatch(owner: HWND) {
                 present();
             }
             Request::Layout { generation, rects } if current_generation() == Some(generation) => {
-                layout(rects)
+                layout(generation, rects)
+            }
+            Request::Closed { generation }
+                if CLOSING
+                    .get()
+                    .is_some_and(|(closing, _)| closing == generation) =>
+            {
+                finish_close(owner)
             }
             Request::Dismiss { generation }
                 if current_generation() == Some(generation) && !pressing_tray_icon(owner) =>
             {
-                dismiss()
+                begin_close(owner);
             }
             Request::Select {
                 generation,
@@ -481,7 +563,7 @@ pub(super) unsafe fn dispatch(owner: HWND) {
                     })
                 });
                 if allowed {
-                    if let Some(session) = hide() {
+                    if let Some(session) = begin_close(owner) {
                         (session.select)(id, operation);
                     }
                 }
@@ -491,31 +573,57 @@ pub(super) unsafe fn dispatch(owner: HWND) {
     }
 }
 
-unsafe fn layout(rects: Vec<[f64; 4]>) {
-    let Some((scale, width, height)) = SESSION.with(|session| {
+unsafe fn layout(generation: u32, rects: Vec<MenuRect>) {
+    let Some((scale, work)) = SESSION.with(|session| {
         let session = session.borrow();
         let session = session.as_ref()?;
-        Some((
-            session.scale,
-            session.work.right - session.work.left,
-            session.work.bottom - session.work.top,
-        ))
+        Some((session.scale, session.work))
     }) else {
         return;
     };
-    let Some((window, hwnd)) =
-        HOST.with(|host| host.borrow().as_ref().map(|h| (h.window.clone(), h.hwnd)))
-    else {
+    let Some((window, hwnd, owner)) = HOST.with(|host| {
+        host.borrow()
+            .as_ref()
+            .map(|h| (h.window.clone(), h.hwnd, h.owner))
+    }) else {
         return;
     };
     let region = CreateRectRgn(0, 0, 0, 0);
     if region.is_invalid() {
         return;
     }
+    let hit = HitRegion {
+        hwnd,
+        work,
+        region: CreateRectRgn(0, 0, 0, 0),
+    };
+    let width = work.right - work.left;
+    let height = work.bottom - work.top;
     let mut empty = true;
-    for [left, top, right, bottom] in rects.into_iter().take(40) {
+    for MenuRect {
+        bounds: [left, top, right, bottom],
+        interactive,
+    } in rects.into_iter().take(40)
+    {
         if right <= left || bottom <= top {
             continue;
+        }
+        if interactive && !hit.region.is_invalid() {
+            let x = (left * scale).floor() as i32;
+            let y = (top * scale).floor() as i32;
+            let right = (right * scale).ceil() as i32;
+            let bottom = (bottom * scale).ceil() as i32;
+            let diameter = (2.0 * f64::from(corners::radius()) * scale).round() as i32;
+            let diameter = diameter.min(right - x).min(bottom - y);
+            let part = if diameter > 0 {
+                CreateRoundRectRgn(x, y, right, bottom, diameter, diameter)
+            } else {
+                CreateRectRgn(x, y, right, bottom)
+            };
+            if !part.is_invalid() {
+                CombineRgn(Some(hit.region), Some(hit.region), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
+            }
         }
         let left = (((left - SHADOW_MARGIN) * scale).floor() as i32).clamp(0, width);
         let top = (((top - SHADOW_MARGIN) * scale).floor() as i32).clamp(0, height);
@@ -534,15 +642,132 @@ unsafe fn layout(rects: Vec<[f64; 4]>) {
         let _ = DeleteObject(region.into());
         return;
     }
+    HIT_REGION.set(Some(hit));
     if !IsWindowVisible(hwnd).as_bool() {
+        // Escape stays available while the shadow is passing clicks through the WebView.
+        let _ = RegisterHotKey(
+            Some(owner),
+            ESCAPE_HOTKEY,
+            MOD_NOREPEAT,
+            u32::from(VK_ESCAPE.0),
+        );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = window.set_focus();
+        focus_webview();
+        if let Err(error) = window.eval(format!("showTrayMenu({generation})")) {
+            diagnostics::write(format_args!("Unable to show tray menu: {error}"));
+            hide();
+            return;
+        }
+    }
+    let mut point = POINT::default();
+    if GetPhysicalCursorPos(&mut point).is_ok() {
+        update_hit_test(point);
     }
 }
 
-unsafe fn hide() -> Option<Session> {
+unsafe fn install_mouse_hook(hwnd: HWND) -> Result<HHOOK> {
+    let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+    SetLayeredWindowAttributes(hwnd, COLORREF(0), u8::MAX, LWA_ALPHA)?;
+    let module = HINSTANCE(GetModuleHandleW(None)?.0);
+    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_input), Some(module), 0)
+}
+
+unsafe extern "system" fn mouse_input(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && matches!(
+            msg.0 as u32,
+            WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+                | WM_XBUTTONDOWN
+        )
+    {
+        update_hit_test((*(data.0 as *const MSLLHOOKSTRUCT)).pt);
+    }
+    CallNextHookEx(None, code, msg, data)
+}
+
+unsafe fn update_hit_test(point: POINT) {
+    let hit = HIT_REGION.with_borrow(|hit| {
+        let hit = hit.as_ref()?;
+        Some((
+            hit.hwnd,
+            PtInRegion(hit.region, point.x - hit.work.left, point.y - hit.work.top).as_bool(),
+        ))
+    });
+    if let Some((hwnd, inside)) = hit {
+        set_click_through(hwnd, !inside);
+    }
+}
+
+unsafe fn set_click_through(hwnd: HWND, through: bool) {
+    // The display region includes the CSS shadow. Only the rounded menu accepts input.
+    let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    let mask = WS_EX_TRANSPARENT.0 as i32;
+    let next = if through { style | mask } else { style & !mask };
+    if next != style {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+    }
+}
+
+pub(super) unsafe fn escape(owner: HWND) {
+    let foreground = GetForegroundWindow();
+    if HOST.with_borrow(|host| host.as_ref().is_some_and(|host| host.hwnd == foreground)) {
+        begin_close(owner);
+    }
+}
+
+unsafe fn begin_close(owner: HWND) -> Option<Session> {
     let session = SESSION.take()?;
+    let _ = UnregisterHotKey(Some(owner), ESCAPE_HOTKEY);
+    HIT_REGION.take();
+    let host = HOST.with_borrow(|host| host.as_ref().map(|h| (h.window.clone(), h.hwnd)));
+    if let Some((window, hwnd)) = host.filter(|(_, hwnd)| IsWindowVisible(*hwnd).as_bool()) {
+        set_click_through(hwnd, true);
+        if SetTimer(Some(owner), CLOSE_TIMER, 250, None) != 0 {
+            let generation = session.generation;
+            CLOSING.set(Some((
+                generation,
+                Instant::now() + Duration::from_millis(240),
+            )));
+            match window.eval(format!("closeTrayMenu({generation})")) {
+                Ok(()) => return Some(session),
+                Err(error) => {
+                    diagnostics::write(format_args!("Unable to close tray menu: {error}"))
+                }
+            }
+            finish_close(owner);
+            return Some(session);
+        }
+    }
+    hide_window();
+    Some(session)
+}
+
+pub(super) unsafe fn close_timeout(owner: HWND) {
+    if CLOSING
+        .get()
+        .is_some_and(|(_, deadline)| Instant::now() >= deadline)
+    {
+        finish_close(owner);
+    }
+}
+
+unsafe fn finish_close(owner: HWND) {
+    if CLOSING.take().is_some() {
+        let _ = KillTimer(Some(owner), CLOSE_TIMER);
+        hide_window();
+    }
+}
+
+unsafe fn hide_window() {
+    HIT_REGION.take();
     if let Some((window, hwnd)) = HOST.with(|host| {
         host.borrow()
             .as_ref()
@@ -553,16 +778,25 @@ unsafe fn hide() -> Option<Session> {
             diagnostics::write(format_args!("Unable to clear tray menu: {error}"));
         }
     }
-    Some(session)
+}
+
+unsafe fn hide() {
+    if SESSION.take().is_some() {
+        if let Some(owner) = HOST.with_borrow(|host| host.as_ref().map(|host| host.owner)) {
+            let _ = UnregisterHotKey(Some(owner), ESCAPE_HOTKEY);
+        }
+        hide_window();
+    }
 }
 
 pub(super) unsafe fn dismiss() {
     hide();
 }
 
-pub(super) unsafe fn close() {
+pub(super) unsafe fn close(owner: HWND) {
     HOST_GENERATION.set(HOST_GENERATION.get().wrapping_add(1));
-    dismiss();
+    finish_close(owner);
+    hide();
     READY.set(false);
     if let Some(host) = HOST.take() {
         let _ = host.window.destroy();

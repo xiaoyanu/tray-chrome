@@ -21,8 +21,26 @@ html, body {
     min(calc(var(--tray-menu-max-width) * 0.1465), calc(var(--radix-dropdown-menu-content-available-height, 100vh) * 0.1465)));
   box-shadow: 0 2px 7px rgb(0 0 0 / 30%);
   scrollbar-width: thin;
-  /* The native hit region follows the visible menus. */
+  /* Only opacity animates so the native region always uses the stable menu bounds. */
   animation: none;
+}
+
+[data-tray-phase="pending"] .tray-menu { opacity: 0; }
+[data-tray-phase="shown"] .tray-menu[data-state="open"] { animation: tray-enter 150ms ease backwards; }
+[data-tray-phase="shown"] .tray-menu[data-state="closed"],
+[data-tray-phase="closing"] .tray-menu {
+  animation: tray-exit 150ms ease both;
+  pointer-events: none;
+}
+
+@keyframes tray-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes tray-exit {
+  from { opacity: var(--tray-exit-opacity, 1); }
+  to { opacity: 0; }
 }
 
 .tray-menu[data-slot="dropdown-menu-sub-content"] {

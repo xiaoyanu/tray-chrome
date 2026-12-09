@@ -944,6 +944,7 @@ unsafe extern "system" fn window_proc(
         WM_TIMER if wparam.0 == window_settings::VISIBILITY_TIMER => {
             mutate(|app| app.check_visibility_timeout());
         }
+        WM_TIMER if wparam.0 == tray_menu::CLOSE_TIMER => tray_menu::close_timeout(hwnd),
         WM_TIMER if wparam.0 == chrome::SHEET_FRAME_TIMER => mutate(|app| {
             app.layout();
         }),
@@ -997,6 +998,7 @@ unsafe extern "system" fn window_proc(
             }
         }
         ACTION => mutate(|app| app.action(wparam.0)),
+        WM_HOTKEY if wparam.0 == tray_menu::ESCAPE_HOTKEY as usize => tray_menu::escape(hwnd),
         WM_HOTKEY => mutate(|app| {
             if app.group_switch {
                 return;
@@ -1110,7 +1112,7 @@ unsafe extern "system" fn window_proc(
             });
         }),
         chrome::EXIT_WINDOW => {
-            tray_menu::close();
+            tray_menu::close(hwnd);
             manager::close_all();
             mutate(|app| {
                 app.chrome.close_view();
