@@ -77,7 +77,7 @@ cargo +stable-x86_64-pc-windows-msvc build --release --locked
 
 两版功能相同，均使用系统安装的 Microsoft Edge WebView2 Runtime。压缩包、SHA-256 文件和解包后的 EXE 位于 `target\packages`。
 
-GitHub 发行标签使用 `rust-v<版本>`，完整版附件使用脚本生成的 `TrayChrome-Rust-<版本>-win-x64.zip` 文件名。「设置 → 关于 → 检查更新」会查找带有该附件的正式发行，并在有新版时提供下载入口。
+GitHub 发行标签使用纯版本号 `<版本>`，例如 `0.1.0`。将脚本生成的完整版 `TrayChrome-Rust-<版本>-win-x64.zip` 和精简版 `TrayChrome-Rust-<版本>-win-x64-lite.zip` 上传为发行附件。「设置 → 关于 → 检查更新」会识别带有完整版附件的正式发行，并在有新版时提供下载入口。旧版 `rust-v<版本>` 标签仍可识别。
 
 ## 复测
 

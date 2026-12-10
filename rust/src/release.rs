@@ -25,9 +25,10 @@ fn version(text: &str) -> Option<[u64; 3]> {
 }
 
 pub(super) fn asset_url(tag: &str) -> Option<String> {
-    version(tag)?;
+    let release_version = tag.strip_prefix("rust-v").unwrap_or(tag);
+    version(release_version)?;
     Some(format!(
-        "{DOWNLOAD_BASE}/rust-v{tag}/TrayChrome-Rust-{tag}-win-x64.zip"
+        "{DOWNLOAD_BASE}/{tag}/TrayChrome-Rust-{release_version}-win-x64.zip"
     ))
 }
 
@@ -36,13 +37,15 @@ fn available(releases: &[Value]) -> impl Iterator<Item = ([u64; 3], &str)> {
         .iter()
         .filter(|release| release["draft"] == false && release["prerelease"] == false)
         .filter_map(|release| {
-            let tag = release["tag_name"].as_str()?.strip_prefix("rust-v")?;
+            let tag = release["tag_name"].as_str()?;
+            let release_version = tag.strip_prefix("rust-v").unwrap_or(tag);
+            let number = version(release_version)?;
             let url = asset_url(tag)?;
             let has_archive = release["assets"]
                 .as_array()?
                 .iter()
                 .any(|asset| asset["state"] == "uploaded" && asset["browser_download_url"] == url);
-            has_archive.then(|| (version(tag).expect("asset URL requires a version"), tag))
+            has_archive.then_some((number, tag))
         })
 }
 
@@ -83,21 +86,30 @@ mod tests {
 
     #[test]
     fn chooses_only_a_stable_rust_release_with_the_expected_windows_archive() {
-        let fixture = |tag: &str, version, prerelease, draft| {
+        let fixture = |tag: &str, prerelease, draft| {
             json!({
                 "tag_name": tag, "draft": draft, "prerelease": prerelease,
-                "assets": [{"state":"uploaded", "browser_download_url":asset_url(version)}],
+                "assets": [{"state":"uploaded", "browser_download_url":asset_url(tag)}],
             })
         };
         let releases = [
-            fixture("v90.0.0", "90.0.0", false, false),
-            fixture("rust-v2.0.0", "2.0.0", true, false),
-            fixture("rust-v1.0.0", "1.0.0", false, true),
-            fixture("rust-v0.11.0", "0.11.1", false, false),
-            fixture("rust-v0.9.0", "0.9.0", false, false),
-            fixture("rust-v0.10.0", "0.10.0", false, false),
+            fixture("v90.0.0", false, false),
+            fixture("rust-v2.0.0", true, false),
+            fixture("rust-v1.0.0", false, true),
+            fixture("0.11.0", false, false),
+            fixture("rust-v0.8.0", false, false),
+            fixture("rust-v0.9.0", false, false),
+            fixture("rust-v0.10.0", false, false),
         ];
-        assert_eq!(available(&releases).max(), Some(([0, 10, 0], "0.10.0")));
+        assert_eq!(available(&releases).max(), Some(([0, 11, 0], "0.11.0")));
+        assert_eq!(
+            asset_url("0.11.0").as_deref(),
+            Some("https://github.com/xiaoyanu/tray-chrome/releases/download/0.11.0/TrayChrome-Rust-0.11.0-win-x64.zip")
+        );
+        assert_eq!(
+            asset_url("rust-v0.10.0").as_deref(),
+            Some("https://github.com/xiaoyanu/tray-chrome/releases/download/rust-v0.10.0/TrayChrome-Rust-0.10.0-win-x64.zip")
+        );
         assert!(asset_url("0.10.0/other").is_none());
     }
 }
