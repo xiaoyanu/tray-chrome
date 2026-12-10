@@ -436,6 +436,7 @@ impl App {
         self.privacy_locked = false;
         set_locked(false);
         self.privacy_feedback = None;
+        self.reapply_page_color_scheme();
         self.set_privacy_webviews(false);
         window_mouse::passthrough::set_browser_locked(self.locked);
         self.sync_mouse_hook();

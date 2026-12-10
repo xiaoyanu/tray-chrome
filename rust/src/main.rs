@@ -638,7 +638,7 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
         Some(icon) => icon,
         None => LoadIconW(None, IDI_APPLICATION)?,
     };
-    let chrome = chrome::Chrome::new(handle)?;
+    let chrome = chrome::Chrome::new(handle, preferences.dark_theme)?;
     let hwnd = chrome.hwnd()?;
     let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     SetWindowLongPtrW(
@@ -671,12 +671,7 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
         Some(LPARAM(icon.0 as isize)),
     );
     instances::register(hwnd, &data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    let alpha = if preferences.privacy.enabled() {
-        u8::MAX
-    } else {
-        window_alpha(opacity)
-    };
-    SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
+    SetLayeredWindowAttributes(hwnd, COLORREF(0), window_alpha(opacity), LWA_ALPHA)?;
     window_mouse::passthrough::attach_browser(hwnd)?;
     let mut tray = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -1592,11 +1587,7 @@ impl App {
     }
 
     unsafe fn apply_opacity(&self) {
-        let opacity = if self.privacy_locked {
-            u16::from(u8::MAX)
-        } else {
-            u16::from(window_alpha(self.displayed_opacity()))
-        };
+        let opacity = u16::from(window_alpha(self.displayed_opacity()));
         let alpha = self.visibility_fade.as_ref().map_or(opacity, |fade| {
             let blended = (opacity * u16::from(fade.level) + 127) / 255;
             // Keep the WebViews painting while the first frame is effectively transparent.

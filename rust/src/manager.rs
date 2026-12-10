@@ -8,8 +8,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use tauri::{
-    webview::NewWindowResponse, Manager, Theme, Webview, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    webview::NewWindowResponse, Manager, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
 use webview2_com::{CoTaskMemPWSTR, ProcessFailedEventHandler};
 use windows::core::Interface;
@@ -265,7 +265,7 @@ fn create(
     .shadow(false)
     .visible(false)
     .center()
-    .theme(Some(theme(dark)))
+    .theme(chrome::window_theme(dark))
     .with_environment(environment)
     .data_directory(root.join("WebView2"))
     .incognito(true)
@@ -280,7 +280,14 @@ fn create(
     .on_new_window(|_, _| NewWindowResponse::Deny)
     .build()
     .map_err(chrome::error)?;
-    set_webview_color_scheme(&view, dark);
+    mutate(|app| {
+        let current_dark = app.preferences.dark_theme;
+        if current_dark != dark {
+            let _ = view.set_theme(chrome::window_theme(current_dark));
+        }
+        set_webview_color_scheme(&view, current_dark);
+        unsafe { app.reapply_page_color_scheme() };
+    });
     let hwnd = view.hwnd().map_err(chrome::error)?;
     if !unsafe { SetWindowSubclass(hwnd, Some(window_proc), 1, 0) }.as_bool() {
         let error = Error::from_thread();
@@ -467,14 +474,6 @@ unsafe fn show_settings_tab(panel: Panel) {
     }
 }
 
-fn theme(dark: bool) -> Theme {
-    if dark {
-        Theme::Dark
-    } else {
-        Theme::Light
-    }
-}
-
 fn set_webview_color_scheme(view: &WebviewWindow, dark: bool) {
     if let Err(error) = view.with_webview(move |view| {
         if let Err(error) = unsafe { page_display::set_color_scheme(&view.controller(), dark) } {
@@ -494,7 +493,7 @@ pub(super) unsafe fn change_theme(dark: bool) {
             .collect::<Vec<_>>()
     });
     for (panel, view) in open {
-        let _ = view.set_theme(Some(theme(dark)));
+        let _ = view.set_theme(chrome::window_theme(dark));
         set_webview_color_scheme(&view, dark);
         post(panel, json!({"event":"theme_changed","dark":dark}));
     }

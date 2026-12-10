@@ -304,7 +304,7 @@ pub(super) unsafe fn prepare(owner: HWND) {
         present();
         return;
     }
-    let Some((app, environment, profile)) = APP.with(|state| {
+    let Some((app, environment, profile, dark)) = APP.with(|state| {
         let state = state.borrow();
         // Restart takes the old environment. finish_begin retries pending menus once
         // the new environment is installed.
@@ -313,6 +313,7 @@ pub(super) unsafe fn prepare(owner: HWND) {
             app.chrome.window.app_handle().clone(),
             app.environment.clone()?,
             app.profile.clone(),
+            app.preferences.dark_theme,
         ))
     }) else {
         return;
@@ -325,6 +326,7 @@ pub(super) unsafe fn prepare(owner: HWND) {
     let label = format!("{LABEL_PREFIX}{host_generation}");
     let result = WebviewWindowBuilder::new(&app, label, WebviewUrl::App("tray.html".into()))
         .title("TrayChrome 托盘菜单")
+        .theme(chrome::window_theme(dark))
         .window_classname(CLASS)
         .owner_raw(owner)
         .inner_size(1.0, 1.0)
@@ -348,6 +350,13 @@ pub(super) unsafe fn prepare(owner: HWND) {
         .build()
         .map_err(chrome::error)
         .and_then(|window| {
+            mutate(|app| {
+                let current_dark = app.preferences.dark_theme;
+                if current_dark != dark {
+                    let _ = window.set_theme(chrome::window_theme(current_dark));
+                }
+                app.reapply_page_color_scheme();
+            });
             let hwnd = window.hwnd().map_err(chrome::error)?;
             let disabled = BOOL(1);
             if let Err(error) = DwmSetWindowAttribute(
@@ -479,6 +488,23 @@ unsafe fn pressing_tray_icon(owner: HWND) -> bool {
     let mut cursor = POINT::default();
     GetCursorPos(&mut cursor).is_ok()
         && Shell_NotifyIconGetRect(&icon).is_ok_and(|rect| PtInRect(&rect, cursor).as_bool())
+}
+
+pub(super) fn change_theme(dark: bool) {
+    SESSION.with(|session| {
+        if let Some(session) = session.borrow_mut().as_mut() {
+            session.dark = dark;
+        }
+    });
+    let window = HOST.with(|host| host.borrow().as_ref().map(|host| host.window.clone()));
+    if let Some(window) = window {
+        let _ = window.set_theme(chrome::window_theme(dark));
+        if READY.get() {
+            let _ = window.eval(format!(
+                "document.documentElement.classList.toggle('dark', {dark})"
+            ));
+        }
+    }
 }
 
 pub(super) fn refresh_corners() {

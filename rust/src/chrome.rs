@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 use tauri::{
     webview::{NewWindowResponse, WebviewBuilder},
-    PhysicalPosition, PhysicalSize, WebviewUrl,
+    PhysicalPosition, PhysicalSize, Theme, WebviewUrl,
 };
 use webview2_com::{ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*};
 
@@ -66,10 +66,15 @@ pub(super) fn error(error: tauri::Error) -> Error {
     Error::new(E_FAIL, error.to_string())
 }
 
+pub(super) fn window_theme(dark: bool) -> Option<Theme> {
+    Some(if dark { Theme::Dark } else { Theme::Light })
+}
+
 impl Chrome {
-    pub fn new(handle: &tauri::AppHandle) -> Result<Self> {
+    pub fn new(handle: &tauri::AppHandle, dark: bool) -> Result<Self> {
         let window = tauri::window::WindowBuilder::new(handle, "main")
             .title("TrayChrome")
+            .theme(window_theme(dark))
             .window_classname(CLASS)
             .visible(false)
             .decorations(false)
@@ -123,6 +128,7 @@ impl Chrome {
                 PhysicalSize::new(client.right as u32, client.bottom as u32),
             )
             .map_err(error)?;
+        mutate(|app| app.reapply_page_color_scheme());
         let result = (|| {
             // The Tauri dispatcher executes with_webview immediately on its UI thread.
             webview

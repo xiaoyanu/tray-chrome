@@ -700,10 +700,12 @@ impl App {
         }
         if theme_changed {
             let dark = self.preferences.dark_theme;
+            let _ = self.chrome.window.set_theme(chrome::window_theme(dark));
+            tray_menu::change_theme(dark);
+            manager::change_theme(dark);
             for controller in self.tabs.iter().filter_map(|tab| tab.controller.as_ref()) {
                 let _ = page_display::apply_theme(controller, dark);
             }
-            manager::change_theme(dark);
         }
         if corners_changed
             || page_corners_changed
@@ -1318,6 +1320,19 @@ unsafe fn attach_privacy_guards(view: &ICoreWebView2) -> Result<()> {
 }
 
 impl App {
+    pub(super) unsafe fn reapply_page_color_scheme(&self) {
+        // Tauri WebViews can overwrite WebView2's profile-wide color scheme.
+        for controller in self.tabs.iter().filter_map(|tab| tab.controller.as_ref()) {
+            if let Err(error) =
+                page_display::set_color_scheme(controller, self.preferences.dark_theme)
+            {
+                diagnostics::write(format_args!(
+                    "Unable to restore webpage color scheme: {error}"
+                ));
+            }
+        }
+    }
+
     pub(super) unsafe fn set_privacy_webviews(&self, locked: bool) {
         for tab in &self.tabs {
             if let Some(controller) = &tab.controller {
