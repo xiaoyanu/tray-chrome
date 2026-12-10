@@ -66,6 +66,7 @@ enum SettingsTab {
     Scripts,
     Browser,
     Ads,
+    Privacy,
 }
 
 impl SettingsTab {
@@ -76,6 +77,7 @@ impl SettingsTab {
             Self::Scripts => "scripts",
             Self::Browser => "browser",
             Self::Ads => "ads",
+            Self::Privacy => "privacy",
         }
     }
 }
@@ -179,6 +181,9 @@ pub(super) unsafe fn open_ad_settings() {
 }
 
 unsafe fn open_at(panel: Panel, install: Option<String>, settings_tab: SettingsTab) {
+    if privacy::locked() {
+        return;
+    }
     if let Some((hwnd, ready)) = WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
         let existing = windows.get_mut(&panel)?;
@@ -372,6 +377,9 @@ pub(super) unsafe fn dispatch_requests() {
     };
     let requests = INBOX.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
     for (label, request) in requests {
+        if privacy::locked() {
+            break;
+        }
         let target = WINDOWS.with(|windows| {
             windows.borrow().iter().find_map(|(&panel, window)| {
                 (window.view.label() == label).then_some((panel, window.generation, window.hwnd))
@@ -552,6 +560,22 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
             Some(Ok(Value::Null))
         }
         (Panel::Settings, "settings_save") => Some(save_settings(&args)),
+        (Panel::Settings, "privacy_get") => {
+            WINDOWS.with(|windows| {
+                if let Some(window) = windows.borrow_mut().get_mut(&panel) {
+                    window.settings_tab = SettingsTab::Privacy;
+                }
+            });
+            Some(read_privacy())
+        }
+        (Panel::Settings, "privacy_erase_path") => {
+            Some(privacy_wipe::validate(&root).map(|path| json!(path)))
+        }
+        (
+            Panel::Settings,
+            "privacy_enable" | "privacy_change" | "privacy_disable" | "privacy_timeout"
+            | "privacy_erase",
+        ) => Some(save_privacy(&root, &op, &args)),
         (
             Panel::Settings,
             "settings_get" | "window_get" | "hotkeys_get" | "appearance_get" | "browser_get"
@@ -731,6 +755,33 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         }
         send_reply(panel, id, Err(err));
     }
+}
+
+fn read_privacy() -> io::Result<Value> {
+    APP.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .map(|app| app.preferences.privacy.public())
+            .ok_or_else(|| invalid("浏览器尚未就绪"))
+    })
+}
+
+unsafe fn save_privacy(root: &Path, operation: &str, args: &Value) -> io::Result<Value> {
+    let updated = privacy::update(root, operation, args)?;
+    let public = updated.public();
+    mutate(|app| {
+        let previous = std::mem::replace(&mut app.preferences.privacy, updated);
+        app.apply_privacy_settings(previous, true);
+    });
+    Ok(public)
+}
+
+pub(super) fn privacy_changed(settings: &privacy::Settings) {
+    post(
+        Panel::Settings,
+        json!({"event":"privacy_changed", "settings":settings.public()}),
+    );
 }
 
 fn read_settings(op: &str) -> io::Result<Value> {
@@ -1004,7 +1055,7 @@ unsafe fn open_file_dialog(hwnd: HWND) {
     let Some(request) = request else {
         return;
     };
-    if !current(request.panel, request.generation) {
+    if privacy::locked() || !current(request.panel, request.generation) {
         return;
     }
     let icon = request.op == "pick_icon";
@@ -1184,7 +1235,7 @@ pub(super) unsafe fn close_all() {
 }
 
 pub(super) unsafe fn launch_from_tray(hwnd: HWND, root: PathBuf, id: String) {
-    if !library::begin_group_switch() {
+    if privacy::locked() || !library::begin_group_switch() {
         return;
     }
     let owner = hwnd.0 as usize;

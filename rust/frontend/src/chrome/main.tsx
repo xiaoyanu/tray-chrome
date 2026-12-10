@@ -4,15 +4,16 @@ import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import { Button } from "@/components/ui/button"
 import { WindowResizeEdges } from "@/components/window-resize-edges"
-import { action, place, send, type ChromeState } from "@/lib/chrome"
+import { action, place, send, type BrowserState } from "@/lib/chrome"
 import { FindBar, Navigation } from "./navigation"
+import { PrivacyLock } from "./privacy-lock"
 import { ControlSheet } from "./sheet"
 import { TabStrip } from "./tab-strip"
 import { animateVisibility } from "./visibility"
 import "@/theme.css"
 import "./chrome.css"
 
-function StartPage({ area, radius }: { area: NonNullable<ChromeState["startArea"]>; radius: number }) {
+function StartPage({ area, radius }: { area: NonNullable<BrowserState["startArea"]>; radius: number }) {
   return (
     <main id="start-page" tabIndex={-1} style={{ ...place(area), borderRadius: radius }} className="start-page">
       <div className="mx-auto grid w-full max-w-[320px] justify-items-center gap-5 px-4 py-5">
@@ -45,7 +46,7 @@ function StartPage({ area, radius }: { area: NonNullable<ChromeState["startArea"
   )
 }
 
-function BrowserChrome({ state }: { state: ChromeState }) {
+function BrowserChrome({ state }: { state: BrowserState }) {
   const [surface, setSurface] = useState<HTMLDivElement | null>(null)
   const sheetOpen = state.sheet !== null && state.moreClosing === null
 
@@ -110,10 +111,18 @@ function BrowserChrome({ state }: { state: ChromeState }) {
 }
 
 const root = createRoot(document.getElementById("root")!)
+let paintedPrivacy: number | undefined
 window.animateChromeVisibility = animateVisibility
 window.renderChrome = state => {
   document.documentElement.classList.toggle("dark", state.dark)
-  flushSync(() => root.render(<BrowserChrome state={state} />))
+  flushSync(() => root.render(state.privacyLocked
+    ? <PrivacyLock state={state} />
+    : <BrowserChrome state={state} />))
+  if (state.privacyLocked && paintedPrivacy !== state.privacyEpoch) {
+    paintedPrivacy = state.privacyEpoch
+    send("privacy_rendered", { epoch: state.privacyEpoch })
+  }
+  if (!state.privacyLocked) paintedPrivacy = undefined
   document.documentElement.dataset.ready = "true"
 }
 window.focusChrome = id => {

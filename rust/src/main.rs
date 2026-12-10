@@ -19,6 +19,8 @@ mod migration;
 mod navigation_history;
 mod page_display;
 mod preferences;
+mod privacy;
+mod privacy_wipe;
 mod proxy;
 mod release;
 mod state;
@@ -161,6 +163,15 @@ struct App {
     opacity: u8,
     opacity_override: Option<u8>,
     boss_hidden: bool,
+    privacy_locked: bool,
+    privacy_epoch: u32,
+    privacy_screen_ready: bool,
+    privacy_hidden_at: Option<std::time::SystemTime>,
+    privacy_last_clock: Option<std::time::SystemTime>,
+    privacy_remaining: Option<u8>,
+    privacy_feedback: Option<(u32, &'static str)>,
+    privacy_wiping: bool,
+    privacy_helper: Option<std::process::Child>,
     address_focus: bool,
     tray: NOTIFYICONDATAW,
     store: Store,
@@ -209,6 +220,19 @@ struct Launch {
 struct Hotkey(HOT_KEY_MODIFIERS, u32);
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--wipe-data") {
+        let result = args
+            .next()
+            .filter(|_| args.next().is_none())
+            .ok_or_else(|| preferences::invalid("隐私清理路径无效"))
+            .and_then(|root| privacy_wipe::helper(&PathBuf::from(root)));
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let default_panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         diagnostics::write(format_args!("{info}"));
@@ -375,6 +399,18 @@ unsafe fn run() -> Result<()> {
             format!("无法创建数据目录 {}：{error}", data_root.display()),
         )
     })?;
+    let coordinator = privacy_wipe::Coordinator::new(&data_root).map_err(Error::from)?;
+    let _privacy_session = coordinator.session().map_err(Error::from)?;
+    if coordinator.pending().map_err(Error::from)? {
+        privacy_wipe::spawn(&data_root).map_err(Error::from)?;
+        return Ok(());
+    }
+    let preferences = preferences::Preferences::load(&data_root)
+        .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
+    if privacy::remaining(&data_root, &preferences.privacy).map_err(Error::from)? == Some(0) {
+        privacy_wipe::spawn(&data_root).map_err(Error::from)?;
+        return Ok(());
+    }
     diagnostics::start(&data_root);
     if let Some(id) = launch_group {
         return std::env::current_exe()
@@ -411,8 +447,6 @@ unsafe fn run() -> Result<()> {
         }
         std::process::exit(1);
     }
-    let preferences = preferences::Preferences::load(&data_root)
-        .map_err(|error| Error::new(E_FAIL, format!("无法读取浏览器设置：{error}")))?;
     corners::set_radius(preferences.corner_radius());
     if let Some(pid) = restart_from {
         use windows::Win32::System::Threading::{
@@ -634,7 +668,12 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
         Some(LPARAM(icon.0 as isize)),
     );
     instances::register(hwnd, &data_root).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    SetLayeredWindowAttributes(hwnd, COLORREF(0), window_alpha(opacity), LWA_ALPHA)?;
+    let alpha = if preferences.privacy.enabled() {
+        u8::MAX
+    } else {
+        window_alpha(opacity)
+    };
+    SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
     window_mouse::passthrough::attach_browser(hwnd)?;
     let mut tray = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -690,6 +729,10 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
         return Err(Error::new(E_FAIL, "无法创建托盘图标"));
     }
     let script_watch = userscripts::watch(&data_root, hwnd, SCRIPTS_CHANGED).ok();
+    let privacy_locked = preferences.privacy.enabled();
+    let privacy_remaining =
+        privacy::remaining(&data_root, &preferences.privacy).map_err(Error::from)?;
+    privacy::set_locked(privacy_locked);
     APP.with(|state| {
         *state.borrow_mut() = Some(App {
             hwnd,
@@ -724,6 +767,15 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
             opacity,
             opacity_override: startup_opacity,
             boss_hidden: false,
+            privacy_locked,
+            privacy_epoch: u32::from(privacy_locked),
+            privacy_screen_ready: false,
+            privacy_hidden_at: None,
+            privacy_last_clock: None,
+            privacy_remaining,
+            privacy_feedback: None,
+            privacy_wiping: false,
+            privacy_helper: None,
             address_focus: matches!(
                 targets[active].as_str(),
                 "about:blank" | preferences::START_PAGE | preferences::BLANK_PAGE
@@ -762,6 +814,10 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
         app.remember_bounds();
         app.sync_mouse_hook();
     });
+    if privacy_remaining == Some(0) {
+        mutate(|app| app.start_privacy_wipe());
+        return Ok(());
+    }
     browser::begin(hwnd, &profile, targets, active, running_proxy.active())?;
     instances::schedule(hwnd);
     if SetTimer(Some(hwnd), preferences::TIMER, 650, None) == 0 {
@@ -866,6 +922,7 @@ unsafe extern "system" fn window_proc(
     if matches!(
         msg,
         ACTION
+            | privacy_wipe::EXIT_FOR_WIPE
             | WM_HOTKEY
             | WM_CLOSE
             | TRAY
@@ -890,13 +947,17 @@ unsafe extern "system" fn window_proc(
             ui::erase(hwnd, HDC(wparam.0 as *mut _));
             return LRESULT(1);
         }
-        chrome::INITIALIZE => browser::finish_begin(hwnd),
+        privacy_wipe::EXIT_FOR_WIPE => mutate(|app| app.exit_for_privacy_wipe()),
+        chrome::INITIALIZE if !privacy::wiping() => browser::finish_begin(hwnd),
         chrome::REQUEST => chrome::dispatch(hwnd),
         manager::REQUEST => manager::dispatch_requests(),
         tray_menu::REQUEST => tray_menu::dispatch(hwnd),
-        chrome::PAGE_CLICKED => mutate(|app| app.dismiss_chrome()),
+        chrome::PAGE_CLICKED if !privacy::locked() => mutate(|app| app.dismiss_chrome()),
         chrome::PAGE_FOCUSED => mutate(|app| {
-            if app.active_tab_id() == Some(wparam.0) && !app.chrome.has_focus() {
+            if !app.privacy_locked
+                && app.active_tab_id() == Some(wparam.0)
+                && !app.chrome.has_focus()
+            {
                 app.chrome.cancel_focus();
                 app.address_focus = false;
                 app.dismiss_chrome();
@@ -938,8 +999,15 @@ unsafe extern "system" fn window_proc(
             }
         }),
         WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| {
+            if app.privacy_wiping {
+                return;
+            }
             app.sync_preferences();
-            manager::bookmarks_changed(&app.data_root);
+            app.check_privacy_timeout();
+            app.refresh_privacy_attempts();
+            if !app.privacy_locked {
+                manager::bookmarks_changed(&app.data_root);
+            }
         }),
         PROXY_EXITED | WM_TIMER if msg == PROXY_EXITED || wparam.0 == proxy::RESTART_TIMER => {
             if let Err(error) = proxy::finish_restart(hwnd, msg == PROXY_EXITED) {
@@ -997,6 +1065,9 @@ unsafe extern "system" fn window_proc(
         TAB_POPUP => {
             let popups = POPUPS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
             mutate(|app| {
+                if app.privacy_locked {
+                    return;
+                }
                 for popup in popups {
                     match popup {
                         browser::Popup::External(url) => {
@@ -1010,7 +1081,7 @@ unsafe extern "system" fn window_proc(
             });
         }
         TAB_POPUP_READY => mutate(|app| app.finish_popup(wparam.0)),
-        TAB_WEB_CLOSE => mutate(|app| app.close_web_tab(wparam.0)),
+        TAB_WEB_CLOSE if !privacy::locked() => mutate(|app| app.close_web_tab(wparam.0)),
         userscripts::NATIVE_ACTION => userscripts::dispatch_native(hwnd),
         PAGE_STATUS_CHANGED => mutate(|app| {
             if app.active_tab_id() == Some(wparam.0) {
@@ -1031,9 +1102,16 @@ unsafe extern "system" fn window_proc(
             let _ = KillTimer(Some(hwnd), browser_status::SLOW_TIMER);
             mutate(|app| app.layout());
         }
+        WM_TIMECHANGE | WM_POWERBROADCAST => {
+            mutate(|app| app.check_privacy_timeout());
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
         WM_SIZE => {
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
             mutate(|app| {
+                if wparam.0 == SIZE_MINIMIZED as usize && app.preferences.privacy.enabled() {
+                    app.hide_with_animation(false, false);
+                }
                 app.layout();
                 app.remember_bounds();
                 instances::schedule(app.hwnd);
@@ -1134,13 +1212,21 @@ unsafe fn proxy_menu(hwnd: HWND, anchor: tray_menu::Anchor) {
 
 impl App {
     unsafe fn action(&mut self, action: usize) {
+        if self.privacy_wiping
+            || (self.privacy_locked
+                && !matches!(action, EXIT | BOSS | TRAY_SHOW | SHOW_INSTANCE | HIDE))
+        {
+            return;
+        }
         match action {
             EXIT => {
-                if let Err(error) = self.save_session() {
-                    show_error(
-                        self.hwnd,
-                        &Error::new(E_FAIL, format!("Unable to save session: {error}")),
-                    );
+                if self.privacy_remaining != Some(0) {
+                    if let Err(error) = self.save_session() {
+                        show_error(
+                            self.hwnd,
+                            &Error::new(E_FAIL, format!("Unable to save session: {error}")),
+                        );
+                    }
                 }
                 // Native destruction sends WM_DESTROY synchronously.
                 let _ = PostMessageW(Some(self.hwnd), chrome::EXIT_WINDOW, WPARAM(0), LPARAM(0));
@@ -1407,6 +1493,8 @@ impl App {
         basic_auth::cancel(self.hwnd);
         if self.visible {
             self.address_focus = self.chrome.address_has_focus();
+            self.privacy_hidden_at = Some(std::time::SystemTime::now());
+            self.privacy_last_clock = self.privacy_hidden_at;
         }
         let _ = EndMenu();
         navigation_history::invalidate();
@@ -1417,9 +1505,13 @@ impl App {
             self.mute_tabs(true);
         }
         self.visible = false;
+        self.check_privacy_timeout();
         self.sync_mouse_hook();
         instances::schedule(self.hwnd);
-        if !animate || !self.begin_visibility_fade(0) {
+        if !animate
+            || (self.privacy_locked && !self.privacy_screen_ready)
+            || !self.begin_visibility_fade(0)
+        {
             self.finish_visibility_fade();
         }
     }
@@ -1435,6 +1527,17 @@ impl App {
     }
 
     unsafe fn show(&mut self) {
+        if self.privacy_wiping {
+            return;
+        }
+        self.sync_preferences();
+        self.check_privacy_timeout();
+        self.refresh_privacy_attempts();
+        if self.privacy_wiping {
+            return;
+        }
+        self.privacy_hidden_at = None;
+        self.privacy_last_clock = None;
         let was_visible = self.visible;
         self.visible = true;
         self.sync_mouse_hook();
@@ -1447,7 +1550,7 @@ impl App {
         if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
             let _ = ShowWindow(
                 self.hwnd,
-                if self.locked {
+                if self.locked && !self.privacy_locked {
                     SW_SHOWNOACTIVATE
                 } else if IsIconic(self.hwnd).as_bool() {
                     SW_RESTORE
@@ -1456,8 +1559,10 @@ impl App {
                 },
             );
         }
-        self.mute_tabs(false);
-        if !self.locked {
+        if !self.privacy_locked {
+            self.mute_tabs(false);
+        }
+        if !self.locked || self.privacy_locked {
             let _ = SetForegroundWindow(self.hwnd);
             self.restore_focus();
         }
@@ -1505,7 +1610,11 @@ impl App {
     }
 
     unsafe fn apply_opacity(&self) {
-        let opacity = u16::from(window_alpha(self.displayed_opacity()));
+        let opacity = if self.privacy_locked {
+            u16::from(u8::MAX)
+        } else {
+            u16::from(window_alpha(self.displayed_opacity()))
+        };
         let alpha = self.visibility_fade.as_ref().map_or(opacity, |fade| {
             let blended = (opacity * u16::from(fade.level) + 127) / 255;
             // Keep the WebViews painting while the first frame is effectively transparent.
@@ -1628,6 +1737,9 @@ fn on_screen_bounds([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
 
 unsafe fn show_error(hwnd: HWND, error: &Error) {
     diagnostics::write(format_args!("{error}"));
+    if privacy::locked() && !hwnd.is_invalid() {
+        return;
+    }
     let _ = corners::message_box(
         Some(hwnd),
         &HSTRING::from(error.to_string()),

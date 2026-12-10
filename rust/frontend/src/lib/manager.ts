@@ -2,9 +2,12 @@ import { invoke } from "@tauri-apps/api/core"
 import { useEffect, useEffectEvent } from "react"
 
 export type Panel = "bookmarks" | "history" | "scripts" | "groups"
-export type SettingsTab = "window" | "hotkeys" | "about" | "scripts" | "browser" | "appearance" | "ads"
+export type SettingsTab = "window" | "hotkeys" | "about" | "scripts" | "browser" | "appearance" | "ads" | "privacy"
+
+export type PrivacySettings = { enabled: boolean; minutes: number; erase: boolean }
 
 export type ManagerEvent =
+  | { event: "privacy_changed"; settings: PrivacySettings }
   | { event: "theme_changed"; dark: boolean }
   | { event: "corners_changed"; rounded: boolean; radius: number }
   | { event: "settings_tab"; tab: SettingsTab; icon: boolean }

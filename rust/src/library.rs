@@ -152,6 +152,13 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
         return;
     };
     let mut menu = vec![Item::command("显示 / 收起窗口", TRAY_SHOW)];
+    if privacy::locked() {
+        menu.push(Item::command("退出", EXIT).with_mnemonic('Q'));
+        tray_menu::open(hwnd, tray_menu::Menu::Tray, None, menu, |command, _| {
+            mutate(|app| app.action(command));
+        });
+        return;
+    }
     let (lock_label, checked) = APP.with(|state| {
         let state = state.borrow();
         let app = state.as_ref().expect("main window");
@@ -230,6 +237,10 @@ pub(super) unsafe fn tray_menu(hwnd: HWND) {
         None,
         menu,
         move |command, operation| {
+            if privacy::locked() {
+                mutate(|app| app.action(command));
+                return;
+            }
             if let Some(id) = command
                 .checked_sub(group_start)
                 .and_then(|index| group_ids.get(index))

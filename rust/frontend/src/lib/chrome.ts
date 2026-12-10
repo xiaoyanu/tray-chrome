@@ -5,7 +5,8 @@ import type { BookmarkEntry } from "./bookmarks"
 export type Rectangle = [number, number, number, number]
 export type Tab = { id: number; title: string; url: string }
 
-export interface ChromeState {
+export interface BrowserState {
+  privacyLocked: false
   tabs: Tab[]
   active: number | null
   url: string
@@ -37,6 +38,22 @@ export interface ChromeState {
   startArea: Rectangle | null
   pageRadius: number
   layout: { edge: number; nav: number; tabs: number; find: number; padding: number; radius: number }
+}
+
+export interface PrivacyState {
+  privacyLocked: true
+  privacyEpoch: number
+  privacyRemaining: number | null
+  privacyFeedback: [number, string] | null
+  animation: boolean
+  dark: boolean
+  layout: { padding: number; radius: number }
+}
+
+export type ChromeState = BrowserState | PrivacyState
+
+export function unlockPrivacy(pin: string) {
+  return invoke("chrome", { request: { type: "privacy_unlock", pin } })
 }
 
 declare global {

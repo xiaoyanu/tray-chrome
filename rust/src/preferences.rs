@@ -102,6 +102,7 @@ pub(super) struct Preferences {
     pub boss_hotkey: String,
     pub lock_hotkey: String,
     pub pause_on_boss: bool,
+    pub privacy: crate::privacy::Settings,
 }
 
 impl Default for Preferences {
@@ -126,6 +127,7 @@ impl Default for Preferences {
             boss_hotkey: "Alt+X".into(),
             lock_hotkey: "Ctrl+Alt+L".into(),
             pause_on_boss: true,
+            privacy: crate::privacy::Settings::default(),
         }
     }
 }
@@ -177,6 +179,7 @@ impl Preferences {
     fn normalize(&mut self) {
         self.home = homepage(&self.home).unwrap_or_else(|_| START_PAGE.into());
         self.opacity = self.opacity.filter(|value| (1..=100).contains(value));
+        self.privacy.normalize();
     }
 }
 

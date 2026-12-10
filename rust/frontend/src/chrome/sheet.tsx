@@ -8,12 +8,12 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
 import { Slider } from "@/components/ui/slider"
-import { action, anchor, place, send, type ChromeState, type Rectangle } from "@/lib/chrome"
+import { action, anchor, place, send, type BrowserState, type Rectangle } from "@/lib/chrome"
 import { BookmarksPanel } from "./bookmarks-panel"
 
 type MenuItem = { name: string; label: string; icon: LucideIcon; checked?: boolean; detail?: string }
 
-function MoreMenu({ state }: { state: ChromeState }) {
+function MoreMenu({ state }: { state: BrowserState }) {
   const content = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const menu = content.current!
@@ -134,7 +134,7 @@ function ZoomPanel({ zoom }: { zoom: string }) {
   )
 }
 
-export function ControlSheet({ state, area }: { state: ChromeState; area: Rectangle }) {
+export function ControlSheet({ state, area }: { state: BrowserState; area: Rectangle }) {
   const more = state.sheetKind === "more"
   const closing = more && state.moreClosing !== null
   return (

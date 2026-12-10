@@ -12,6 +12,8 @@ use std::{
 
 const SNAPSHOT_TIMER: usize = 81;
 const PROFILE: PCWSTR = w!("TrayChromeRust.InstanceProfile");
+const DATA_PROFILE: PCWSTR = w!("TrayChromeRust.DataProfile");
+const BROWSER_PID: PCWSTR = w!("TrayChromeRust.WebViewProcess");
 const DELETE_ON_CLOSE: u32 = 0x04000000;
 
 fn home(root: &Path) -> PathBuf {
@@ -32,17 +34,63 @@ fn profile(root: &Path) -> io::Result<usize> {
 
 pub(super) unsafe fn register(hwnd: HWND, root: &Path) -> io::Result<()> {
     let value = profile(root)?;
-    SetPropW(hwnd, PROFILE, Some(HANDLE(value as *mut _))).map_err(io::Error::other)
+    SetPropW(hwnd, PROFILE, Some(HANDLE(value as *mut _))).map_err(io::Error::other)?;
+    SetPropW(
+        hwnd,
+        DATA_PROFILE,
+        Some(HANDLE(data_profile(root)? as *mut _)),
+    )
+    .map_err(io::Error::other)
+}
+
+fn data_profile(root: &Path) -> io::Result<usize> {
+    let mut hash = DefaultHasher::new();
+    fs::canonicalize(root)?
+        .to_string_lossy()
+        .to_lowercase()
+        .hash(&mut hash);
+    Ok(hash.finish() as usize | 1)
+}
+
+pub(super) unsafe fn set_browser_pid(hwnd: HWND, pid: u32) {
+    if pid != 0 {
+        let _ = SetPropW(hwnd, BROWSER_PID, Some(HANDLE(pid as usize as *mut _)));
+    }
+}
+
+pub(super) fn request_wipe_exit(root: &Path) -> io::Result<Vec<u32>> {
+    let mut processes = Vec::new();
+    for (pid, hwnd) in windows_with(DATA_PROFILE, data_profile(root)?)? {
+        processes.push(pid);
+        unsafe {
+            let browser = GetPropW(hwnd, BROWSER_PID).0 as usize as u32;
+            if browser != 0 {
+                processes.push(browser);
+            }
+            let _ = PostMessageW(
+                Some(hwnd),
+                privacy_wipe::EXIT_FOR_WIPE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+    Ok(processes)
 }
 
 fn windows(root: &Path) -> io::Result<Vec<(u32, HWND)>> {
+    windows_with(PROFILE, profile(root)?)
+}
+
+fn windows_with(property: PCWSTR, profile: usize) -> io::Result<Vec<(u32, HWND)>> {
     struct Search {
+        property: PCWSTR,
         profile: usize,
         found: Vec<(u32, HWND)>,
     }
     unsafe extern "system" fn collect(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
         let search = &mut *(state.0 as *mut Search);
-        if GetPropW(hwnd, PROFILE).0 as usize == search.profile {
+        if GetPropW(hwnd, search.property).0 as usize == search.profile {
             let mut class = [0u16; 32];
             let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
             if class[..length]
@@ -60,7 +108,8 @@ fn windows(root: &Path) -> io::Result<Vec<(u32, HWND)>> {
         true.into()
     }
     let mut search = Search {
-        profile: profile(root)?,
+        property,
+        profile,
         found: Vec::new(),
     };
     unsafe {
@@ -87,11 +136,16 @@ pub(super) unsafe fn timer(hwnd: HWND, id: usize) -> bool {
 }
 
 pub(super) fn publish(app: &App) -> io::Result<()> {
+    if app.privacy_wiping {
+        return Err(manager::invalid("隐私模式正在清除数据"));
+    }
     let id = std::process::id();
     data::write_json(
         &home(&app.data_root).join(format!("{id}.json")),
         &json!({
-            "pid": id, "window": app.hwnd.0 as usize, "entry": app.group_entry(), "visible": app.visible,
+            "pid": id, "window": app.hwnd.0 as usize,
+            "entry": if app.privacy_locked { json!({"url": "", "tabs": []}) } else { app.group_entry() },
+            "visible": app.visible,
             "exe": std::env::current_exe()?,
         }),
     )
@@ -99,6 +153,8 @@ pub(super) fn publish(app: &App) -> io::Result<()> {
 
 pub(super) unsafe fn remove(hwnd: HWND, root: &Path) {
     let _ = RemovePropW(hwnd, PROFILE);
+    let _ = RemovePropW(hwnd, DATA_PROFILE);
+    let _ = RemovePropW(hwnd, BROWSER_PID);
     let pid = std::process::id();
     let home = home(root);
     let _ = fs::remove_file(home.join(format!("{pid}.json")));
@@ -267,6 +323,9 @@ fn normalize_entry(entry: &Value) -> io::Result<Vec<String>> {
 }
 
 pub(super) unsafe fn apply(app: &mut App, sender: usize, serial: usize) -> io::Result<()> {
+    if app.privacy_locked || app.privacy_wiping {
+        return Err(manager::invalid("该 App 已进入隐私锁定"));
+    }
     let path = request_path(&app.data_root, std::process::id(), sender, serial);
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut bytes = Vec::new();

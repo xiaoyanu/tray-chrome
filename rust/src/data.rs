@@ -60,7 +60,10 @@ where
     })
 }
 
-fn with_lock<T>(path: &Path, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn with_lock<T>(
+    path: &Path,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -3,9 +3,11 @@ use std::cell::Cell;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
-    ExecuteScriptCompletedHandler, FocusChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
+    ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+    LaunchingExternalUriSchemeEventHandler, Microsoft::Web::WebView2::Win32::*,
+    NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ScriptDialogOpeningEventHandler, SourceChangedEventHandler,
     WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
     ZoomFactorChangedEventHandler,
 };
@@ -102,6 +104,7 @@ pub(super) unsafe fn finish_begin(hwnd: HWND) {
         Ok(view) => {
             mutate(|app| {
                 app.chrome.install(view);
+                app.privacy_screen_ready = false;
                 app.environment = Some(environment);
                 let focus_address = app.address_focus;
                 for target in targets {
@@ -439,6 +442,11 @@ impl App {
         let hwnd = self.hwnd;
         let view = controller.CoreWebView2()?;
         let settings = view.Settings()?;
+        if self.privacy_locked {
+            controller.SetIsVisible(false)?;
+            configure_privacy_webview(&view, true);
+        }
+        attach_privacy_guards(&view)?;
         let mut desktop_ua = PWSTR::null();
         settings
             .cast::<ICoreWebView2Settings2>()?
@@ -495,6 +503,9 @@ impl App {
                     args.Uri(&mut url)?;
                     let url = CoTaskMemPWSTR::from(url).to_string();
                     args.SetHandled(true)?;
+                    if privacy::locked() {
+                        return Ok(());
+                    }
                     let mut user_initiated = BOOL::default();
                     let _ = args.IsUserInitiated(&mut user_initiated);
                     let popup = if user_initiated.as_bool()
@@ -523,8 +534,13 @@ impl App {
             &mut 0,
         )?;
         let root = self.data_root.clone();
+        let frames = browser_status::track_frames(&view);
+        let navigation_frames = frames.clone();
         view.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |view, args| {
+                if let Some(view) = view.as_ref().filter(|_| privacy::locked()) {
+                    pause_media(view, Some(&navigation_frames));
+                }
                 PostMessageW(Some(hwnd), TAB_PAGE_ZOOM, WPARAM(id), LPARAM(1))?;
                 if let (Some(view), Some(args)) = (view, args) {
                     let mut success = BOOL::default();
@@ -559,12 +575,12 @@ impl App {
             }),
         )?;
         browser_status::attach(&view, &self.tabs[index].status, hwnd, id)?;
-        self.tabs[index].frames = Some(browser_status::track_frames(&view));
+        self.tabs[index].frames = Some(frames);
         self.tabs[index].scripts = Some(scripts);
         self.tabs[index].desktop_ua = desktop_ua;
         self.tabs[index].controller = Some(controller);
         self.tabs[index].web_visible.set(None);
-        if self.boss_hidden {
+        if self.boss_hidden || self.privacy_locked {
             self.mute_tabs(true);
         }
         self.layout();
@@ -949,7 +965,9 @@ impl App {
     }
 
     pub(super) unsafe fn restore_focus(&self) {
-        if self.address_focus && !self.clean {
+        if self.privacy_locked {
+            self.chrome.focus("privacy-pin-input");
+        } else if self.address_focus && !self.clean {
             self.chrome.focus("address");
         } else if self.tabs.get(self.active).is_some_and(Tab::is_start_page) {
             self.chrome.focus("start-page");
@@ -1013,6 +1031,42 @@ impl App {
         let mut client = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut client);
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        if self.privacy_locked {
+            let mut bands = ui::Bands::new(self, client, dpi, "");
+            bands.sheet = None;
+            for tab in &self.tabs {
+                if let Some(controller) = &tab.controller {
+                    if tab.web_visible.get() != Some(false)
+                        && controller.SetIsVisible(false).is_ok()
+                    {
+                        tab.web_visible.set(Some(false));
+                    }
+                }
+            }
+            self.page_host
+                .layout(client, None, 0, self.preferences.dark_theme);
+            self.chrome.set_visible(
+                self.privacy_screen_ready && (self.visible || self.visibility_fade.is_some()),
+            );
+            self.chrome.render(
+                client,
+                &bands,
+                None,
+                json!({
+                    "privacyLocked": true,
+                    "privacyEpoch": self.privacy_epoch,
+                    "privacyRemaining": self.privacy_remaining.filter(|count| *count <= 2),
+                    "privacyFeedback": self.privacy_feedback,
+                    "dark": self.preferences.dark_theme,
+                    "animation": self.preferences.animation,
+                    "layout": {
+                        "padding": f64::from(bands.content.left) * 96.0 / f64::from(dpi),
+                        "radius": self.preferences.corner_radius(),
+                    },
+                }),
+            );
+            return;
+        }
         let tab = self.tabs.get(self.active);
         let start = tab.is_some_and(Tab::is_start_page);
         let loading = tab
@@ -1148,6 +1202,7 @@ impl App {
         };
         self.chrome.set_visible(showing);
         self.chrome.render(client, &bands, page_clip, json!({
+            "privacyLocked": false,
             "tabs": tabs, "active": self.active_tab_id(), "url": tab.map_or("", |tab| displayed_url(&tab.url)),
             "back": back.as_bool(), "forward": forward.as_bool(), "loading": loading.is_some(),
             "top": self.preferences.address_at_top, "dark": self.preferences.dark_theme, "clean": self.clean,
@@ -1171,7 +1226,6 @@ impl App {
     }
 
     pub(super) unsafe fn mute_tabs(&mut self, hide: bool) {
-        const PAUSE: PCWSTR = w!("(() => { function pause(root) { for (const media of root.querySelectorAll('video, audio')) { if (!media.paused) HTMLMediaElement.prototype.pause.call(media); } for (const element of root.querySelectorAll('*')) { if (element.shadowRoot) pause(element.shadowRoot); } } pause(document); })()");
         for tab in &mut self.tabs {
             let Some(view) = tab.controller.as_ref().and_then(core) else {
                 continue;
@@ -1179,18 +1233,14 @@ impl App {
             let Ok(audio) = view.cast::<ICoreWebView2_8>() else {
                 continue;
             };
-            if hide && tab.muted_before_boss.is_none() {
-                let mut muted = BOOL::default();
-                if audio.IsMuted(&mut muted).is_ok() && audio.SetIsMuted(true).is_ok() {
-                    tab.muted_before_boss = Some(muted.as_bool());
-                }
-                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-                let _ = view.ExecuteScript(PAUSE, &done);
-                if let Some(frames) = &tab.frames {
-                    for frame in frames.borrow().clone() {
-                        let _ = frame.ExecuteScript(PAUSE, &done);
+            if hide && (tab.muted_before_boss.is_none() || self.privacy_locked) {
+                if tab.muted_before_boss.is_none() {
+                    let mut muted = BOOL::default();
+                    if audio.IsMuted(&mut muted).is_ok() && audio.SetIsMuted(true).is_ok() {
+                        tab.muted_before_boss = Some(muted.as_bool());
                     }
                 }
+                pause_media(&view, tab.frames.as_deref());
             } else if !hide {
                 if let Some(previous) = tab.muted_before_boss.take() {
                     let _ = audio.SetIsMuted(previous);
@@ -1200,6 +1250,87 @@ impl App {
     }
 }
 
+unsafe fn pause_media(view: &ICoreWebView2, frames: Option<&RefCell<Vec<ICoreWebView2Frame2>>>) {
+    const PAUSE: PCWSTR = w!("(() => { function pause(root) { for (const media of root.querySelectorAll('video, audio')) { if (!media.paused) HTMLMediaElement.prototype.pause.call(media); } for (const element of root.querySelectorAll('*')) { if (element.shadowRoot) pause(element.shadowRoot); } } pause(document); })()");
+    let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = view.ExecuteScript(PAUSE, &done);
+    if let Some(frames) = frames {
+        for frame in frames.borrow().clone() {
+            let _ = frame.ExecuteScript(PAUSE, &done);
+        }
+    }
+}
+
+unsafe fn configure_privacy_webview(view: &ICoreWebView2, locked: bool) {
+    if let Ok(settings) = view.Settings() {
+        let _ = settings.SetAreDevToolsEnabled(!locked);
+        let _ = settings.SetAreDefaultContextMenusEnabled(!locked);
+        let _ = settings.SetAreDefaultScriptDialogsEnabled(!locked);
+    }
+    if locked {
+        if let Ok(downloads) = view.cast::<ICoreWebView2_9>() {
+            let _ = downloads.CloseDefaultDownloadDialog();
+        }
+    }
+}
+
+unsafe fn attach_privacy_guards(view: &ICoreWebView2) -> Result<()> {
+    view.add_PermissionRequested(
+        &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args.filter(|_| privacy::locked()) {
+                if let Ok(args) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    args.SetSavesInProfile(false)?;
+                }
+                args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    view.add_ScriptDialogOpening(
+        &ScriptDialogOpeningEventHandler::create(Box::new(|_, _| Ok(()))),
+        &mut 0,
+    )?;
+    if let Ok(view) = view.cast::<ICoreWebView2_4>() {
+        view.add_DownloadStarting(
+            &DownloadStartingEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args.filter(|_| privacy::locked()) {
+                    args.SetCancel(true)?;
+                    args.SetHandled(true)?;
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
+    if let Ok(view) = view.cast::<ICoreWebView2_18>() {
+        view.add_LaunchingExternalUriScheme(
+            &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args.filter(|_| privacy::locked()) {
+                    args.SetCancel(true)?;
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
+    Ok(())
+}
+
+impl App {
+    pub(super) unsafe fn set_privacy_webviews(&self, locked: bool) {
+        for tab in &self.tabs {
+            if let Some(controller) = &tab.controller {
+                if locked && controller.SetIsVisible(false).is_ok() {
+                    tab.web_visible.set(Some(false));
+                }
+                if let Some(view) = core(controller) {
+                    configure_privacy_webview(&view, locked);
+                }
+            }
+        }
+    }
+}
 unsafe fn browser_menu(
     view: &ICoreWebView2,
     environment: &ICoreWebView2Environment9,
@@ -1263,6 +1394,9 @@ unsafe fn browser_menu(
     let root = root.to_owned();
     item.add_CustomItemSelected(
         &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+            if privacy::locked() {
+                return Ok(());
+            }
             if let Err(error) = basic_auth::forget(&root, &url) {
                 show_error(
                     hwnd,

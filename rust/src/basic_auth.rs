@@ -212,6 +212,9 @@ pub(super) unsafe fn attach(view: &ICoreWebView2, root: PathBuf, hwnd: HWND) -> 
     };
     let handler = BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
+        if crate::privacy::locked() {
+            return args.SetCancel(true);
+        }
         let mut challenge = PWSTR::null();
         args.Challenge(&mut challenge)?;
         let challenge = CoTaskMemPWSTR::from(challenge).to_string();

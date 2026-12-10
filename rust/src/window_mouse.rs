@@ -41,7 +41,7 @@ impl Mouse {
 
 impl App {
     pub(super) unsafe fn sync_mouse_hook(&mut self) {
-        if self.visible && !self.locked {
+        if self.visible && !self.locked && !self.privacy_locked {
             if self.mouse.hook.is_none() {
                 passthrough::Target::Browser.seed_buttons();
                 self.mouse.hook =

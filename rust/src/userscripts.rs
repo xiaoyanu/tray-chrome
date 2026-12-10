@@ -1713,6 +1713,9 @@ unsafe fn attach_menu(
         let (Some(view), Some(args)) = (view, args) else {
             return Ok(());
         };
+        if crate::privacy::locked() {
+            return args.SetHandled(true);
+        }
         let items = args.MenuItems()?;
         let options = environment.CreateContextMenuItem(
             w!("Tray Chrome 选项"),

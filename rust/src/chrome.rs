@@ -138,6 +138,9 @@ impl Chrome {
             let mut container = HWND::default();
             controller.ParentWindow(&mut container)?;
             let core = controller.CoreWebView2()?;
+            let mut pid = 0;
+            let _ = core.BrowserProcessId(&mut pid);
+            instances::set_browser_pid(hwnd, pid);
             let settings = core.Settings()?;
             settings.SetAreDefaultContextMenusEnabled(false)?;
             settings.SetIsZoomControlEnabled(false)?;
@@ -401,6 +404,13 @@ impl View {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
     Ready,
+    PrivacyUnlock {
+        pin: String,
+    },
+    PrivacyHide,
+    PrivacyRendered {
+        epoch: u32,
+    },
     MoreHeight {
         height: f64,
     },
@@ -554,7 +564,32 @@ unsafe fn screen(hwnd: HWND, [x, y]: [i32; 2]) -> POINT {
 
 impl App {
     unsafe fn chrome_request(&mut self, request: Request) {
+        if self.privacy_wiping
+            || (self.privacy_locked
+                && !matches!(
+                    request,
+                    Request::Ready
+                        | Request::PrivacyUnlock { .. }
+                        | Request::PrivacyHide
+                        | Request::PrivacyRendered { .. }
+                        | Request::ResizeGrip
+                        | Request::VisibilityFrame { .. }
+                ))
+        {
+            return;
+        }
         match request {
+            Request::PrivacyUnlock { pin } => self.unlock_privacy(&pin),
+            Request::PrivacyHide if self.privacy_locked => self.hide(false),
+            Request::PrivacyRendered { epoch }
+                if self.privacy_locked && epoch == self.privacy_epoch =>
+            {
+                self.privacy_screen_ready = true;
+                self.layout();
+                if self.visible && GetForegroundWindow() == self.hwnd {
+                    self.restore_focus();
+                }
+            }
             Request::VisibilityFrame { id, level } => self.visibility_frame(id, level),
             Request::MoreHeight { height } if (1.0..=4096.0).contains(&height) => {
                 if self.more_height != height {
@@ -574,7 +609,9 @@ impl App {
                     view.state.replace(Value::Null);
                 }
                 self.layout();
-                if self.visible && !self.locked {
+                if self.visible && self.privacy_locked {
+                    self.restore_focus();
+                } else if self.visible && !self.locked {
                     if let Some(id) = self.chrome.requested_focus.get() {
                         self.chrome.focus(id);
                     }

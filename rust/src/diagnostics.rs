@@ -4,7 +4,10 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
 };
 
 static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -19,8 +22,14 @@ pub(super) fn start(root: &Path) {
     write(format_args!("Startup"));
 }
 
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn stop() {
+    DISABLED.store(true, Ordering::Relaxed);
+}
+
 pub(super) fn write(message: Arguments<'_>) {
-    let Some(path) = LOG_FILE.get() else {
+    let Some(path) = LOG_FILE.get().filter(|_| !DISABLED.load(Ordering::Relaxed)) else {
         return;
     };
     let result = (|| {

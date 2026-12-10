@@ -224,6 +224,7 @@ impl App {
         shared.boss_hotkey = updated.boss_hotkey;
         shared.lock_hotkey = updated.lock_hotkey;
         shared.pause_on_boss = updated.pause_on_boss;
+        shared.privacy = updated.privacy;
         shared.site_zooms = updated.site_zooms;
         shared.rounded = updated.rounded;
         shared.radius = updated.radius;
@@ -251,7 +252,9 @@ impl App {
         if let Some(opacity) = opacity {
             self.apply_saved_opacity(opacity);
         }
+        let old_privacy = self.preferences.privacy.clone();
         self.change_preferences(updated);
+        self.apply_privacy_settings(old_privacy, false);
         if self.retry_hotkeys() || hotkeys_changed {
             manager::hotkeys_changed(self);
         }
@@ -348,6 +351,7 @@ impl App {
         );
         self.cancel_visibility_fade();
         if from == target
+            || (self.privacy_locked && !self.privacy_screen_ready)
             || self.locked
             || self.displayed_opacity() == 0
             || IsIconic(self.hwnd).as_bool()

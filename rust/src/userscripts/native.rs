@@ -51,6 +51,9 @@ pub(super) fn queue(hwnd: HWND, action: Action) -> Result<()> {
 
 pub(crate) unsafe fn dispatch(hwnd: HWND) {
     let actions = PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    if crate::privacy::locked() {
+        return;
+    }
     for action in actions {
         match action {
             Action::OpenTab { url, active } => mutate(|app| app.open_script_tab(url, active)),

@@ -900,6 +900,11 @@ pub(super) unsafe fn dismiss_tab_menus() {
     }
 }
 
+pub(super) unsafe fn dismiss_for_privacy(owner: HWND) {
+    finish_close(owner);
+    hide();
+}
+
 pub(super) unsafe fn dismiss() {
     hide();
 }

@@ -3,7 +3,7 @@ import { useState } from "react"
 import { IconButton } from "@/components/icon-button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { action, anchor, send, type ChromeState } from "@/lib/chrome"
+import { action, anchor, send, type BrowserState } from "@/lib/chrome"
 
 const engines = [
   ["google", "Google"],
@@ -12,7 +12,7 @@ const engines = [
   ["duckduckgo", "DuckDuckGo"],
 ]
 
-export function Navigation({ state, surface }: { state: ChromeState; surface: HTMLDivElement | null }) {
+export function Navigation({ state, surface }: { state: BrowserState; surface: HTMLDivElement | null }) {
   const [draft, setDraft] = useState<{ id: number | null; value: string } | null>(null)
   const [engine, setEngine] = useState("google")
   const value = draft && draft.id === state.active ? draft.value : state.url

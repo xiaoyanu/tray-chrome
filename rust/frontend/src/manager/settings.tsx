@@ -1,5 +1,5 @@
 import {
-  AppWindow, Bookmark, FileCode2, Globe, Info, Keyboard, LayoutGrid, Palette, Shield, type LucideIcon,
+  AppWindow, Bookmark, FileCode2, Globe, Info, Keyboard, LayoutGrid, Lock, Palette, Shield, type LucideIcon,
 } from "lucide-react"
 import { createRef, useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
@@ -10,6 +10,7 @@ import { PanelHeading, Status, useFeedback, type Feedback } from "./common"
 import { useEditor } from "./editor"
 import { IconCrop } from "./icon-crop"
 import { Scripts } from "./scripts"
+import { PrivacySettingsPage } from "./privacy-settings"
 import { AboutSettings, AdsSettings, AppearanceSettings, BrowserSettings, HotkeysSettings, WindowSettings } from "./settings-pages"
 import {
   changesFor, mergeSettings, settingsFrom, type EditField, type EditorState, type SettingPage, type SettingsDraft, type SettingsResponse,
@@ -21,6 +22,7 @@ const pages: Record<SettingsTab, { label: string; icon: LucideIcon }> = {
   browser: { label: "浏览器设置", icon: Globe },
   ads: { label: "广告拦截", icon: Shield },
   hotkeys: { label: "快捷键", icon: Keyboard },
+  privacy: { label: "隐私模式", icon: Lock },
   scripts: { label: "用户脚本", icon: FileCode2 },
   about: { label: "关于", icon: Info },
 }
@@ -28,7 +30,7 @@ const links = [
   { id: "bookmarks", label: "收藏夹", icon: Bookmark },
   { id: "groups", label: "App 组", icon: LayoutGrid },
 ]
-const preferences: SettingsTab[] = ["window", "appearance", "browser", "ads", "hotkeys"]
+const preferences: SettingsTab[] = ["window", "appearance", "browser", "ads", "hotkeys", "privacy"]
 const resources: SettingsTab[] = ["scripts", "about"]
 
 export function Settings({ initial }: { initial: SettingsTab }) {
@@ -195,7 +197,8 @@ export function Settings({ initial }: { initial: SettingsTab }) {
             <PanelHeading title={page.label} icon={page.icon} />
             <div hidden={tab !== "scripts"}><Scripts /></div>
             <AboutSettings active={tab === "about"} />
-            {draft && tab !== "scripts" && tab !== "about" && <form id={tab === "ads" ? "ad-settings" : tab + "-settings"}
+            {tab === "privacy" && <PrivacySettingsPage />}
+            {draft && tab !== "scripts" && tab !== "about" && tab !== "privacy" && <form id={tab === "ads" ? "ad-settings" : tab + "-settings"}
               className="relative grid min-w-0 gap-3"
               inert={busy} onSubmit={event => {
                 event.preventDefault()
@@ -216,7 +219,7 @@ export function Settings({ initial }: { initial: SettingsTab }) {
           </div>
         </main>
       </div>
-      <footer id="settings-actions" className="flex min-w-0 flex-wrap items-center justify-end gap-2 border-t bg-card">
+      <footer id="settings-actions" hidden={tab === "privacy"} className="flex min-w-0 flex-wrap items-center justify-end gap-2 border-t bg-card">
         <div className="w-full min-[600px]:mr-auto min-[600px]:w-auto min-[600px]:flex-1 empty:hidden">
           {feedback && <Status id="settings-status" feedback={feedback} />}
         </div>
