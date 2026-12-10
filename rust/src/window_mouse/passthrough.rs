@@ -129,6 +129,11 @@ pub(crate) unsafe fn set_browser_locked(locked: bool) {
     update_transparency(Target::Browser, cursor());
 }
 
+pub(crate) unsafe fn refresh_browser_at_cursor() {
+    Target::Browser.seed_buttons();
+    update_transparency(Target::Browser, cursor());
+}
+
 pub(crate) unsafe fn refresh_radius() {
     for target in [Target::Browser, Target::Manager] {
         refresh_cursor(target);
@@ -155,11 +160,7 @@ unsafe fn update_transparency(target: Target, point: Option<POINT>) {
             .iter_mut()
             .filter(|surface| surface.target == target)
             .filter_map(|surface| {
-                let transparent = surface.locked
-                    || surface
-                        .outline
-                        .zip(point)
-                        .is_some_and(|(outline, point)| !outline.contains(point, radius));
+                let transparent = transparent_at(surface.locked, surface.outline, point, radius);
                 if surface.transparent == transparent {
                     return None;
                 }
@@ -180,6 +181,18 @@ unsafe fn update_transparency(target: Target, point: Option<POINT>) {
             SetWindowLongW(hwnd, GWL_EXSTYLE, next);
         }
     }
+}
+
+fn transparent_at(
+    locked: bool,
+    outline: Option<Outline>,
+    point: Option<POINT>,
+    radius: u8,
+) -> bool {
+    locked
+        || outline
+            .zip(point)
+            .is_some_and(|(outline, point)| !outline.contains(point, radius))
 }
 
 unsafe fn refresh_outline(hwnd: HWND) {
@@ -345,5 +358,37 @@ mod tests {
         assert!(scaled.contains(corner, 0));
         assert!(scaled.contains(POINT { x: -119, y: 50 }, 200));
         assert!(!scaled.contains(POINT { x: -121, y: 50 }, 0));
+    }
+
+    #[test]
+    fn browser_shadow_gutter_remains_click_through() {
+        let outline = Outline {
+            rect: RECT {
+                left: 44,
+                top: 44,
+                right: 356,
+                bottom: 556,
+            },
+            dpi: 96,
+        };
+
+        assert!(transparent_at(
+            false,
+            Some(outline),
+            Some(POINT { x: 10, y: 200 }),
+            12
+        ));
+        assert!(!transparent_at(
+            false,
+            Some(outline),
+            Some(POINT { x: 100, y: 100 }),
+            12
+        ));
+        assert!(transparent_at(
+            false,
+            Some(outline),
+            Some(POINT { x: 420, y: 200 }),
+            12
+        ));
     }
 }

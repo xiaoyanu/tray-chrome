@@ -9,7 +9,6 @@ import { FindBar, Navigation } from "./navigation"
 import { PrivacyLock } from "./privacy-lock"
 import { ControlSheet } from "./sheet"
 import { TabStrip } from "./tab-strip"
-import { animateVisibility } from "./visibility"
 import "@/theme.css"
 import "./chrome.css"
 
@@ -112,7 +111,6 @@ function BrowserChrome({ state }: { state: BrowserState }) {
 
 const root = createRoot(document.getElementById("root")!)
 let paintedPrivacy: number | undefined
-window.animateChromeVisibility = animateVisibility
 window.renderChrome = state => {
   document.documentElement.classList.toggle("dark", state.dark)
   flushSync(() => root.render(state.privacyLocked

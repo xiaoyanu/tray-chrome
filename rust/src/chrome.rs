@@ -167,12 +167,6 @@ impl Chrome {
         self.view = Some(view);
     }
 
-    pub fn animate_visibility(&self, id: u32, from: u8, to: u8) -> bool {
-        self.view.as_ref().is_some_and(|view| {
-            view.ready && view.eval(&format!("animateChromeVisibility({id}, {from}, {to})"))
-        })
-    }
-
     pub unsafe fn set_visible(&self, visible: bool) {
         if let Some(view) = &self.view {
             if view.visible.get() != Some(visible) && view.controller.SetIsVisible(visible).is_ok()
@@ -417,10 +411,6 @@ pub(super) enum Request {
     MoreClosed {
         id: u32,
     },
-    VisibilityFrame {
-        id: u32,
-        level: u8,
-    },
     Action {
         name: String,
     },
@@ -550,10 +540,8 @@ fn allowed_while_hidden_or_locked(
     locked: bool,
     privacy_locked: bool,
 ) -> bool {
-    matches!(
-        request,
-        &Request::Ready | &Request::VisibilityFrame { .. } | &Request::PrivacyRendered { .. }
-    ) || (visible && !locked)
+    matches!(request, &Request::Ready | &Request::PrivacyRendered { .. })
+        || (visible && !locked)
         || (visible
             && privacy_locked
             && matches!(
@@ -595,7 +583,6 @@ impl App {
                         | Request::PrivacyHide
                         | Request::PrivacyRendered { .. }
                         | Request::ResizeGrip
-                        | Request::VisibilityFrame { .. }
                 ))
         {
             return;
@@ -612,7 +599,6 @@ impl App {
                     self.restore_focus();
                 }
             }
-            Request::VisibilityFrame { id, level } => self.visibility_frame(id, level),
             Request::MoreHeight { height } if (1.0..=4096.0).contains(&height) => {
                 if self.more_height != height {
                     self.more_height = height;

@@ -99,6 +99,10 @@ pub(super) fn expired(start: SystemTime, now: SystemTime, minutes: u8) -> bool {
     })
 }
 
+fn timeout_check_deferred(visibility_fade: bool, checking_before_show: bool) -> bool {
+    visibility_fade && !checking_before_show
+}
+
 fn invalid(message: &str) -> io::Error {
     preferences::invalid(message)
 }
@@ -347,10 +351,33 @@ impl App {
     }
 
     pub(super) unsafe fn check_privacy_timeout(&mut self) {
+        self.check_privacy_timeout_inner(false);
+    }
+
+    pub(super) unsafe fn check_privacy_timeout_before_show(&mut self) {
+        self.check_privacy_timeout_inner(true);
+    }
+
+    pub(super) fn privacy_timeout_due(&self, now: SystemTime) -> bool {
+        let Some(start) = self.privacy_hidden_at else {
+            return false;
+        };
+        !self.visible
+            && !self.privacy_locked
+            && self.preferences.privacy.enabled()
+            && (now < self.privacy_last_clock.unwrap_or(start)
+                || expired(start, now, self.preferences.privacy.minutes))
+    }
+
+    unsafe fn check_privacy_timeout_inner(&mut self, checking_before_show: bool) {
         let Some(start) = self.privacy_hidden_at else {
             return;
         };
-        if self.visible || self.privacy_locked || !self.preferences.privacy.enabled() {
+        if self.visible
+            || self.privacy_locked
+            || !self.preferences.privacy.enabled()
+            || timeout_check_deferred(self.visibility_fade.is_some(), checking_before_show)
+        {
             return;
         }
         let now = SystemTime::now();
@@ -365,6 +392,8 @@ impl App {
             return;
         }
         self.privacy_locked = true;
+        self.end_clean_drag();
+        window_mouse::clear_external_click();
         self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
         self.privacy_screen_ready = false;
         set_locked(true);
@@ -389,6 +418,7 @@ impl App {
         let _ = ReleaseCapture();
         window_mouse::passthrough::set_browser_locked(false);
         self.sync_mouse_hook();
+        window_mouse::passthrough::refresh_browser_at_cursor();
         self.layout();
         self.apply_opacity();
         instances::schedule(self.hwnd);
@@ -574,5 +604,12 @@ mod tests {
         assert!(expired(start, start + Duration::from_secs(60), 1));
         assert!(expired(start, start - Duration::from_secs(1), 30));
         assert!(expired(start, start, 0));
+    }
+
+    #[test]
+    fn timeout_is_deferred_during_hide_fade_but_checked_when_show_interrupts() {
+        assert!(timeout_check_deferred(true, false));
+        assert!(!timeout_check_deferred(true, true));
+        assert!(!timeout_check_deferred(false, false));
     }
 }

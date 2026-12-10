@@ -1,6 +1,6 @@
 # TrayChrome Rust 重构版
 
-Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳和管理页，两个入口共用 shadcn/ui 组件与 Tailwind CSS 主题。Tauri 透明窗口使用前端动画控制显隐，网页和工具栏由 Windows 合成器一起淡入淡出。Win32 负责托盘、全局快捷键、整窗透明度和点击穿透。工具栏和网页标签共用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。开发构建可能依赖 Visual C++ x64 运行库。
+Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳和管理页，两个入口共用 shadcn/ui 组件与 Tailwind CSS 主题。Rust 按实际经过时间驱动窗口淡入淡出，网页和工具栏由 Windows 合成器一起过渡。Win32 负责托盘、全局快捷键、整窗透明度和点击穿透。工具栏和网页标签共用机器上安装的 Microsoft Edge WebView2 Runtime。Rust 程序无需 .NET Desktop Runtime。开发构建可能依赖 Visual C++ x64 运行库。
 
 ## 启动和操作
 

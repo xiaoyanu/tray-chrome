@@ -21,6 +21,22 @@ pub(super) fn take_external_click(tab: usize) -> bool {
     })
 }
 
+pub(super) fn clear_external_click() {
+    EXTERNAL_CLICK.with(|click| click.set(None));
+}
+
+fn mouse_hook_should_run(visible: bool, locked: bool, privacy_locked: bool) -> bool {
+    visible && (!locked || privacy_locked)
+}
+
+fn custom_mouse_actions_allowed(visible: bool, locked: bool, privacy_locked: bool) -> bool {
+    visible && !locked && !privacy_locked
+}
+
+fn clean_drag_allowed(clean: bool, visible: bool, locked: bool, privacy_locked: bool) -> bool {
+    clean && visible && !locked && !privacy_locked
+}
+
 #[derive(Default)]
 pub(super) struct Mouse {
     hook: Option<HHOOK>,
@@ -41,13 +57,13 @@ impl Mouse {
 
 impl App {
     pub(super) unsafe fn sync_mouse_hook(&mut self) {
-        if self.visible && !self.locked && !self.privacy_locked {
+        if mouse_hook_should_run(self.visible, self.locked, self.privacy_locked) {
             if self.mouse.hook.is_none() {
                 passthrough::Target::Browser.seed_buttons();
                 self.mouse.hook =
                     SetWindowsHookExW(WH_MOUSE_LL, Some(window_mouse), Some(self.instance), 0).ok();
             }
-            if !self.clean && self.mouse.from.is_some() {
+            if (self.privacy_locked || !self.clean) && self.mouse.from.is_some() {
                 self.end_clean_drag();
             }
         } else {
@@ -56,7 +72,7 @@ impl App {
     }
 
     pub(super) unsafe fn begin_clean_drag(&mut self, coords: LPARAM) {
-        if !self.clean || !self.visible || self.locked {
+        if !clean_drag_allowed(self.clean, self.visible, self.locked, self.privacy_locked) {
             return;
         }
         let mut rect = RECT::default();
@@ -130,7 +146,9 @@ unsafe extern "system" fn window_mouse(code: i32, message: WPARAM, data: LPARAM)
         let point = (*(data.0 as *const MSLLHOOKSTRUCT)).pt;
         let main = APP.with(|state| {
             let state = state.try_borrow().ok()?;
-            let app = state.as_ref().filter(|app| app.visible && !app.locked)?;
+            let app = state.as_ref().filter(|app| {
+                custom_mouse_actions_allowed(app.visible, app.locked, app.privacy_locked)
+            })?;
             let dismiss_sheet = button_down && app.sheet_open();
             if !start_drag && !open_external && !dismiss_sheet {
                 return None;
@@ -159,4 +177,21 @@ unsafe extern "system" fn window_mouse(code: i32, message: WPARAM, data: LPARAM)
         }
     }
     CallNextHookEx(None, code, message, data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_lock_keeps_hook_running_but_disables_custom_mouse_actions() {
+        assert!(mouse_hook_should_run(true, false, false));
+        assert!(!mouse_hook_should_run(true, true, false));
+        assert!(mouse_hook_should_run(true, true, true));
+        assert!(!mouse_hook_should_run(false, false, true));
+
+        assert!(!custom_mouse_actions_allowed(true, false, true));
+        assert!(!clean_drag_allowed(true, true, false, true));
+        assert!(clean_drag_allowed(true, true, false, false));
+    }
 }

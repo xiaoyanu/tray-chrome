@@ -60,7 +60,6 @@ declare global {
   interface Window {
     renderChrome: (state: ChromeState) => void
     focusChrome: (id: string) => void
-    animateChromeVisibility: (id: number, from: number, to: number) => void
   }
 }
 

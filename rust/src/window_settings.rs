@@ -3,18 +3,134 @@ use std::{
     io,
     path::Path,
     process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 use windows::core::BOOL;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 
 pub(super) const HOTKEY_DEFAULTS: [&str; 2] = ["Alt+X", "Ctrl+Alt+L"];
 pub(super) const VISIBILITY_TIMER: usize = 93;
+pub(super) const VISIBILITY_FRAME: u32 = WM_APP + 27;
 const VISIBILITY_TIMEOUT_MS: u32 = 320;
 
 pub(super) struct VisibilityFade {
     id: u32,
     pub level: u8,
+    from: u8,
+    target: u8,
+    started: Instant,
+    duration: Duration,
     deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl VisibilityFade {
+    fn new(id: u32, from: u8, target: u8, started: Instant) -> Self {
+        Self {
+            id,
+            level: from,
+            from,
+            target,
+            started,
+            duration: visibility_duration(from, target),
+            deadline: started + Duration::from_millis(u64::from(VISIBILITY_TIMEOUT_MS)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn level_at(&self, now: Instant) -> u8 {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= self.duration {
+            return self.target;
+        }
+
+        let progress = elapsed.as_secs_f64() / self.duration.as_secs_f64();
+        let progress = if self.target > self.from {
+            cubic_bezier(progress, 0.25, 0.1, 0.25, 1.0)
+        } else {
+            cubic_bezier(progress, 0.42, 0.0, 0.58, 1.0)
+        };
+        (f64::from(self.from) + (f64::from(self.target) - f64::from(self.from)) * progress)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    }
+
+    fn frame_level(&self, id: u32, now: Instant) -> Option<u8> {
+        (self.id == id).then(|| self.level_at(now))
+    }
+}
+
+fn visibility_duration(from: u8, target: u8) -> Duration {
+    let full_duration = if target > from { 155_000.0 } else { 125_000.0 };
+    Duration::from_micros(
+        (full_duration * f64::from(from.abs_diff(target)) / f64::from(u8::MAX)).round() as u64,
+    )
+    .max(Duration::from_millis(65))
+}
+
+fn cubic_bezier(progress: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let mut lower = 0.0;
+    let mut upper = 1.0;
+    for _ in 0..14 {
+        let t = (lower + upper) / 2.0;
+        if cubic_coordinate(t, x1, x2) < progress {
+            lower = t;
+        } else {
+            upper = t;
+        }
+    }
+    cubic_coordinate((lower + upper) / 2.0, y1, y2)
+}
+
+fn cubic_coordinate(t: f64, first: f64, second: f64) -> f64 {
+    3.0 * (1.0 - t).powi(2) * t * first + 3.0 * (1.0 - t) * t.powi(2) * second + t.powi(3)
+}
+
+fn start_visibility_frames(
+    hwnd: HWND,
+    id: u32,
+    started: Instant,
+    duration: Duration,
+    cancelled: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let hwnd = hwnd.0 as usize;
+    thread::Builder::new()
+        .name("visibility-fade".into())
+        .spawn(move || {
+            while !cancelled.load(Ordering::Relaxed) && started.elapsed() < duration {
+                let frame_started = Instant::now();
+                let _ = unsafe { DwmFlush() };
+                if !cancelled.load(Ordering::Relaxed) {
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(HWND(hwnd as *mut _)),
+                            VISIBILITY_FRAME,
+                            WPARAM(id as usize),
+                            LPARAM(0),
+                        )
+                    };
+                    // DwmFlush can return immediately when composition has no pending work.
+                    // Keep the helper thread close to a display-frame cadence in that case.
+                    thread::sleep(Duration::from_millis(8).saturating_sub(frame_started.elapsed()));
+                }
+            }
+            if !cancelled.load(Ordering::Relaxed) {
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        VISIBILITY_FRAME,
+                        WPARAM(id as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+        })?;
+    Ok(())
 }
 
 pub(super) struct OpacityPreview {
@@ -381,6 +497,7 @@ impl App {
     }
 
     pub(super) unsafe fn begin_visibility_fade(&mut self, target: u8) -> bool {
+        let started = Instant::now();
         let from = self.visibility_fade.as_ref().map_or_else(
             || {
                 if IsWindowVisible(self.hwnd).as_bool() {
@@ -401,7 +518,6 @@ impl App {
         {
             return false;
         }
-        let deadline = Instant::now() + Duration::from_millis(u64::from(VISIBILITY_TIMEOUT_MS));
         if SetTimer(
             Some(self.hwnd),
             VISIBILITY_TIMER,
@@ -413,29 +529,38 @@ impl App {
         }
         self.visibility_serial = self.visibility_serial.wrapping_add(1);
         let id = self.visibility_serial;
+        let fade = VisibilityFade::new(id, from, target, started);
+        let duration = fade.duration;
+        let cancelled = fade.cancelled.clone();
         self.chrome.set_visible(true);
-        if !self.chrome.animate_visibility(id, from, target) {
+        self.visibility_fade = Some(fade);
+        self.apply_opacity();
+        if start_visibility_frames(self.hwnd, id, started, duration, cancelled).is_err() {
             self.cancel_visibility_fade();
             return false;
         }
-        self.visibility_fade = Some(VisibilityFade {
-            id,
-            level: from,
-            deadline,
-        });
-        self.apply_opacity();
         true
     }
 
-    pub(super) unsafe fn visibility_frame(&mut self, id: u32, level: u8) {
-        let Some(fade) = self.visibility_fade.as_mut().filter(|fade| fade.id == id) else {
+    pub(super) unsafe fn visibility_frame(&mut self, id: u32) {
+        let now = Instant::now();
+        let Some(level) = self
+            .visibility_fade
+            .as_ref()
+            .and_then(|fade| fade.frame_level(id, now))
+        else {
             return;
         };
-        let target = if self.visible { u8::MAX } else { 0 };
-        if level == target {
-            self.finish_visibility_fade();
-        } else if level != fade.level {
+
+        let complete = if let Some(fade) = self.visibility_fade.as_mut() {
             fade.level = level;
+            level == fade.target
+        } else {
+            false
+        };
+        if complete {
+            self.finish_visibility_fade();
+        } else {
             self.apply_opacity();
         }
     }
@@ -451,7 +576,9 @@ impl App {
     }
 
     pub(super) unsafe fn cancel_visibility_fade(&mut self) {
-        self.visibility_fade = None;
+        if let Some(fade) = self.visibility_fade.take() {
+            fade.cancelled.store(true, Ordering::Relaxed);
+        }
         let _ = KillTimer(Some(self.hwnd), VISIBILITY_TIMER);
     }
 
@@ -714,6 +841,62 @@ impl App {
         command.spawn()?;
         let _ = PostMessageW(Some(self.hwnd), chrome::EXIT_WINDOW, WPARAM(0), LPARAM(0));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+
+    #[test]
+    fn reentrant_visibility_frame_is_replayed_after_app_update() {
+        APP.with(|state| {
+            let _update = state.borrow_mut();
+            unsafe {
+                window_proc(
+                    HWND::default(),
+                    VISIBILITY_FRAME,
+                    WPARAM(7),
+                    LPARAM(0),
+                    0,
+                    0,
+                );
+            }
+        });
+        let queued = DEFERRED_COMMANDS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, VISIBILITY_FRAME);
+        assert_eq!(queued[0].1 .0, 7);
+    }
+
+    #[test]
+    fn visibility_fade_uses_elapsed_time_and_existing_direction_durations() {
+        let started = Instant::now();
+        let show = VisibilityFade::new(1, 0, u8::MAX, started);
+        assert_eq!(show.duration, Duration::from_millis(155));
+        assert_eq!(show.level_at(started), 0);
+        assert!(show.level_at(started + show.duration / 2) > 127);
+        assert_eq!(show.level_at(started + show.duration), u8::MAX);
+
+        let hide = VisibilityFade::new(2, u8::MAX, 0, started);
+        assert_eq!(hide.duration, Duration::from_millis(125));
+        assert_eq!(hide.level_at(started), u8::MAX);
+        assert!((125..=130).contains(&hide.level_at(started + hide.duration / 2)));
+        assert_eq!(hide.level_at(started + hide.duration), 0);
+    }
+
+    #[test]
+    fn reversed_fade_starts_from_the_sampled_opacity_and_ignores_stale_ids() {
+        let started = Instant::now();
+        let previous = VisibilityFade::new(3, 0, u8::MAX, started);
+        let reversed_at = started + Duration::from_millis(50);
+        let current = previous.level_at(reversed_at);
+        let reversed = VisibilityFade::new(4, current, 0, reversed_at);
+
+        assert_eq!(reversed.level_at(reversed_at), current);
+        assert_eq!(reversed.frame_level(3, reversed_at), None);
+        assert_eq!(reversed.frame_level(4, reversed_at), Some(current));
+        assert_eq!(visibility_duration(200, u8::MAX), Duration::from_millis(65));
     }
 }
 

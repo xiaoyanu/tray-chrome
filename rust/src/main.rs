@@ -902,6 +902,7 @@ unsafe extern "system" fn window_proc(
             | manager::CAPTURE_LOST
             | tray_menu::REQUEST
             | navigation_history::READY
+            | window_settings::VISIBILITY_FRAME
     ) && APP.with(|state| state.try_borrow_mut().is_err())
     {
         DEFERRED_COMMANDS.with(|queue| queue.borrow_mut().push((msg, wparam, lparam)));
@@ -952,6 +953,9 @@ unsafe extern "system" fn window_proc(
         }
         SCRIPTS_CHANGED => mutate(|app| app.refresh_user_scripts()),
         WM_TIMER if instances::timer(hwnd, wparam.0) => {}
+        window_settings::VISIBILITY_FRAME => {
+            mutate(|app| app.visibility_frame(wparam.0 as u32));
+        }
         WM_TIMER if wparam.0 == window_settings::VISIBILITY_TIMER => {
             mutate(|app| app.check_visibility_timeout());
         }
@@ -973,7 +977,7 @@ unsafe extern "system" fn window_proc(
         }),
         WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| {
             app.poll_hotkey_capture();
-            if app.privacy_wiping {
+            if app.privacy_wiping || app.visibility_fade.is_some() {
                 return;
             }
             app.sync_preferences();
@@ -1475,11 +1479,10 @@ impl App {
         tray_menu::dismiss();
         let _ = ReleaseCapture();
         self.boss_hidden = boss && self.preferences.pause_on_boss;
-        if self.boss_hidden {
+        self.visible = false;
+        if self.boss_hidden || self.privacy_timeout_due(std::time::SystemTime::now()) {
             self.mute_tabs(true);
         }
-        self.visible = false;
-        self.check_privacy_timeout();
         self.sync_mouse_hook();
         instances::schedule(self.hwnd);
         if !animate
@@ -1498,6 +1501,7 @@ impl App {
         self.bookmark_sheet = None;
         self.clear_link_status();
         self.cancel_opacity_preview();
+        self.check_privacy_timeout();
     }
 
     unsafe fn show(&mut self) {
@@ -1505,7 +1509,7 @@ impl App {
             return;
         }
         self.sync_preferences();
-        self.check_privacy_timeout();
+        self.check_privacy_timeout_before_show();
         self.refresh_privacy_attempts();
         if self.privacy_wiping {
             return;
@@ -1536,6 +1540,7 @@ impl App {
                 },
             );
         }
+        window_mouse::passthrough::refresh_browser_at_cursor();
         if !self.privacy_locked {
             self.mute_tabs(false);
         }

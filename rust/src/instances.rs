@@ -130,7 +130,11 @@ pub(super) unsafe fn timer(hwnd: HWND, id: usize) -> bool {
     }
     let _ = KillTimer(Some(hwnd), SNAPSHOT_TIMER);
     mutate(|app| {
-        let _ = publish(app);
+        if app.visibility_fade.is_some() {
+            schedule(hwnd);
+        } else {
+            let _ = publish(app);
+        }
     });
     true
 }
