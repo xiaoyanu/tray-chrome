@@ -9,8 +9,10 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import { displayHotkey, duplicateSettingsHotkey } from "@/lib/hotkeys"
 import { request } from "@/lib/manager"
 import { Field, Status, type Feedback, type Task, useFeedback } from "./common"
+import { HotkeyInput } from "./hotkey-input"
 import { BLANK_PAGE, START_PAGE, toolbarOptions, type EditField, type SettingsDraft } from "./settings-state"
 
 function Section({ title, children, ...props }: { title: string; children: ReactNode } & ComponentProps<"section">) {
@@ -146,7 +148,7 @@ export function BrowserSettings({ draft, edit, restart, feedback }: {
         <Radios label="浏览模式" value={draft.mobile ? "mobile-mode" : "desktop-mode"}
           choices={[["mobile-mode", "手机模式"], ["desktop-mode", "桌面模式"]]}
           onValue={value => edit("browser", "mobile", value === "mobile-mode")} />
-        <div className="grid max-w-md gap-3 min-[520px]:grid-cols-2">
+        <div className="grid max-w-xl items-start gap-3 min-[650px]:grid-cols-2">
           <TextField id="default-zoom" label="默认缩放（30–300%）" inputMode="decimal" maxLength={10}
             value={draft.zoom} onValue={value => edit("browser", "zoom", value)} />
           <TextField id="current-zoom" label={zoomLabel + "（%）"} inputMode="decimal" maxLength={10}
@@ -204,18 +206,30 @@ export function AdsSettings({ draft, edit, run }: {
   )
 }
 
-export function HotkeysSettings({ draft, edit }: { draft: SettingsDraft["hotkeys"]; edit: EditField }) {
+export function HotkeysSettings({ draft, edit, errors }: {
+  draft: SettingsDraft["hotkeys"]
+  edit: EditField
+  errors: Partial<Record<"boss" | "lock", string>>
+}) {
+  const duplicate = duplicateSettingsHotkey(draft.enabled, draft.boss, draft.lock)
+  const duplicateError = duplicate ? "两个快捷键不能使用同一组合键" : undefined
   return (
     <>
       <Section title="全局快捷键">
         <Toggle id="boss-enabled" label="启用显示／隐藏快捷键" checked={draft.enabled} onChange={value => edit("hotkeys", "enabled", value)} />
-        <div className="grid max-w-md gap-3 min-[520px]:grid-cols-2">
-          <TextField id="boss-hotkey" label="显示／隐藏" placeholder="Alt+X" value={draft.boss} onValue={value => edit("hotkeys", "boss", value)} />
-          <TextField id="lock-hotkey" label="锁定／解锁" placeholder="留空可关闭" value={draft.lock} onValue={value => edit("hotkeys", "lock", value)} />
+        <div className="grid max-w-xl items-start gap-3 min-[650px]:grid-cols-2">
+          <Field id="boss-hotkey" label="显示／隐藏">
+            <HotkeyInput id="boss-hotkey" value={draft.boss} reset="Alt+X" error={duplicateError ?? errors.boss}
+              onValue={value => edit("hotkeys", "boss", value)} />
+          </Field>
+          <Field id="lock-hotkey" label="锁定／解锁（留空关闭）">
+            <HotkeyInput id="lock-hotkey" value={draft.lock} error={duplicateError ?? errors.lock}
+              onValue={value => edit("hotkeys", "lock", value)} />
+          </Field>
         </div>
         <Toggle id="hotkey-media" label="快捷键隐藏时静音并暂停播放" checked={draft.pause} onChange={value => edit("hotkeys", "pause", value)} />
         <p id="active-hotkeys" className="text-xs text-muted-foreground">
-          本实例显示／隐藏 {draft.actualBoss}，锁定／解锁 {draft.actualLock}{draft.bossOverride || draft.lockOverride ? "（含实例专用键）" : ""}
+          本实例显示／隐藏 {displayHotkey(draft.actualBoss)}，锁定／解锁 {displayHotkey(draft.actualLock)}{draft.bossOverride || draft.lockOverride ? "（含实例专用键）" : ""}
         </p>
       </Section>
       <Section title="浏览器快捷键">

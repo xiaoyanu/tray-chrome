@@ -12,6 +12,7 @@ mod diagnostics;
 mod find;
 mod groups;
 mod history;
+mod hotkey;
 mod instances;
 mod library;
 mod manager;
@@ -186,6 +187,8 @@ struct App {
     boss_override: Option<Option<Hotkey>>,
     lock_override: Option<Hotkey>,
     pending_hotkeys: [bool; 2],
+    active_hotkey_capture: Option<hotkey::Capture>,
+    unregistered_hotkeys: [Option<Hotkey>; 2],
     group_switch: bool,
     group_ready: Option<PathBuf>,
     startup_tabs: usize,
@@ -368,7 +371,7 @@ unsafe fn run() -> Result<()> {
     }
 
     if help {
-        MessageBoxW(None, w!("--url <网址>、--tab <网址>（可重复）\n--open / --hidden 显示或收起窗口\n--clean / --unclean 启用或关闭极简模式\n--size 宽x高、--position X,Y\n--icon <PNG / ICO 路径>\n--app-group <JSON 文件>\n--import-csharp <旧版目录> --data-directory <新目录>\n--import-webview2 <旧版 WebView2 目录> 可选，随迁移使用\n--instance-hotkey <组合>、--lock-hotkey <组合>"),
+        MessageBoxW(None, w!("--url <网址>、--tab <网址>（可重复）\n--open / --hidden 显示或收起窗口\n--clean / --unclean 启用或关闭极简模式\n--size 宽x高、--position X,Y\n--icon <PNG / ICO 路径>\n--app-group <JSON 文件>\n--import-csharp <旧版目录> --data-directory <新目录>\n--import-webview2 <旧版 WebView2 目录> 可选，随迁移使用\n--instance-hotkey <快捷键>、--lock-hotkey <快捷键>"),
             w!("TrayChrome 命令行帮助"), MB_OK | MB_ICONINFORMATION);
         return Ok(());
     }
@@ -792,6 +795,8 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
             lock_key,
             boss_override,
             lock_override,
+            active_hotkey_capture: None,
+            unregistered_hotkeys: [None; 2],
             pending_hotkeys: [
                 boss_override.is_none() && boss.is_some() && boss_key.is_none(),
                 lock_override.is_none() && lock.is_some() && lock_key.is_none(),
@@ -825,42 +830,6 @@ unsafe fn create_window(handle: &tauri::AppHandle, launch: Launch) -> Result<()>
     }
 
     Ok(())
-}
-
-impl Hotkey {
-    fn registration_id(self) -> i32 {
-        // Use the combination as the ID so changing its action does not release the binding.
-        (0x1000 | ((self.0 .0 & 0xf) << 8) | self.1) as i32
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        let mut parts = text
-            .split('+')
-            .map(|part| part.trim().to_ascii_uppercase())
-            .collect::<Vec<_>>();
-        let key = parts.pop()?;
-        let key = match key.as_bytes() {
-            [key] if key.is_ascii_alphanumeric() => u32::from(*key),
-            _ => {
-                let number = key.strip_prefix('F')?.parse::<u32>().ok()?;
-                if !(1..=24).contains(&number) {
-                    return None;
-                }
-                u32::from(VK_F1.0) + number - 1
-            }
-        };
-        let mut modifiers = HOT_KEY_MODIFIERS(0);
-        for modifier in parts {
-            modifiers |= match modifier.as_str() {
-                "CTRL" | "CONTROL" => MOD_CONTROL,
-                "ALT" => MOD_ALT,
-                "SHIFT" => MOD_SHIFT,
-                "WIN" => MOD_WIN,
-                _ => return None,
-            };
-        }
-        (modifiers.0 != 0).then_some(Self(modifiers, key))
-    }
 }
 
 unsafe fn bind_hotkey(hwnd: HWND, key: Hotkey) -> bool {
@@ -930,6 +899,7 @@ unsafe extern "system" fn window_proc(
             | chrome::PAGE_CLICKED
             | chrome::EXIT_WINDOW
             | manager::REQUEST
+            | manager::CAPTURE_LOST
             | tray_menu::REQUEST
             | navigation_history::READY
     ) && APP.with(|state| state.try_borrow_mut().is_err())
@@ -998,7 +968,11 @@ unsafe extern "system" fn window_proc(
                 app.layout();
             }
         }),
+        manager::CAPTURE_LOST => mutate(|app| {
+            app.end_hotkey_capture(Some(wparam.0 as u64), None);
+        }),
         WM_TIMER if wparam.0 == preferences::TIMER => mutate(|app| {
+            app.poll_hotkey_capture();
             if app.privacy_wiping {
                 return;
             }
@@ -1048,7 +1022,7 @@ unsafe extern "system" fn window_proc(
         ACTION => mutate(|app| app.action(wparam.0)),
         WM_HOTKEY if wparam.0 == tray_menu::ESCAPE_HOTKEY as usize => tray_menu::escape(hwnd),
         WM_HOTKEY => mutate(|app| {
-            if app.group_switch {
+            if app.group_switch || app.active_hotkey_capture.is_some() {
                 return;
             }
             let id = wparam.0 as i32;

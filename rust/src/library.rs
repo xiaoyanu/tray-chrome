@@ -262,10 +262,12 @@ pub(super) unsafe fn begin_group_switch() -> bool {
     let mut started = false;
     mutate(|app| {
         if !app.group_switch {
-            app.group_switch = true;
-            for key in [app.boss_key, app.lock_key].into_iter().flatten() {
-                unbind_hotkey(app.hwnd, key);
+            app.end_hotkey_capture(None, None);
+            if !app.release_hotkeys() {
+                app.restore_hotkeys();
+                return;
             }
+            app.group_switch = true;
             started = true;
         }
     });
@@ -281,34 +283,10 @@ pub(super) unsafe fn end_group_switch(success: bool) {
         if success {
             app.action(EXIT);
         } else {
-            app.boss_key = app.boss_key.filter(|key| bind_hotkey(app.hwnd, *key));
-            app.lock_key = app.lock_key.filter(|key| bind_hotkey(app.hwnd, *key));
+            app.restore_hotkeys();
             app.sync_preferences();
         }
     });
-}
-
-impl Hotkey {
-    pub(super) fn label(self) -> String {
-        let mut parts = Vec::new();
-        for (modifier, name) in [
-            (MOD_CONTROL, "Ctrl"),
-            (MOD_ALT, "Alt"),
-            (MOD_SHIFT, "Shift"),
-            (MOD_WIN, "Win"),
-        ] {
-            if self.0 .0 & modifier.0 != 0 {
-                parts.push(name.to_owned());
-            }
-        }
-        let key = if (u32::from(VK_F1.0)..=u32::from(VK_F24.0)).contains(&self.1) {
-            format!("F{}", self.1 - u32::from(VK_F1.0) + 1)
-        } else {
-            char::from_u32(self.1).unwrap_or_default().to_string()
-        };
-        parts.push(key);
-        parts.join("+")
-    }
 }
 
 impl App {
@@ -424,6 +402,7 @@ impl App {
         entry: &Value,
         urls: Vec<String>,
     ) -> std::io::Result<()> {
+        self.end_hotkey_capture(None, None);
         let icon_path =
             groups::local_icon(&self.data_root, &group_icon_path(entry["icon"].as_str()));
         let new_icon = (self.icon_path.as_ref() != Some(&icon_path))

@@ -5,9 +5,11 @@ import { createRef, useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { message, request, useManagerEvent, type SettingsTab } from "@/lib/manager"
+import { duplicateSettingsHotkey } from "@/lib/hotkeys"
+import { ManagerError, message, request, useManagerEvent, type SettingsTab } from "@/lib/manager"
 import { PanelHeading, Status, useFeedback, type Feedback } from "./common"
 import { useEditor } from "./editor"
+import { stopHotkeyCapture } from "./hotkey-input"
 import { IconCrop } from "./icon-crop"
 import { Scripts } from "./scripts"
 import { PrivacySettingsPage } from "./privacy-settings"
@@ -39,6 +41,7 @@ export function Settings({ initial }: { initial: SettingsTab }) {
   const [tab, setTab] = useState(initial)
   const [snapshot, setSnapshot] = useState<EditorState>()
   const [busy, setBusy] = useState(true)
+  const [hotkeyErrors, setHotkeyErrors] = useState<Partial<Record<"boss" | "lock", string>>>({})
   const [proxyFeedback, setProxyFeedback] = useState<Feedback>()
   const [iconTarget, targetIcon] = useState(0)
   const applying = useRef(true)
@@ -101,6 +104,7 @@ export function Settings({ initial }: { initial: SettingsTab }) {
   })
 
   const edit: EditField = (page, field, value) => {
+    if (page === "hotkeys" && field !== "pause") setHotkeyErrors({})
     setSnapshot(current => current && {
       ...current,
       draft: { ...current.draft, [page]: { ...current.draft[page], [field]: value } },
@@ -108,11 +112,19 @@ export function Settings({ initial }: { initial: SettingsTab }) {
   }
 
   async function save(close = false) {
+    stopHotkeyCapture()
     if (applying.current || !snapshot) return false
+    const { enabled, boss, lock } = snapshot.draft.hotkeys
+    const changes = changesFor(snapshot)
+    if (changes.hotkeys && duplicateSettingsHotkey(enabled, boss, lock)) {
+      choose("hotkeys")
+      setFeedback(undefined)
+      return false
+    }
+    setHotkeyErrors({})
     applying.current = true
     setBusy(true)
     try {
-      const changes = changesFor(snapshot)
       if (Object.keys(changes).length) {
         setSnapshot(settingsFrom(await request<SettingsResponse>("settings_save", changes)))
         setProxyFeedback(undefined)
@@ -121,7 +133,14 @@ export function Settings({ initial }: { initial: SettingsTab }) {
       if (close) await request("close_settings")
       return true
     } catch (error) {
-      setFeedback({ text: message(error), error: true })
+      if (error instanceof ManagerError && (error.field === "boss" || error.field === "lock" || error.field === "both")) {
+        const fields = error.field === "both" ? { boss: error.message, lock: error.message } : { [error.field]: error.message }
+        setHotkeyErrors(fields)
+        setFeedback(undefined)
+        choose("hotkeys")
+      } else {
+        setFeedback({ text: message(error), error: true })
+      }
       return false
     } finally {
       applying.current = false
@@ -213,7 +232,7 @@ export function Settings({ initial }: { initial: SettingsTab }) {
                   catch (error) { setProxyFeedback({ text: message(error), error: true }) }
                 })} />}
               {tab === "ads" && <AdsSettings draft={draft.ads} edit={edit} run={run} />}
-              {tab === "hotkeys" && <HotkeysSettings draft={draft.hotkeys} edit={edit} />}
+              {tab === "hotkeys" && <HotkeysSettings draft={draft.hotkeys} edit={edit} errors={hotkeyErrors} />}
               <button type="submit" className="sr-only" tabIndex={-1}>应用设置</button>
             </form>}
           </div>

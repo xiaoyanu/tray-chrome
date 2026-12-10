@@ -185,6 +185,32 @@ def click_label(target, label):
     }})()"""), "click " + label)
 
 
+def begin_hotkey_capture(target, selector):
+    eval_js(target, f"document.querySelector({json.dumps(selector)}).focus(); "
+                    f"document.querySelector({json.dumps(selector)}).click()")
+    wait_for(lambda: eval_js(target, f"document.querySelector({json.dumps(selector)})"
+                                    ".closest('.grid').textContent.includes('正在录制')"),
+             "hotkey capture ready")
+
+
+def hotkey_label(target, selector):
+    return eval_js(target, f"[...document.querySelectorAll({json.dumps(selector + ' kbd')})]"
+                           ".map(key => key.textContent).join('+')")
+
+
+def record_occupied_hotkey(target, selector):
+    # A real key press would go to the process holding this shortcut.
+    begin_hotkey_capture(target, selector)
+    eval_js(target, """(() => {
+        for (const type of ['keydown', 'keyup']) {
+            document.activeElement.dispatchEvent(new KeyboardEvent(type, {
+                code: 'F11', ctrlKey: true, altKey: true, shiftKey: true, bubbles: true, cancelable: true,
+            }));
+        }
+    })()""")
+    wait_for(lambda: hotkey_label(target, selector) == "Ctrl+Alt+Shift+F11", "shortcut recorded")
+
+
 def fill_control(target, selector, value):
     eval_js(target, f"""(() => {{
         const node = document.querySelector({json.dumps(selector)});

@@ -22,8 +22,8 @@ from desktop_check import (
     set_cursor, signature, stop, text, visible, wait_for, window_pid,
 )
 from library_check import (
-    ACTION, ChromeUI, ask, capture, checked, click_label, current_rows, devtools,
-    eval_js, fill_control, find_owned as find_manager, panel, select_icon_file, select_option, set_checked,
+    ACTION, ChromeUI, ask, begin_hotkey_capture, capture, checked, click_label, current_rows, devtools,
+    eval_js, fill_control, find_owned as find_manager, hotkey_label, panel, select_icon_file, select_option, set_checked,
 )
 
 MAIN_CLASS = "TrayChromeRustPrototype"
@@ -235,8 +235,10 @@ def check(exe, output):
 
             click_label(settings, "快捷键")
             wait_for(lambda: checked(settings, "#boss-enabled"), "hotkey settings")
-            fill_control(settings, "#boss-hotkey", "Ctrl+Alt+Shift+F7")
-            fill_control(settings, "#lock-hotkey", "")
+            begin_hotkey_capture(settings, "#boss-hotkey")
+            press(0x11, 0x12, 0x10, 0x76)
+            wait_for(lambda: hotkey_label(settings, "#boss-hotkey") == "Ctrl+Alt+Shift+F7", "boss key recorded")
+            eval_js(settings, "document.querySelector('#lock-hotkey + button').click()")
             set_checked(settings, "#hotkey-media", False)
             click_label(settings, "应用")
             wait_for(lambda: ask(settings, "hotkeys_get")["actualBoss"] == "Ctrl+Alt+Shift+F7", "boss key updated")

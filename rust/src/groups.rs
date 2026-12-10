@@ -476,41 +476,7 @@ fn validate(group: &mut Group) -> io::Result<()> {
 }
 
 fn normalize_hotkey(text: &str) -> Option<String> {
-    let mut parts = text.split('+').map(|part| part.trim().to_ascii_uppercase());
-    let key = parts.next_back()?;
-    let mut seen = [false; 4];
-    for part in parts {
-        let position = match part.as_str() {
-            "CTRL" | "CONTROL" => 0,
-            "ALT" => 1,
-            "SHIFT" => 2,
-            "WIN" | "WINDOWS" => 3,
-            _ => return None,
-        };
-        if std::mem::replace(&mut seen[position], true) {
-            return None;
-        }
-    }
-    if !seen.iter().any(|set| *set) {
-        return None;
-    }
-    let key = match key.as_bytes() {
-        [key] if key.is_ascii_alphanumeric() => char::from(*key).to_string(),
-        _ => {
-            let f = key.strip_prefix('F')?.parse::<u8>().ok()?;
-            if !(1..=24).contains(&f) {
-                return None;
-            }
-            format!("F{f}")
-        }
-    };
-    let mut parts: Vec<_> = ["Ctrl", "Alt", "Shift", "Win"]
-        .into_iter()
-        .zip(seen)
-        .filter_map(|(name, used)| used.then_some(name))
-        .collect();
-    parts.push(&key);
-    Some(parts.join(" + "))
+    crate::Hotkey::parse(text).map(|key| key.label().replace('+', " + "))
 }
 
 pub(crate) fn desktop_shortcut(root: &Path, id: &str) -> io::Result<Value> {
@@ -1346,5 +1312,21 @@ mod tests {
             assert!(!icon.is_invalid());
             unsafe { DestroyIcon(icon).unwrap() };
         }
+    }
+
+    #[test]
+    fn group_hotkeys_round_trip_using_shared_key_names() {
+        for (input, formatted) in [
+            ("Control+ALT+a", "Ctrl + Alt + A"),
+            ("windows+f08", "Win + F8"),
+            ("F9", "F9"),
+            ("space", "Space"),
+            ("Shift+Num0", "Shift + Num0"),
+            ("pageup", "PageUp"),
+        ] {
+            assert_eq!(normalize_hotkey(input).as_deref(), Some(formatted));
+            assert!(crate::Hotkey::parse(input) == crate::Hotkey::parse(formatted));
+        }
+        assert_eq!(normalize_hotkey("Alt+Tab"), None);
     }
 }

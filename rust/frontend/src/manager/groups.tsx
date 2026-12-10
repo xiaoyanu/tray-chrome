@@ -6,11 +6,13 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
-import { request, useManagerEvent } from "@/lib/manager"
+import { displayHotkey, normalizeHotkey } from "@/lib/hotkeys"
+import { message, request, useManagerEvent } from "@/lib/manager"
 import {
   ActionMenu, Details, Empty, Field, ItemRow, ListRows, PanelHeading, Status, Toolbar, type Command, useFeedback,
 } from "./common"
-import { stringField, useEditor } from "./editor"
+import { stringField, useEditor, useEditorFieldError } from "./editor"
+import { HotkeyInput } from "./hotkey-input"
 
 interface Entry {
   url?: string
@@ -52,7 +54,13 @@ function AppIcon({ path = "" }: { path?: string | null }) {
     : <AppWindow className="size-7 shrink-0 p-1 text-muted-foreground" aria-hidden="true" />
 }
 
-function EntryFields({ entry }: { entry: Entry }) {
+const duplicateHotkey = "此快捷键与组内其他条目重复。"
+
+function EntryFields({ entry, taken }: { entry: Entry; taken: readonly (string | undefined)[] }) {
+  const [hotkey, setHotkey] = useState(entry.hotkey ?? "")
+  const fieldError = useEditorFieldError("group-entry-hotkey")
+  const key = normalizeHotkey(hotkey)
+  const error = key && taken.includes(key) ? duplicateHotkey : fieldError?.text
   const [icon, setIcon] = useState(entry.icon || "")
   const [preview, setPreview] = useState(icon)
   const { run, setFeedback, feedback } = useFeedback()
@@ -73,14 +81,10 @@ function EntryFields({ entry }: { entry: Entry }) {
           <Input id="group-entry-height" name="height" type="number" defaultValue={entry.height || 640} />
         </Field>
       </div>
-      <Field id="group-entry-hotkey" label="全局快捷键（按组合键，留空关闭）">
-        <Input id="group-entry-hotkey" name="hotkey" defaultValue={entry.hotkey} onKeyDown={event => {
-          if (!(event.ctrlKey || event.altKey || event.shiftKey || event.metaKey)
-            || !/^([A-Za-z0-9]|F([1-9]|1\d|2[0-4]))$/.test(event.key)) return
-          event.preventDefault()
-          event.currentTarget.value = [
-            event.ctrlKey && "Ctrl", event.altKey && "Alt", event.shiftKey && "Shift", event.metaKey && "Win", event.key.toUpperCase(),
-          ].filter(Boolean).join("+")
+      <Field id="group-entry-hotkey" label="全局快捷键（留空关闭）">
+        <HotkeyInput id="group-entry-hotkey" name="hotkey" value={hotkey} error={error} onValue={value => {
+          fieldError?.clear()
+          setHotkey(value)
         }} />
       </Field>
       <Field id="group-entry-icon" label="图标文件">
@@ -173,9 +177,12 @@ export function Groups() {
   }
 
   function edit(entry: Entry = {}, index = -1, pid?: number) {
+    const taken = group ? entries.filter((_, position) => index !== position)
+      .map(item => normalizeHotkey(item.hotkey ?? "")) : []
     show({
       title: pid ? "编辑运行中的 App" : index >= 0 ? "编辑 App" : "添加 App", confirm: pid ? "应用" : "保存",
-      content: <EntryFields entry={entry} />,
+      content: <EntryFields entry={entry} taken={taken} />,
+      errorField: error => message(error).includes("快捷键") ? "group-entry-hotkey" : undefined,
       submit: async data => {
         const [url, ...tabs] = stringField(data, "urls").split(/\r?\n/).map(line => line.trim()).filter(Boolean)
           .map(line => line.includes("://") ? line : "https://" + line)
@@ -184,6 +191,8 @@ export function Groups() {
           ...entry, url, tabs, name: stringField(data, "name").trim(), width: Number(data.get("width")), height: Number(data.get("height")),
           hotkey: stringField(data, "hotkey").trim(), icon: stringField(data, "icon").trim(), clean: data.has("clean"),
         }
+        const key = normalizeHotkey(next.hotkey ?? "")
+        if (key && taken.includes(key)) throw new Error(duplicateHotkey)
         if (pid) { await request("apply_instance", { pid, entry: next }); await load() }
         else if (!group) { await request("launch_new", { entry: next }); await load() }
         else if (index >= 0) await save(entries.map((item, position) => position === index ? next : item))
@@ -237,7 +246,7 @@ export function Groups() {
         run={run} remove={remove} title={urls.join("\n")}>
         <AppIcon path={entry.icon} />
         <Details title={name} description={urls.join("；")} />
-        {entry.hotkey && <span className="hidden shrink-0 rounded border px-1.5 py-0.5 text-xs text-muted-foreground min-[530px]:block">{entry.hotkey}</span>}
+        {entry.hotkey && <span className="hidden shrink-0 rounded border px-1.5 py-0.5 text-xs text-muted-foreground min-[530px]:block">{displayHotkey(entry.hotkey)}</span>}
         {pid && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{pid === running.local ? "本实例" : "PID " + pid}</span>}
       </ItemRow>
     )

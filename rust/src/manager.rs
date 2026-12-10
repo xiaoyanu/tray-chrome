@@ -11,11 +11,12 @@ use tauri::{
     webview::NewWindowResponse, Manager, Theme, Webview, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
-use webview2_com::CoTaskMemPWSTR;
+use webview2_com::{CoTaskMemPWSTR, ProcessFailedEventHandler};
 use windows::core::Interface;
 
 pub(super) const REQUEST: u32 = WM_APP + 42;
 const FILE_DIALOG: u32 = WM_APP + 41;
+pub(super) const CAPTURE_LOST: u32 = WM_APP + 44;
 const CLASS: &str = "TrayChromeRustManager";
 const SHADOW_GUTTER: i32 = 40;
 const TITLE_HEIGHT: f64 = 30.0;
@@ -56,6 +57,7 @@ struct Window {
     bookmark_edit: Option<String>,
     settings_tab: SettingsTab,
     ready: bool,
+    latest_capture: u64,
     bookmark_stamp: Option<(std::time::SystemTime, u64)>,
 }
 
@@ -293,8 +295,45 @@ fn create(
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_APPWINDOW.0 as isize);
     }
+    let capture_panel = matches!(panel, Panel::Settings | Panel::Groups);
+    let owner_raw = owner.0 as usize;
+    if capture_panel {
+        if let Err(error) =
+            view.with_webview(move |view| unsafe {
+                let result =
+                    view.controller().CoreWebView2().and_then(|core| {
+                        core.add_ProcessFailed(
+                    &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()); };
+                        let mut kind = Default::default();
+                        args.ProcessFailedKind(&mut kind)?;
+                        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+                        if matches!(kind, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE)
+                        {
+                            capture_lost(owner_raw, generation);
+                        }
+                        Ok(())
+                    })),
+                    &mut 0,
+                )
+                    });
+                if let Err(error) = result {
+                    diagnostics::write(format_args!(
+                        "Could not watch manager WebView2 process: {error}"
+                    ));
+                }
+            })
+        {
+            diagnostics::write(format_args!("Could not access manager WebView2: {error}"));
+        }
+    }
     view.on_window_event(move |event| match event {
         WindowEvent::Destroyed => {
+            if capture_panel {
+                capture_lost(owner_raw, generation);
+            }
             WINDOWS.with(|windows| {
                 let mut windows = windows.borrow_mut();
                 if windows
@@ -310,6 +349,7 @@ fn create(
                     .retain(|request| request.generation != generation);
             });
         }
+        WindowEvent::Focused(false) if capture_panel => capture_lost(owner_raw, generation),
         WindowEvent::Focused(true) if panel == Panel::Groups && current(panel, generation) => {
             post(panel, json!({"event":"groups_activated"}));
         }
@@ -326,6 +366,7 @@ fn create(
                 bookmark_edit: None,
                 settings_tab,
                 ready: false,
+                latest_capture: 0,
                 bookmark_stamp: (panel == Panel::Bookmarks)
                     .then(|| bookmark_stamp(root))
                     .flatten(),
@@ -491,9 +532,35 @@ pub(super) unsafe fn opacity_changed(value: u8) {
     );
 }
 
+fn capture_lost(owner: usize, generation: u64) {
+    let _ = unsafe {
+        PostMessageW(
+            Some(HWND(owner as *mut _)),
+            CAPTURE_LOST,
+            WPARAM(generation as usize),
+            LPARAM(0),
+        )
+    };
+}
+
+pub(super) fn hotkey_capture_ended(generation: u64, token: u64) {
+    for panel in [Panel::Settings, Panel::Groups] {
+        if current(panel, generation) {
+            post(panel, json!({"event":"hotkey_capture_ended","token":token}));
+            break;
+        }
+    }
+}
+
 fn hotkeys(app: &App) -> Value {
     let prefs = &app.preferences;
-    let key_label = |key: Option<Hotkey>| key.map(Hotkey::label).unwrap_or_else(|| "未绑定".into());
+    let key_label = |key: Option<Hotkey>| {
+        key.filter(|key| {
+            app.active_hotkey_capture.is_some() || !app.unregistered_hotkeys.contains(&Some(*key))
+        })
+        .map(Hotkey::label)
+        .unwrap_or_else(|| "未绑定".into())
+    };
     json!({
         "enabled": prefs.boss_enabled, "boss":prefs.boss_hotkey, "lock":prefs.lock_hotkey,
         "pause": prefs.pause_on_boss, "actualBoss":key_label(app.boss_key),
@@ -531,15 +598,25 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
         let _ = PostMessageW(Some(hwnd), FILE_DIALOG, WPARAM(0), LPARAM(0));
         return;
     }
+    if (panel == Panel::Settings && op == "settings_save")
+        || (panel == Panel::Groups
+            && matches!(op.as_str(), "save" | "apply_instance" | "launch_new"))
+    {
+        mutate(|app| app.end_hotkey_capture(None, None));
+    }
     let finish_group = panel == Panel::Groups && op == "launch";
     let refresh_scripts =
         panel == Panel::Settings && matches!(op.as_str(), "save" | "toggle" | "delete");
     let local = match (panel, op.as_str()) {
         (_, "ready") => {
+            if matches!(panel, Panel::Settings | Panel::Groups) {
+                mutate(|app| app.end_hotkey_capture(Some(generation), None));
+            }
             let (view, bookmark) = WINDOWS.with(|windows| {
                 let mut windows = windows.borrow_mut();
                 let window = windows.get_mut(&panel).expect("current manager window");
                 window.ready = true;
+                window.latest_capture = 0;
                 (window.view.clone(), window.bookmark_edit.take())
             });
             if let Some(event) = APP.with(|app| {
@@ -559,6 +636,12 @@ unsafe fn dispatch(panel: Panel, generation: u64, window: usize, root: PathBuf, 
             }
             Some(Ok(Value::Null))
         }
+        (Panel::Settings | Panel::Groups, "hotkey_capture") => Some(update_hotkey_capture(
+            panel,
+            generation,
+            HWND(window as *mut _),
+            &args,
+        )),
         (Panel::Settings, "settings_save") => Some(save_settings(&args)),
         (Panel::Settings, "privacy_get") => {
             WINDOWS.with(|windows| {
@@ -961,6 +1044,51 @@ fn prepare_icon(app: &App, args: &Value) -> io::Result<Option<(PathBuf, HICON, b
     }
 }
 
+unsafe fn update_hotkey_capture(
+    panel: Panel,
+    generation: u64,
+    hwnd: HWND,
+    args: &Value,
+) -> io::Result<Value> {
+    let active = args["active"]
+        .as_bool()
+        .ok_or_else(|| invalid("缺少录制状态"))?;
+    let token = args["token"]
+        .as_u64()
+        .ok_or_else(|| invalid("缺少录制编号"))?;
+    if active && GetForegroundWindow() != hwnd {
+        return Err(invalid("请在当前窗口录制快捷键"));
+    }
+    let renew = args["renew"].as_bool().unwrap_or(false);
+    let accepted = WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        let Some(window) = windows
+            .get_mut(&panel)
+            .filter(|window| window.generation == generation)
+        else {
+            return false;
+        };
+        if active && !renew && token <= window.latest_capture {
+            return false;
+        }
+        window.latest_capture = window.latest_capture.max(token);
+        true
+    });
+    if !accepted {
+        return Err(invalid("快捷键录制已结束，请重新开始"));
+    }
+    let mut result = Err(invalid("浏览器尚未就绪"));
+    mutate(|app| {
+        result = if active {
+            app.start_hotkey_capture(generation, token, renew)
+        } else {
+            app.end_hotkey_capture(Some(generation), Some(token));
+            Ok(())
+        };
+    });
+    result.map(|()| Value::Null)
+}
+
 fn save_settings(args: &Value) -> io::Result<Value> {
     let mut result = Err(invalid("浏览器尚未就绪"));
     mutate(|app| unsafe {
@@ -1170,7 +1298,13 @@ unsafe fn send_reply(panel: Panel, id: u32, result: io::Result<Value>) {
         panel,
         match result {
             Ok(data) => json!({"id":id,"data":data}),
-            Err(err) => json!({"id":id,"error":err.to_string()}),
+            Err(err) => {
+                let field = err
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<window_settings::HotkeyError>())
+                    .map(|source| source.field);
+                json!({"id":id,"error":err.to_string(),"field":field})
+            }
         },
     );
 }

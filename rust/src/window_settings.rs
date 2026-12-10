@@ -38,13 +38,35 @@ impl OpacityPreview {
     }
 }
 
-fn requested_hotkey(value: &str, allow_empty: bool) -> io::Result<Option<Hotkey>> {
+#[derive(Debug)]
+pub(super) struct HotkeyError {
+    pub field: &'static str,
+    message: &'static str,
+}
+
+impl std::fmt::Display for HotkeyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for HotkeyError {}
+
+fn hotkey_error(field: &'static str, message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, HotkeyError { field, message })
+}
+
+fn requested_hotkey(
+    value: &str,
+    allow_empty: bool,
+    field: &'static str,
+) -> io::Result<Option<Hotkey>> {
     if allow_empty && value.trim().is_empty() {
         return Ok(None);
     }
     Hotkey::parse(value)
         .map(Some)
-        .ok_or_else(|| preferences::invalid("请输入有效的组合键，例如 Ctrl+Shift+F9"))
+        .ok_or_else(|| hotkey_error(field, "请输入有效的快捷键，例如 F9 或 Ctrl+Shift+F9"))
 }
 
 pub(super) fn configured_hotkeys(prefs: &preferences::Preferences) -> [Option<Hotkey>; 2] {
@@ -78,32 +100,43 @@ impl App {
     ) -> io::Result<()> {
         let [boss, lock] = desired;
         if boss.is_some() && boss == lock {
-            return Err(preferences::invalid("两个快捷键不能使用同一组合键"));
+            return Err(hotkey_error("both", "两个快捷键不能使用同一组合键"));
         }
         let mut registered = Vec::new();
-        for key in desired
-            .into_iter()
-            .flatten()
-            .filter(|key| !current.contains(&Some(*key)))
-        {
+        for (field, key) in ["boss", "lock"].into_iter().zip(desired) {
+            let Some(key) = key.filter(|key| !current.contains(&Some(*key))) else {
+                continue;
+            };
             if !bind_hotkey(self.hwnd, key) {
                 for key in registered {
                     unbind_hotkey(self.hwnd, key);
                 }
-                return Err(preferences::invalid("快捷键已被占用，已保留原快捷键"));
+                return Err(hotkey_error(field, "快捷键已被占用，已保留原快捷键"));
             }
             registered.push(key);
         }
         Ok(())
     }
 
-    unsafe fn release_removed_hotkeys(&self, from: [Option<Hotkey>; 2], keep: [Option<Hotkey>; 2]) {
+    unsafe fn release_removed_hotkeys(
+        &mut self,
+        from: [Option<Hotkey>; 2],
+        keep: [Option<Hotkey>; 2],
+    ) {
         for key in from
             .into_iter()
             .flatten()
             .filter(|key| !keep.contains(&Some(*key)))
         {
-            unbind_hotkey(self.hwnd, key);
+            if let Some(slot) = self
+                .unregistered_hotkeys
+                .iter_mut()
+                .find(|slot| **slot == Some(key))
+            {
+                *slot = None;
+            } else {
+                unbind_hotkey(self.hwnd, key);
+            }
         }
     }
 
@@ -116,6 +149,7 @@ impl App {
         if self.group_switch {
             return Err(preferences::invalid("App 组正在切换，请稍后重试"));
         }
+        self.end_hotkey_capture(None, None);
         let previous_window = self.window_options();
         let new_window = window.map(|args| self.read_window_options(previous_window, args));
         let mut touched_window = false;
@@ -178,11 +212,16 @@ impl App {
         let boss = requested_hotkey(
             args["boss"].as_str().unwrap_or(&prefs.boss_hotkey),
             !enabled,
+            "boss",
         )?;
-        let lock = requested_hotkey(args["lock"].as_str().unwrap_or(&prefs.lock_hotkey), true)?;
+        let lock = requested_hotkey(
+            args["lock"].as_str().unwrap_or(&prefs.lock_hotkey),
+            true,
+            "lock",
+        )?;
         let configured_boss = enabled.then_some(boss).flatten();
         if configured_boss.is_some() && configured_boss == lock {
-            return Err(preferences::invalid("两个快捷键不能使用同一组合键"));
+            return Err(hotkey_error("both", "两个快捷键不能使用同一组合键"));
         }
         let old = configured_hotkeys(prefs);
         let configured = [configured_boss, lock];
@@ -261,7 +300,10 @@ impl App {
     }
 
     unsafe fn retry_hotkeys(&mut self) -> bool {
-        if self.group_switch || !self.pending_hotkeys.contains(&true) {
+        if self.group_switch
+            || self.active_hotkey_capture.is_some()
+            || !self.pending_hotkeys.contains(&true)
+        {
             return false;
         }
         let original = [self.boss_key, self.lock_key];

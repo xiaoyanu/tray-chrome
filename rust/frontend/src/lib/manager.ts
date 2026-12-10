@@ -15,11 +15,12 @@ export type ManagerEvent =
   | { event: "ad_toggled"; enabled: boolean }
   | { event: "proxy_toggled"; enabled: boolean; pending: boolean }
   | { event: "opacity_changed"; value: number }
+  | { event: "hotkey_capture_ended"; token: number }
   | { event: "hotkeys_changed"; settings: Record<string, unknown> }
   | { event: "script_install"; url: string }
   | { event: "bookmark_edit"; id: string }
 
-type Reply = { id: number; data?: unknown; error?: string }
+type Reply = { id: number; data?: unknown; error?: string; field?: string | null }
 type Context = { panel: Panel; dark: boolean; tab: SettingsTab; title: string; radius: number; gutter: number; titleHeight: number }
 
 declare global {
@@ -27,6 +28,15 @@ declare global {
     trayChromeManager?: Context
     receiveManager: (data: ManagerEvent | Reply) => void
     request: typeof request
+  }
+}
+
+export class ManagerError extends Error {
+  readonly field?: string | null
+
+  constructor(text: string, field?: string | null) {
+    super(text)
+    this.field = field
   }
 }
 
@@ -56,7 +66,7 @@ window.receiveManager = data => {
   const call = pending.get(data.id)
   if (!call) return
   pending.delete(data.id)
-  if (data.error) call.reject(new Error(data.error))
+  if (data.error) call.reject(new ManagerError(data.error, data.field))
   else call.resolve(data.data)
 }
 

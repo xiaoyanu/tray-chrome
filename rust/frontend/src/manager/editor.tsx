@@ -4,6 +4,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { message } from "@/lib/manager"
+import { stopHotkeyCapture } from "./hotkey-input"
 
 type Editor = {
   title: string
@@ -12,10 +13,22 @@ type Editor = {
   confirm?: string
   destructive?: boolean
   saveShortcut?: boolean
+  errorField?: (error: unknown) => string | undefined
   submit: (data: FormData) => unknown
 }
 
 const EditorContext = createContext<{ show: (editor: Editor) => void; open: boolean } | null>(null)
+
+const EditorFieldErrorContext = createContext<{
+  field: string
+  text: string
+  clear: () => void
+} | undefined>(undefined)
+
+export function useEditorFieldError(id: string) {
+  const error = useContext(EditorFieldErrorContext)
+  return error?.field === id ? error : undefined
+}
 
 export function useEditor() {
   return useContext(EditorContext)!
@@ -52,6 +65,7 @@ function EditorDialog({ editor, close }: { editor: Editor; close: () => void }) 
   const saving = useRef(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [errorField, setErrorField] = useState<string>()
 
   useEffect(() => {
     if (!editor.saveShortcut) return
@@ -67,14 +81,17 @@ function EditorDialog({ editor, close }: { editor: Editor; close: () => void }) 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (saving.current) return
+    stopHotkeyCapture()
     saving.current = true
     setBusy(true)
     setError("")
+    setErrorField(undefined)
     const data = new FormData(event.currentTarget)
     try {
       await editor.submit(data)
       close()
     } catch (error) {
+      setErrorField(editor.errorField?.(error))
       setError(message(error))
       setBusy(false)
       saving.current = false
@@ -91,10 +108,14 @@ function EditorDialog({ editor, close }: { editor: Editor; close: () => void }) 
             {editor.description && <DialogDescription className="mt-2">{editor.description}</DialogDescription>}
           </header>
           <div className="grid min-h-0 gap-3 overflow-y-auto px-5 py-4 [scrollbar-width:thin] empty:hidden" inert={busy}>
-            {editor.content}
+            <EditorFieldErrorContext.Provider value={errorField ? {
+              field: errorField, text: error, clear: () => { setErrorField(undefined); setError("") },
+            } : undefined}>
+              {editor.content}
+            </EditorFieldErrorContext.Provider>
           </div>
           <footer className="flex flex-wrap items-center justify-end gap-2 border-t px-5 py-3">
-            {error && <div id="dialog-error" role="alert" className="w-full text-xs text-destructive">{error}</div>}
+            {error && !errorField && <div id="dialog-error" role="alert" className="w-full text-xs text-destructive">{error}</div>}
             <Button type="button" variant="ghost" disabled={busy} onClick={close}>取消</Button>
             <Button type="submit" variant={editor.destructive ? "destructive" : "default"} disabled={busy}>{editor.confirm || "保存"}</Button>
           </footer>

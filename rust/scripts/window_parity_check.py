@@ -19,7 +19,7 @@ from desktop_check import (
 )
 from library_check import (
     ACTION, ChromeUI, ask, cdp, checked, click_label, current_rows, devtools, eval_js,
-    fill_control, find_owned, panel, select_icon_file, select_option, set_checked,
+    fill_control, find_owned, hotkey_label, panel, record_occupied_hotkey, select_icon_file, select_option, set_checked,
 )
 from parity_check import check_shortcut_icon, png_image
 
@@ -545,12 +545,12 @@ def check_drafts(settings, root, proc, hwnd, port):
     wait_for(lambda: checked(settings, "#dark-theme") and eval_js(settings, "document.getElementById('corner-radius')?.value") == "17",
              "appearance draft survives a tab switch", 3)
     click_label(settings, "快捷键")
-    wait_for(lambda: eval_js(settings, "document.getElementById('boss-hotkey')?.value"), "hotkey controls loaded")
+    wait_for(lambda: hotkey_label(settings, "#boss-hotkey"), "hotkey controls loaded")
     assert register_hotkey(None, 3, 0x0007, 0x7A), "reserve Ctrl+Alt+Shift+F11"
     try:
-        fill_control(settings, "#boss-hotkey", "Ctrl+Alt+Shift+F11")
+        record_occupied_hotkey(settings, "#boss-hotkey")
         click_label(settings, "应用")
-        wait_for(lambda: eval_js(settings, "document.getElementById('settings-status')?.textContent.includes('快捷键已被占用')"),
+        wait_for(lambda: eval_js(settings, "document.getElementById('boss-hotkey-status')?.textContent.includes('快捷键已被占用')"),
                  "batch apply reports a conflicting shortcut")
         stored = json.loads((root / "browser-settings.json").read_text(encoding="utf-8"))
         assert not stored.get("dark_theme") and stored.get("default_zoom", 0.8) == 0.8, stored
@@ -1004,9 +1004,9 @@ def check(exe, only):
                 fill_control(groups, "#group-entry-urls", "\n".join(urls))
                 assert register_hotkey(None, 3, 0x0007, 0x7A), "reserve Ctrl+Alt+Shift+F11"
                 try:
-                    fill_control(groups, "#group-entry-hotkey", "Ctrl+Alt+Shift+F11")
+                    record_occupied_hotkey(groups, "#group-entry-hotkey")
                     click_label(groups, "应用")
-                    wait_for(lambda: eval_js(groups, "document.getElementById('dialog-error')?.textContent.includes('快捷键已被占用')"),
+                    wait_for(lambda: eval_js(groups, "document.getElementById('group-entry-hotkey-status')?.textContent.includes('快捷键已被占用')"),
                              "remote conflict stays in the originating dialog", 5)
                     assert dialog_open() and not find_owned(peer.pid, "错误")
                     assert page(other_port, "/group-peer"), "conflicting edit keeps the original tab"
@@ -1143,7 +1143,7 @@ def check(exe, only):
                 assert received["actualBoss"] == "Ctrl+Alt+Shift+F10"
                 assert received["actualLock"] == original["actualLock"], "keep lock binding when the new key is occupied"
                 click_label(peer_settings, "快捷键")
-                wait_for(lambda: eval_js(peer_settings, "document.getElementById('lock-hotkey')?.value === 'Ctrl+Alt+Shift+F8'")
+                wait_for(lambda: hotkey_label(peer_settings, "#lock-hotkey") == "Ctrl+Alt+Shift+F8"
                          and not checked(peer_settings, "#hotkey-media"),
                          "peer settings form reflects the shared hotkeys")
                 eval_js(peer_page, "document.querySelector('audio').play(); true")
