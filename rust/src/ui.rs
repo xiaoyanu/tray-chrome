@@ -320,13 +320,15 @@ impl PageHost {
 }
 
 unsafe fn draw_page_corners(windows: [HWND; 4], radius: i32, dark: bool) -> Result<()> {
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: radius,
-        biHeight: -radius,
-        biPlanes: 1,
-        biBitCount: 32,
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: radius,
+            biHeight: -radius,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut bits = std::ptr::null_mut();
