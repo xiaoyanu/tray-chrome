@@ -73,6 +73,9 @@
   button:not(:disabled), select:not(:disabled) { cursor: pointer; }
 }
 
+input[data-input-otp]::-ms-reveal,
+input[data-input-otp]::-ms-clear { display: none; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

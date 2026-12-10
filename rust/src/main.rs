@@ -1512,6 +1512,9 @@ impl App {
         }
         self.privacy_hidden_at = None;
         self.privacy_last_clock = None;
+        if self.privacy_locked && !self.privacy_screen_ready {
+            self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
+        }
         let was_visible = self.visible;
         self.visible = true;
         self.sync_mouse_hook();

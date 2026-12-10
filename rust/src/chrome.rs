@@ -515,8 +515,12 @@ pub(super) unsafe fn dispatch(hwnd: HWND) {
                     .view
                     .as_ref()
                     .is_some_and(|view| view.webview.label() == label)
-                    && (matches!(request, Request::Ready | Request::VisibilityFrame { .. })
-                        || app.visible && !app.locked)
+                    && allowed_while_hidden_or_locked(
+                        &request,
+                        app.visible,
+                        app.locked,
+                        app.privacy_locked,
+                    )
             })
         });
         if !allowed {
@@ -538,6 +542,24 @@ pub(super) unsafe fn dispatch(hwnd: HWND) {
             _ => mutate(|app| app.chrome_request(request)),
         }
     }
+}
+
+fn allowed_while_hidden_or_locked(
+    request: &Request,
+    visible: bool,
+    locked: bool,
+    privacy_locked: bool,
+) -> bool {
+    matches!(
+        request,
+        &Request::Ready | &Request::VisibilityFrame { .. } | &Request::PrivacyRendered { .. }
+    ) || (visible && !locked)
+        || (visible
+            && privacy_locked
+            && matches!(
+                request,
+                &Request::PrivacyUnlock { .. } | &Request::PrivacyHide | &Request::ResizeGrip
+            ))
 }
 
 unsafe fn menu_anchor(hwnd: HWND, point: [i32; 2]) -> tray_menu::Anchor {
@@ -714,5 +736,43 @@ impl App {
             Request::AddressFocus { focused } => self.chrome.address_focused.set(focused),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn privacy_render_receipt_is_always_dispatched() {
+        let request = Request::PrivacyRendered { epoch: 1 };
+        assert!(allowed_while_hidden_or_locked(&request, false, true, true));
+    }
+
+    #[test]
+    fn visible_locked_privacy_allows_only_privacy_controls() {
+        for request in [
+            Request::PrivacyUnlock { pin: "1234".into() },
+            Request::PrivacyHide,
+            Request::ResizeGrip,
+        ] {
+            assert!(allowed_while_hidden_or_locked(&request, true, true, true));
+        }
+
+        assert!(!allowed_while_hidden_or_locked(
+            &Request::Action {
+                name: "hide".into()
+            },
+            true,
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn privacy_controls_stay_blocked_when_hidden_or_privacy_is_off() {
+        let unlock = Request::PrivacyUnlock { pin: "1234".into() };
+        assert!(!allowed_while_hidden_or_locked(&unlock, false, true, true));
+        assert!(!allowed_while_hidden_or_locked(&unlock, true, true, false));
     }
 }
