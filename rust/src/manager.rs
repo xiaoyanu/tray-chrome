@@ -909,7 +909,7 @@ fn settings_snapshot(app: &App) -> Value {
         "browser": {
             "mobile":prefs.mobile, "zoom":preferences::zoom_text(prefs.default_zoom),
             "currentZoom":preferences::zoom_text(app.page_zoom()), "currentSite":app.current_zoom_site(),
-            "home":prefs.home,
+            "home":prefs.home, "searchEngine":prefs.search_engine,
             "enabled":prefs.proxy.enabled, "address":prefs.proxy.address, "pending":app.proxy_pending(),
         },
         "ads": {
@@ -939,6 +939,10 @@ fn update_settings_fields(prefs: &mut preferences::Preferences, args: &Value) ->
     }
     if let Some(home) = browser["home"].as_str() {
         prefs.home = preferences::homepage(home)?;
+    }
+    if let Some(engine) = browser.get("searchEngine") {
+        prefs.search_engine =
+            serde_json::from_value(engine.clone()).map_err(|_| invalid("请选择有效的搜索引擎"))?;
     }
     if browser.get("enabled").is_some() || browser.get("address").is_some() {
         let enabled = browser["enabled"].as_bool().unwrap_or(prefs.proxy.enabled);

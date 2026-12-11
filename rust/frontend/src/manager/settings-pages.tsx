@@ -11,6 +11,7 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { displayHotkey, duplicateSettingsHotkey } from "@/lib/hotkeys"
 import { request } from "@/lib/manager"
+import { searchEngines, type SearchEngine } from "@/lib/search-engines"
 import { Field, Status, type Feedback, type Task, useFeedback } from "./common"
 import { HotkeyInput } from "./hotkey-input"
 import { BLANK_PAGE, START_PAGE, toolbarOptions, type EditField, type SettingsDraft } from "./settings-state"
@@ -144,6 +145,16 @@ export function BrowserSettings({ draft, edit, restart, feedback }: {
     : draft.currentSite ? draft.currentSite + " 网站缩放" : "当前网站缩放"
   return (
     <>
+      <Section title="地址栏搜索">
+        <Field id="default-search-engine" label="默认搜索引擎">
+          <Select value={draft.searchEngine} onValueChange={value => edit("browser", "searchEngine", value as SearchEngine)}>
+            <SelectTrigger id="default-search-engine"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {searchEngines.map(([id, label]) => <SelectItem key={id} value={id}>{label}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </Field>
+      </Section>
       <Section title="页面显示">
         <Radios label="浏览模式" value={draft.mobile ? "mobile-mode" : "desktop-mode"}
           choices={[["mobile-mode", "手机模式"], ["desktop-mode", "桌面模式"]]}

@@ -8,7 +8,8 @@ Windows x64 重构版。Tauri 2 托管 React 界面，Vite 构建浏览器外壳
 
 设置和命令行中的窗口宽高对应可见内容，程序会按 DPI 加上绘制阴影所需的透明边距。
 
-- `Ctrl+L` 或 `Ctrl+Shift+L` 聚焦地址栏，输入网址或搜索词后按 Enter。用 `Ctrl+F` 打开 WebView2 页内查找。
+- `Ctrl+L` 或 `Ctrl+Shift+L` 聚焦地址栏。输入网址或搜索词后，按 `Enter` 在当前标签打开，按 `Alt+Enter` 在新标签打开并切换过去。用 `Ctrl+F` 打开 WebView2 页内查找。
+- 在「设置 → 浏览器设置」选择默认搜索引擎（Google、Bing、百度或 DuckDuckGo），点击「应用」或「保存并关闭」后立即生效。内置起始页也可以临时切换搜索引擎。
 - `Ctrl+T` 新建标签，`Ctrl+W` 关闭，`Ctrl+Shift+T` 重新打开最近关闭的网页。多标签时显示标签栏和 `+`，可悬停查看完整标题和网址，或拖动排序、中键关闭、右键刷新、复制和关闭标签。用 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换。
 - 网页弹窗在当前实例的新标签页打开。按住 `Ctrl+Shift` 并左键点击 HTTP/HTTPS 链接可用系统默认浏览器打开。
 - `Alt+←` / `Alt+→` 前进后退。右击导航栏的后退或前进按钮，可从当前标签页的历史列表直接跳转。`Ctrl+R` / `F5` 刷新。

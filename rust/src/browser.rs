@@ -1,4 +1,5 @@
 use super::*;
+use preferences::SearchEngine;
 use std::cell::Cell;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
@@ -37,16 +38,6 @@ pub(super) struct Tab {
 pub(super) enum Popup {
     External(String),
     Tab(String, PopupRequest),
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum SearchEngine {
-    #[default]
-    Google,
-    Bing,
-    Baidu,
-    DuckDuckGo,
 }
 
 impl SearchEngine {
@@ -683,6 +674,7 @@ impl App {
         let toolbar_changed = updated.bottom_toolbar != self.preferences.bottom_toolbar
             || updated.address_at_top != self.preferences.address_at_top;
         let animation_changed = updated.animation != self.preferences.animation;
+        let search_engine_changed = updated.search_engine != self.preferences.search_engine;
         let ad_changed = updated.adblock != self.preferences.adblock;
         let ad_enabled_changed = updated.adblock.enabled != self.preferences.adblock.enabled;
         self.preferences = updated;
@@ -712,6 +704,7 @@ impl App {
             || toolbar_changed
             || theme_changed
             || animation_changed
+            || search_engine_changed
         {
             self.layout();
         }
@@ -827,9 +820,22 @@ impl App {
         self.layout();
     }
 
-    pub(super) unsafe fn submit_address(&mut self, value: &str, engine: SearchEngine) {
+    pub(super) unsafe fn submit_address(
+        &mut self,
+        value: &str,
+        engine: Option<SearchEngine>,
+        new_tab: bool,
+    ) {
         self.dismiss_chrome();
-        self.navigate_active(address_target(value.trim(), engine));
+        let target = address_target(
+            value.trim(),
+            engine.unwrap_or(self.preferences.search_engine),
+        );
+        if new_tab {
+            self.new_tab(target, false);
+        } else {
+            self.navigate_active(target);
+        }
     }
 
     unsafe fn navigate_active(&mut self, target: String) {
@@ -1220,6 +1226,7 @@ impl App {
             "sheetRegion": page_clip.and(sheet).map(rectangle),
             "sheet": sheet_area.map(rectangle), "statusArea": bands.status.map(rectangle), "status": caption,
             "startArea": start.then(|| rectangle(bands.page)), "pageRadius": page_radius,
+            "searchEngine": self.preferences.search_engine,
             "layout": {
                 "edge": dip(bands.page.left - bands.content.left), "nav": ui::NAV, "tabs": ui::TABS, "find": ui::FIND_ROW,
                 "padding": dip(bands.content.left), "radius": self.preferences.corner_radius(),

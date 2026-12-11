@@ -1,3 +1,5 @@
+import type { SearchEngine } from "@/lib/search-engines"
+
 export const START_PAGE = "https://traychrome.invalid/"
 export const BLANK_PAGE = "traychrome:blank"
 
@@ -21,7 +23,7 @@ export type SettingsDraft = {
   }
   browser: {
     mobile: boolean; zoom: string; currentZoom: string; currentSite: string | null
-    home: string; enabled: boolean; address: string; pending: boolean
+    home: string; searchEngine: SearchEngine; enabled: boolean; address: string; pending: boolean
   }
   ads: { enabled: boolean; rules: string; allow: string }
 }
@@ -41,7 +43,7 @@ const editable = {
   window: ["width", "height", "pinned", "clean", "animation"],
   appearance: ["dark", "addressAtTop", "toolbar", "rounded", "radius", "pageRounded", "opacity", "icon"],
   hotkeys: ["enabled", "boss", "lock", "pause"],
-  browser: ["mobile", "zoom", "currentZoom", "home", "enabled", "address"],
+  browser: ["mobile", "zoom", "currentZoom", "home", "searchEngine", "enabled", "address"],
   ads: ["enabled", "rules", "allow"],
 } as const satisfies { [K in SettingPage]: readonly (keyof SettingsDraft[K])[] }
 

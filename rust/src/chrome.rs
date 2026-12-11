@@ -423,7 +423,9 @@ pub(super) enum Request {
     Navigate {
         value: String,
         #[serde(default)]
-        engine: browser::SearchEngine,
+        engine: Option<preferences::SearchEngine>,
+        #[serde(default, rename = "newTab")]
+        new_tab: bool,
     },
     Find {
         value: String,
@@ -684,7 +686,11 @@ impl App {
                 }
                 self.action(action);
             }
-            Request::Navigate { value, engine } => self.submit_address(&value, engine),
+            Request::Navigate {
+                value,
+                engine,
+                new_tab,
+            } => self.submit_address(&value, engine, new_tab),
             Request::Find { value } => self.set_find_term(value),
             Request::Opacity { value, commit } => self.preview_opacity(value.min(100), commit),
             Request::Zoom { value } if self.zoom_open => {

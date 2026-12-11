@@ -78,6 +78,16 @@ pub fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SearchEngine {
+    #[default]
+    Google,
+    Bing,
+    Baidu,
+    DuckDuckGo,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
@@ -89,6 +99,7 @@ pub(super) struct Preferences {
     pub dark_theme: bool,
     pub adblock: crate::adblock::Config,
     pub home: String,
+    pub search_engine: SearchEngine,
     pub bottom_toolbar: Vec<String>,
     pub address_at_top: bool,
     pub rounded: bool,
@@ -115,6 +126,7 @@ impl Default for Preferences {
             dark_theme: false,
             adblock: crate::adblock::Config::default(),
             home: START_PAGE.into(),
+            search_engine: SearchEngine::default(),
             bottom_toolbar: default_toolbar(),
             address_at_top: false,
             rounded: true,
