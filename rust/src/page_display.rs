@@ -6,6 +6,18 @@ use webview2_com::{
 };
 use windows::core::Interface;
 
+pub(super) fn set_webview_color_scheme(view: &tauri::Webview, dark: bool) {
+    if let Err(error) = view.with_webview(move |view| {
+        if let Err(error) = unsafe { set_color_scheme(&view.controller(), dark) } {
+            diagnostics::write(format_args!("Unable to set WebView color scheme: {error}"));
+        }
+    }) {
+        diagnostics::write(format_args!(
+            "Unable to access WebView for theme update: {error}"
+        ));
+    }
+}
+
 pub(super) unsafe fn apply_theme(controller: &ICoreWebView2Controller, dark: bool) -> Result<()> {
     set_color_scheme(controller, dark)?;
     let shade = if dark { 0x2d } else { 0xff };

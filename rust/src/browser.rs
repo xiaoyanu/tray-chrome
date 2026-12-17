@@ -95,6 +95,7 @@ pub(super) unsafe fn finish_begin(hwnd: HWND) {
         Ok(view) => {
             mutate(|app| {
                 app.chrome.install(view);
+                app.chrome.change_theme(app.preferences.dark_theme);
                 app.privacy_screen_ready = false;
                 app.environment = Some(environment);
                 let focus_address = app.address_focus;
@@ -692,7 +693,7 @@ impl App {
         }
         if theme_changed {
             let dark = self.preferences.dark_theme;
-            let _ = self.chrome.window.set_theme(chrome::window_theme(dark));
+            self.chrome.change_theme(dark);
             tray_menu::change_theme(dark);
             manager::change_theme(dark);
             for controller in self.tabs.iter().filter_map(|tab| tab.controller.as_ref()) {

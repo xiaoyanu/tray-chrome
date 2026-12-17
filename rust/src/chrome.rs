@@ -173,6 +173,13 @@ impl Chrome {
         self.view = Some(view);
     }
 
+    pub fn change_theme(&self, dark: bool) {
+        // Changing the native window theme makes Tao redraw the system title bar.
+        if let Some(view) = &self.view {
+            page_display::set_webview_color_scheme(&view.webview, dark);
+        }
+    }
+
     pub unsafe fn set_visible(&self, visible: bool) {
         if let Some(view) = &self.view {
             if view.visible.get() != Some(visible) && view.controller.SetIsVisible(visible).is_ok()

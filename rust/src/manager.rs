@@ -281,11 +281,7 @@ fn create(
     .build()
     .map_err(chrome::error)?;
     mutate(|app| {
-        let current_dark = app.preferences.dark_theme;
-        if current_dark != dark {
-            let _ = view.set_theme(chrome::window_theme(current_dark));
-        }
-        set_webview_color_scheme(&view, current_dark);
+        page_display::set_webview_color_scheme(view.as_ref(), app.preferences.dark_theme);
         unsafe { app.reapply_page_color_scheme() };
     });
     let hwnd = view.hwnd().map_err(chrome::error)?;
@@ -474,16 +470,6 @@ unsafe fn show_settings_tab(panel: Panel) {
     }
 }
 
-fn set_webview_color_scheme(view: &WebviewWindow, dark: bool) {
-    if let Err(error) = view.with_webview(move |view| {
-        if let Err(error) = unsafe { page_display::set_color_scheme(&view.controller(), dark) } {
-            diagnostics::write(format_args!("Unable to set manager color scheme: {error}"));
-        }
-    }) {
-        diagnostics::write(format_args!("Unable to access manager WebView: {error}"));
-    }
-}
-
 pub(super) unsafe fn change_theme(dark: bool) {
     let open = WINDOWS.with(|windows| {
         windows
@@ -493,8 +479,7 @@ pub(super) unsafe fn change_theme(dark: bool) {
             .collect::<Vec<_>>()
     });
     for (panel, view) in open {
-        let _ = view.set_theme(chrome::window_theme(dark));
-        set_webview_color_scheme(&view, dark);
+        page_display::set_webview_color_scheme(view.as_ref(), dark);
         post(panel, json!({"event":"theme_changed","dark":dark}));
     }
 }

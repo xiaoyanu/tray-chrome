@@ -353,7 +353,7 @@ pub(super) unsafe fn prepare(owner: HWND) {
             mutate(|app| {
                 let current_dark = app.preferences.dark_theme;
                 if current_dark != dark {
-                    let _ = window.set_theme(chrome::window_theme(current_dark));
+                    page_display::set_webview_color_scheme(window.as_ref(), current_dark);
                 }
                 app.reapply_page_color_scheme();
             });
@@ -498,7 +498,7 @@ pub(super) fn change_theme(dark: bool) {
     });
     let window = HOST.with(|host| host.borrow().as_ref().map(|host| host.window.clone()));
     if let Some(window) = window {
-        let _ = window.set_theme(chrome::window_theme(dark));
+        page_display::set_webview_color_scheme(window.as_ref(), dark);
         if READY.get() {
             let _ = window.eval(format!(
                 "document.documentElement.classList.toggle('dark', {dark})"
